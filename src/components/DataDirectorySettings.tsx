@@ -88,7 +88,7 @@ export function DataDirectorySettings({ beforeMigrate }: { beforeMigrate: () => 
   }
 
   return (
-    <Section title="全局数据目录" hint="数据目录存储位置">
+    <Section title="全局数据目录">
       <div className="row">
         <span className="field">当前目录</span>
         <span className="hint settings-path" title={currentDir ?? undefined}>
@@ -116,7 +116,7 @@ export function DataDirectorySettings({ beforeMigrate }: { beforeMigrate: () => 
       )}
       {error && !targetDir && <div className="error" role="alert">{error}</div>}
       <div className="callout">
-        应用全局数据保存在此目录；切换目录需重启并迁移。项目 .clichilds 产物与 CLI 原生数据不会移动。
+        切换目录需重启并迁移数据。
       </div>
       {targetDir && currentDir && (
         <ConfirmDialog

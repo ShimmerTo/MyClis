@@ -24,6 +24,8 @@ export interface ChildSpec {
   index: number
   parentTermId: string
   shell: TerminalInfo['shell']
+  /** 子终端跟随主终端的 WSL 发行版；只有 shell 为 wsl 时有意义 */
+  wslDistro?: string
   /** 结果文件名里的任务片段（取自总览文档名） */
   taskName: string
   query: string

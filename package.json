@@ -1,6 +1,6 @@
 {
   "name": "clichilds",
-  "version": "0.1.97",
+  "version": "0.1.183",
   "description": "多 CLI 协同工作台（Windows 桌面端）",
   "main": "out/main/main.js",
   "private": true,

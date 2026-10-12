@@ -2,6 +2,8 @@
 .approval-dialog { display: flex; flex-direction: column; width: min(940px, 96vw); max-height: calc(100dvh - 48px); min-height: 0; color: var(--text); background: var(--bg-panel); border: 1px solid var(--border); border-radius: 10px; box-shadow: 0 16px 70px #0005; overflow: hidden; }
 .approval-dialog-header { display: flex; gap: 18px; align-items: center; justify-content: space-between; padding: 12px 18px; border-bottom: 1px solid var(--border); flex: none; }
 .approval-dialog-header h2 { margin: 0; font-size: 17px; overflow-wrap: anywhere; }
+/* 标题栏右侧控件组：额外控件排在关闭 ✕ 左边，没有额外控件时也保持 ✕ 靠右 */
+.approval-dialog-actions { display: flex; align-items: center; gap: 8px; flex: none; margin-left: auto; }
 /* 右上角关闭：跟标签页那个 ✕ 同口径（无边框小方框，悬停给底色），不是文字按钮 */
 .approval-dialog-header .dialog-close { flex: 0 0 24px; width: 24px; height: 24px; padding: 0; display: inline-flex; align-items: center; justify-content: center; border: 0; border-radius: 5px; background: transparent; color: var(--text-dim); font-size: 13px; line-height: 1; }
 .approval-dialog-header .dialog-close:hover:not(:disabled) { border: 0; background: var(--bg-hover); color: var(--text); }

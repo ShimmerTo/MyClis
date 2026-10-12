@@ -1,5 +1,5 @@
 import { useState } from 'react'
-import { THEMES } from '@shared/types'
+import { TERMINALS, THEMES } from '@shared/types'
 import type { AppConfig, CliId, TerminalKind, ThemeKind } from '@shared/types'
 import { applyTheme, installedClis, saveConfig, useSettings } from '../store'
 
@@ -9,12 +9,6 @@ interface Props {
   /** 稍后设置：进入完整设置页 */
   onSettings: () => void
 }
-
-const SHELLS: { id: TerminalKind; label: string }[] = [
-  { id: 'powershell', label: 'PowerShell' },
-  { id: 'cmd', label: 'CMD' },
-  { id: 'gitbash', label: 'Git Bash' }
-]
 
 /** 首次使用引导：只要「目录 + CLI + 终端」三步即可跑起来，其余稍后在设置页补 */
 export default function WelcomePage({ onDone, onSettings }: Props): JSX.Element {
@@ -59,7 +53,8 @@ export default function WelcomePage({ onDone, onSettings }: Props): JSX.Element 
         terminal: pickShell,
         theme: pickTheme,
         cliConfigs: [{ id: profileId, cli: pickCli, alias: '', model: '', permissionMode: 'default' }],
-        launch: { ...cfg.launch, mainCliId: profileId }
+        // 引导页建的第一个目录直接作为已选项目：进启动页就能启动，不用再点一次
+        launch: { ...cfg.launch, mainCliId: profileId, workDirs: [workDir], workDir: workDir }
       })
       onDone()
     } catch (e) {
@@ -105,7 +100,7 @@ export default function WelcomePage({ onDone, onSettings }: Props): JSX.Element 
               检测到 {installed.length}/{clis.length}
             </span>
             <span className="spacer" />
-            <button className="link" onClick={() => void redetect()}>
+            <button className="link" onClick={() => void redetect({ force: true })}>
               重新检测
             </button>
           </div>
@@ -140,7 +135,7 @@ export default function WelcomePage({ onDone, onSettings }: Props): JSX.Element 
           <div className="row">
             <label className="field">终端</label>
             <select value={pickShell} onChange={(e) => setShell(e.target.value as TerminalKind)}>
-              {SHELLS.map((s) => (
+              {TERMINALS.map((s) => (
                 <option key={s.id} value={s.id}>
                   {s.label}
                 </option>

@@ -1,16 +1,21 @@
-import type { AppConfig } from '../../shared/types'
+import type { AppConfig, SkillDialect } from '../../shared/types'
 import { permissionLabelOf, profileLabel } from '../../shared/profile'
 import { getAdapter } from '../cli/registry'
 import type { SkillAssignment, SkillCtx, SkillFile } from './templates'
 import { buildSkillFiles } from './templates'
 import { SSH_SKILL } from './sshSkill'
 import { DATABASE_SKILL } from './databaseSkill'
+import { DESKTOP_SKILL } from './desktopSkill'
 
 /**
  * 由当前配置渲染全部 skills 文件。
  * 新增一个触发命令：在 templates 里加一项并注册到 buildSkillFiles。
  */
-export function generateSkillFiles(cfg: AppConfig, bridgeUrl: string, sshEnabled: boolean, databaseEnabled = false): SkillFile[] {
+export function generateSkillFiles(
+  cfg: AppConfig,
+  bridgeUrl: string,
+  dialect: SkillDialect
+): SkillFile[] {
   // 清单由实时配置解析，主 CLI 照着它填 targets；写进正文会被用户改旧。
   const assigned = (ids: string[]): SkillAssignment[] =>
     ids.flatMap((id) => {
@@ -38,11 +43,12 @@ export function generateSkillFiles(cfg: AppConfig, bridgeUrl: string, sshEnabled
     },
     customAssignments: Object.fromEntries(cfg.commands
       .filter((command) => command.enabled && !command.builtinKind && command.allowChildClis === true)
-      .map((command) => [command.id, assigned(command.childCliIds ?? [])]))
+      .map((command) => [command.id, assigned(command.childCliIds ?? [])])),
+    dialect
   }
+  // SSH / Database 的说明始终注入：这两个能力没有开关，主 CLI 一律可用
   const files = buildSkillFiles(ctx)
-  if (sshEnabled) files.push(SSH_SKILL)
-  if (databaseEnabled) files.push(DATABASE_SKILL)
+  files.push(SSH_SKILL, DATABASE_SKILL, DESKTOP_SKILL)
   const names = new Set<string>()
   for (const file of files) {
     const name = file.name.toLowerCase()

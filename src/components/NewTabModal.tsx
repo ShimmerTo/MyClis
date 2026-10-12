@@ -2,7 +2,10 @@ import { useEffect, useMemo, useRef, useState } from 'react'
 import { createPortal } from 'react-dom'
 import { DEFAULT_NOTES_DIR } from '@shared/types'
 import type { CliConfig, CliId, CliStatus, Note } from '@shared/types'
-import { buildNotesPrompt, dirBase, noteKindLabel, noteStamp, noteTitle, notesForDir, sameDir } from '../notes'
+import {
+  buildNotesPrompt, dirBase, noteKindLabel, noteStamp, noteTitle, notesForDir,
+  readNoteExecPref, rememberNoteExecPref, sameDir
+} from '../notes'
 import { ProfileChoiceGrid } from './ProfileChoiceGrid'
 import { toast } from './ToastHost'
 
@@ -36,10 +39,22 @@ interface Props {
 export function NewTabModal(props: Props): JSX.Element {
   // 默认便签是逻辑分组，不能成为终端 cwd，包括调用方误传默认目录的情况。
   const workDirs = props.workDirs.filter((dir) => dir.trim() && !sameDir(dir, DEFAULT_NOTES_DIR))
-  const [workDir, setWorkDir] = useState(() =>
-    props.defaultWorkDir.trim() && !sameDir(props.defaultWorkDir, DEFAULT_NOTES_DIR) ? props.defaultWorkDir : workDirs[0] ?? '')
+  const executionMode = !!props.initialNoteIds || !!props.allowCrossDirNotes
+  /**
+   * 执行便签这一路记住上次选的目录与 CLI：同一批便签连着发时不用每次重挑。
+   * 只在挂载时读一次，之后用户在弹窗里的改动由各自的 state 管。
+   */
+  const [lastExec] = useState(() => readNoteExecPref())
+  const [workDir, setWorkDir] = useState(() => {
+    if (executionMode) {
+      const saved = workDirs.find((dir) => sameDir(dir, lastExec.workDir))
+      if (saved) return saved
+    }
+    return props.defaultWorkDir.trim() && !sameDir(props.defaultWorkDir, DEFAULT_NOTES_DIR) ? props.defaultWorkDir : workDirs[0] ?? ''
+  })
   const [profileId, setProfileId] = useState(() => {
     const available = props.profiles.filter((profile) => props.clis.some((cli) => cli.id === profile.cli && cli.installed))
+    if (executionMode && available.some((profile) => profile.id === lastExec.profileId)) return lastExec.profileId
     return available.find((profile) => profile.id === props.defaultProfileId)?.id ?? available[0]?.id ?? props.defaultProfileId
   })
   const [busy, setBusy] = useState(false)
@@ -47,11 +62,16 @@ export function NewTabModal(props: Props): JSX.Element {
   const [err, setErr] = useState('')
   const available = useMemo(() => {
     if (!props.allowNotes) return []
+    // 备注类便签是产出的附属说明，不作为可执行任务投给 CLI
     if (props.allowCrossDirNotes) {
       const initialIds = new Set(props.initialNoteIds ?? [])
-      return (props.notes ?? []).filter((note) => initialIds.has(note.id) && note.status === 'todo')
+      return (props.notes ?? []).filter(
+        (note) => initialIds.has(note.id) && note.status === 'todo' && note.kind !== 'remark'
+      )
     }
-    return notesForDir(props.notes ?? [], workDir).filter((note) => !props.initialNoteIds || note.status === 'todo')
+    return notesForDir(props.notes ?? [], workDir).filter(
+      (note) => note.kind !== 'remark' && (!props.initialNoteIds || note.status === 'todo')
+    )
   }, [props.allowNotes, props.allowCrossDirNotes, props.notes, props.initialNoteIds, workDir])
   const [checked, setChecked] = useState<Set<string>>(
     () => new Set(available.filter((note) => props.initialNoteIds?.includes(note.id)).map((note) => note.id))
@@ -92,7 +112,6 @@ export function NewTabModal(props: Props): JSX.Element {
 
   const profile = props.profiles.find((p) => p.id === profileId)
   const cliInstalled = !!profile && !!props.clis.find((c) => c.id === profile.cli)?.installed
-  const executionMode = !!props.initialNoteIds || !!props.allowCrossDirNotes
   const ready = !!workDir.trim() && !sameDir(workDir, DEFAULT_NOTES_DIR) && cliInstalled && !busy && (!executionMode || picked.length > 0)
 
   const start = async (): Promise<void> => {
@@ -115,6 +134,8 @@ export function NewTabModal(props: Props): JSX.Element {
       if (executionMode && noteIds.length === 0) throw new Error('没有可发送的便签，请重新选择')
       if (omitted > 0) toast(`便签内容过长，已省略 ${omitted} 条`)
       await props.onStart(workDir, profile.id, profile.cli, text || undefined, noteIds)
+      // 发成功了才记这一次的选择，失败时别把用户的默认值覆盖掉
+      if (executionMode) rememberNoteExecPref({ workDir, profileId: profile.id })
     } catch (e) {
       setErr(e instanceof Error ? e.message : String(e))
       starting.current = false

@@ -6,13 +6,15 @@ import './approval.css'
 const modalStack: string[] = []
 
 /** 通用主动打开的模态容器：焦点圈定、Esc 关闭并回到原控件；backdropClose 时点蒙层也关闭。 */
-export function ModalFrame({ title, children, onClose, className = '', backdropClose = false }: {
+export function ModalFrame({ title, children, onClose, className = '', backdropClose = false, headerActions }: {
   title: string
   children: ReactNode
   onClose: () => void
   className?: string
   /** 点到对话框以外的蒙层时直接关闭（用于纯查看/草稿型弹窗；审批类保持默认不关） */
   backdropClose?: boolean
+  /** 标题栏右上角的额外控件，排在关闭 ✕ 左边 */
+  headerActions?: ReactNode
 }): JSX.Element {
   const id = useId()
   const root = useRef<HTMLDivElement>(null)
@@ -65,7 +67,7 @@ export function ModalFrame({ title, children, onClose, className = '', backdropC
   return createPortal(
     <div className={`approval-backdrop ${className}`} onMouseDown={backdropClose ? (event) => { if (event.target === event.currentTarget) onCloseRef.current() } : undefined}>
       <div ref={root} className="approval-dialog" role="dialog" aria-modal="true" aria-labelledby={id} tabIndex={-1}>
-        <header className="approval-dialog-header"><h2 id={id}>{title}</h2><button ref={close} className="dialog-close" type="button" onClick={onClose} aria-label="关闭对话框">✕</button></header>
+        <header className="approval-dialog-header"><h2 id={id}>{title}</h2><div className="approval-dialog-actions">{headerActions}<button ref={close} className="dialog-close" type="button" onClick={onClose} aria-label="关闭对话框">✕</button></div></header>
         <div className="approval-dialog-body">{children}</div>
       </div>
     </div>, document.body

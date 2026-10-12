@@ -13,26 +13,6 @@
   background: var(--danger, #d94a4a);
 }
 
-.shell-nav .has-badge {
-  position: relative;
-  padding-right: 64px;
-}
-
-.shell-nav-badge {
-  position: absolute;
-  top: 2px;
-  right: 4px;
-  padding: 1px 6px;
-  border: 1px solid var(--border);
-  border-radius: 999px;
-  background: var(--bg-panel);
-  color: var(--warn);
-  font-size: 10px;
-  font-weight: 400;
-  line-height: 16px;
-  white-space: nowrap;
-}
-
 .wb-main {
   position: relative;
 }
@@ -87,18 +67,4 @@
   align-items: center;
   gap: 2px;
   margin-left: auto;
-}
-
-/* 右侧栏兜底：认不到会话的 SSH 待办与问题出口 */
-.ssh-rail-todo {
-  flex: 0 0 auto;
-  height: 18px;
-  padding: 0 7px;
-  border: 1px solid var(--warn);
-  border-radius: 999px;
-  background: transparent;
-  color: var(--warn);
-  font-size: 11px;
-  line-height: 16px;
-  white-space: nowrap;
 }

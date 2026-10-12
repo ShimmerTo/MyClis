@@ -26,4 +26,5 @@ nsis:
   oneClick: false
   allowToChangeInstallationDirectory: true
   createDesktopShortcut: true
-  shortcutName: myclis
+  shortcutName: MyClis
+  include: build/installer.nsh

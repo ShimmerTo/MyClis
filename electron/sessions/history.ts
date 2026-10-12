@@ -13,6 +13,11 @@ function historyPath(): string {
 
 type Emitter = (channel: string, payload: unknown) => void
 
+/** cmd / gitbash 两种终端已经移除：历史里留着这两个值的旧记录统一按 PowerShell 显示 */
+function normalizeShell(record: HistoryRecord): HistoryRecord {
+  return record.shell === 'powershell' || record.shell === 'wsl' ? record : { ...record, shell: 'powershell' }
+}
+
 /** 同一条原生会话的标识；没有原生 id 的记录各算各的 */
 const nativeKey = (record: HistoryRecord): string =>
   record.nativeSessionId ? `${record.cli}|${record.nativeSessionId}` : ''
@@ -58,7 +63,7 @@ export class HistoryStore {
       if (Array.isArray(raw)) {
         this.items = dedupe(
           raw.filter((x): x is HistoryRecord => !!x && typeof x === 'object' && 'sessionId' in x)
-        )
+        ).map(normalizeShell)
       }
     } catch {
       this.items = []
@@ -99,6 +104,8 @@ export class HistoryStore {
         model: info.model,
         permissionMode: extra.permissionMode ?? prior.permissionMode,
         workDir: info.workDir,
+        // 子项目跟着这次启动的选择走；resume 没带新的就沿用原来那条对话的归属
+        extraWorkDirs: info.extraWorkDirs ?? prior.extraWorkDirs,
         shell: info.shell,
         // 起点仍是最初那次，终点清空表示这条对话又在跑
         endedAt: undefined
@@ -114,6 +121,7 @@ export class HistoryStore {
         model: info.model,
         permissionMode: extra.permissionMode,
         workDir: info.workDir,
+        extraWorkDirs: info.extraWorkDirs,
         shell: info.shell,
         startedAt: Date.now(),
         resumedFrom: extra.resumedFrom,
@@ -150,6 +158,51 @@ export class HistoryStore {
       }
     }
     if (touched) this.flush()
+  }
+
+  /** 会话首问或标题解析出来了，实时同步到历史记录 */
+  recordSessionHead(termId: string, head: { title?: string; initialQuery?: string }): void {
+    this.ensure()
+    let touched = false
+    for (const record of this.items) {
+      if (record.sessionId === termId) {
+        if (head.title && record.title !== head.title) {
+          record.title = head.title
+          touched = true
+        }
+        if (head.initialQuery && record.initialQuery !== head.initialQuery) {
+          record.initialQuery = head.initialQuery
+          touched = true
+        }
+        break
+      }
+      const child = record.children.find((c) => c.termId === termId)
+      if (child) {
+        if (head.title && child.title !== head.title) {
+          child.title = head.title
+          touched = true
+        }
+        if (head.initialQuery && child.initialQuery !== head.initialQuery) {
+          child.initialQuery = head.initialQuery
+          touched = true
+        }
+        break
+      }
+    }
+    if (touched) this.flush()
+  }
+
+  /**
+   * 手动改名（/myclis-rename）落到历史记录。名称跟着这条对话走：
+   * resume 会复用同一条记录（recordStart 的 prior 分支整条沿用），所以重启、接旧对话都不丢。
+   * 只认主会话那条，子终端另有自己的任务名。
+   */
+  recordManualName(termId: string, name: string): void {
+    this.ensure()
+    const record = this.find(termId)
+    if (!record || record.manualName === name) return
+    record.manualName = name
+    this.flush()
   }
 
   /** 终端退出：主终端记结束时间，子终端记在它自己的那条上 */

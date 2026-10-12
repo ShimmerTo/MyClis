@@ -8,3 +8,5 @@ release/
 .idea/
 .clichilds/
 .demovid/
+# 测试脚本把 Windows 临时路径（\tmp\myclis-note-*\…）当相对文件名落在仓库根的产物
+*myclis-note-*

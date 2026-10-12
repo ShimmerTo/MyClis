@@ -1,4 +1,5 @@
-import { DEFAULT_NOTES_DIR } from '@shared/types'
+import { useEffect, useState } from 'react'
+import { DEFAULT_NOTES_DIR, NOTE_STATUSES } from '@shared/types'
 import type { Note, NoteKind, NoteStatus } from '@shared/types'
 
 /** 取路径最后一段：提示文案与分组标题都用它 */
@@ -9,13 +10,16 @@ const STATUS_LABEL: Record<NoteStatus, string> = { todo: '未处理', doing: '�
 export const noteStatusLabel = (status: NoteStatus): string => STATUS_LABEL[status]
 
 /**
- * 是否显示已完成的便签：浮窗与管理页共用一份开关。
+ * 是否显示已完成的便签：浮窗与管理页共用一份开关，且要能跨视图实时同步。
  * 只记在前端（localStorage），不进配置 —— 它是「这次看列表」的临时视图，不是产品设置。
+ * 各视图不能再各自拷一份本地 state：一边标「已完成」时另一边要么消失要么留下，
+ * 状态看着「没同步」其实只是显隐口径分叉，所以这里改成订阅式共享值。
  */
 const SHOW_DONE_KEY = 'clichilds.notesShowDone'
 let showDoneCache: boolean | null = null
+const showDoneSubs = new Set<(value: boolean) => void>()
 
-export function notesShowDone(): boolean {
+function readShowDone(): boolean {
   if (showDoneCache !== null) return showDoneCache
   try {
     showDoneCache = localStorage.getItem(SHOW_DONE_KEY) === '1'
@@ -25,10 +29,158 @@ export function notesShowDone(): boolean {
   return showDoneCache
 }
 
+export function notesShowDone(): boolean {
+  return readShowDone()
+}
+
 export function rememberNotesShowDone(value: boolean): void {
   showDoneCache = value
   try {
     localStorage.setItem(SHOW_DONE_KEY, value ? '1' : '0')
+  } catch {
+    // 存不下就算了，不影响功能
+  }
+  for (const fn of [...showDoneSubs]) fn(value)
+}
+
+/** 订阅式读取「显示已完成」开关：任一处切换，其它视图立即跟着变。 */
+export function useNotesShowDone(): [boolean, (value: boolean) => void] {
+  const [value, setValue] = useState(readShowDone)
+  useEffect(() => {
+    showDoneSubs.add(setValue)
+    setValue(readShowDone())
+    return () => {
+      showDoneSubs.delete(setValue)
+    }
+  }, [])
+  return [value, rememberNotesShowDone]
+}
+
+/**
+ * 每个目录分组各自的状态筛选（多选，未处理 / 进行中 / 待测试 / 已完成）。
+ * 与「显示已完成」一样只记在前端（localStorage）：它决定的是「这次看哪些」，不是产品设置。
+ * 按目录分别记 —— 不同项目关注的状态不一样，上次看这个分组的选择就是下次的默认值。
+ */
+const STATUS_FILTER_KEY = 'clichilds.notesStatusFilter'
+/** 目录 -> 选中的状态；值为空数组视为「没存过」，走默认 */
+export type NoteStatusFilterMap = Partial<Record<string, NoteStatus[]>>
+
+/** 没存过时的默认：只看到手上的活，已完成要显式勾（与全局「显示已完成」一致） */
+export function defaultStatusFilter(showDone: boolean): NoteStatus[] {
+  return showDone ? [...NOTE_STATUSES] : NOTE_STATUSES.filter((status) => status !== 'done')
+}
+
+/** 目录归一 key：去掉尾部分隔符 + 统一正斜杠 + 忽略大小写 */
+export function dirKey(dir: string): string {
+  return dir.replace(/\\/g, '/').replace(/\/+$/, '').toLowerCase()
+}
+
+/** 读整张筛选表；坏数据（非法状态、空数组）按没存过处理 */
+export function readStatusFilters(): NoteStatusFilterMap {
+  try {
+    const raw = localStorage.getItem(STATUS_FILTER_KEY)
+    if (!raw) return {}
+    const parsed: unknown = JSON.parse(raw)
+    if (!parsed || typeof parsed !== 'object') return {}
+    const map: NoteStatusFilterMap = {}
+    for (const [dir, list] of Object.entries(parsed as Record<string, unknown>)) {
+      if (!Array.isArray(list)) continue
+      const kept = list.filter((item): item is NoteStatus => NOTE_STATUSES.includes(item as NoteStatus))
+      if (kept.length > 0) map[dirKey(dir)] = kept
+    }
+    return map
+  } catch {
+    return {}
+  }
+}
+
+export function rememberStatusFilters(map: NoteStatusFilterMap): void {
+  try {
+    localStorage.setItem(STATUS_FILTER_KEY, JSON.stringify(map))
+  } catch {
+    // 存不下就算了，不影响功能
+  }
+}
+
+/** 某个目录分组当前选中的状态；没存过就给默认 */
+export function statusFilterOf(map: NoteStatusFilterMap, dir: string, showDone: boolean): NoteStatus[] {
+  return map[dirKey(dir)] ?? defaultStatusFilter(showDone)
+}
+
+/** 改写某个目录的筛选：key 一律走 dirKey，读的时候才对得上 */
+export function withStatusFilter(
+  map: NoteStatusFilterMap,
+  dir: string,
+  list: NoteStatus[]
+): NoteStatusFilterMap {
+  return { ...map, [dirKey(dir)]: list }
+}
+
+/**
+ * 便签管理页里「目录分组」的排列顺序。
+ * 只决定这一页怎么摆，不改工作目录清单本身 —— 启动页、新建会话仍按 `cfg.workDirs` 的顺序，
+ * 所以与状态筛选一样记在 localStorage，不进配置。没排过的目录按原相对顺序落在末尾。
+ */
+const DIR_ORDER_KEY = 'clichilds.notesDirOrder'
+
+export function readDirOrder(): string[] {
+  try {
+    const raw = localStorage.getItem(DIR_ORDER_KEY)
+    if (!raw) return []
+    const parsed: unknown = JSON.parse(raw)
+    if (!Array.isArray(parsed)) return []
+    return parsed.filter((item): item is string => typeof item === 'string' && item.trim() !== '').map(dirKey)
+  } catch {
+    return []
+  }
+}
+
+export function rememberDirOrder(dirs: string[]): void {
+  try {
+    localStorage.setItem(DIR_ORDER_KEY, JSON.stringify(dirs.map(dirKey)))
+  } catch {
+    // 存不下就算了，不影响功能
+  }
+}
+
+/** 按记下来的顺序排目录；没记过的按原相对顺序留在末尾（sort 稳定，未排序项不会互相打乱） */
+export function sortDirsByOrder(dirs: string[], order: string[]): string[] {
+  const rank = new Map(order.map((dir, index) => [dirKey(dir), index]))
+  const unknown = Number.MAX_SAFE_INTEGER
+  return [...dirs].sort((a, b) => (rank.get(dirKey(a)) ?? unknown) - (rank.get(dirKey(b)) ?? unknown))
+}
+
+/**
+ * 便签页「执行便签」弹窗上次选的工作目录与 CLI。
+ * 它是「上次怎么发」的记忆，不是产品设置，所以与状态筛选同路走 localStorage；
+ * 目录被删、CLI 档案被删或没装时读出来用不上，就回落到弹窗原有的默认值。
+ */
+const NOTE_EXEC_PREF_KEY = 'clichilds.noteExecPref'
+
+export interface NoteExecPref {
+  workDir: string
+  profileId: string
+}
+
+export function readNoteExecPref(): NoteExecPref {
+  try {
+    const raw = localStorage.getItem(NOTE_EXEC_PREF_KEY)
+    if (!raw) return { workDir: '', profileId: '' }
+    const parsed: unknown = JSON.parse(raw)
+    if (!parsed || typeof parsed !== 'object') return { workDir: '', profileId: '' }
+    const { workDir, profileId } = parsed as Record<string, unknown>
+    return {
+      workDir: typeof workDir === 'string' ? workDir : '',
+      profileId: typeof profileId === 'string' ? profileId : ''
+    }
+  } catch {
+    return { workDir: '', profileId: '' }
+  }
+}
+
+export function rememberNoteExecPref(pref: NoteExecPref): void {
+  try {
+    localStorage.setItem(NOTE_EXEC_PREF_KEY, JSON.stringify(pref))
   } catch {
     // 存不下就算了，不影响功能
   }
@@ -52,7 +204,7 @@ export function bytesText(bytes?: number): string {
 
 /**
  * 工作目录比较口径：去掉尾部分隔符 + 忽略大小写。
- * 与 SessionHistoryRail 里的同名判定保持一致 —— 口径分叉会让 `d:\X` 与 `D:\X\`
+ * 与 historyCards.ts 里的同名判定保持一致 —— 口径分叉会让 `d:\X` 与 `D:\X\`
  * 被算成两个目录，浮窗里就看不到自己刚加的便签。
  */
 export function sameDir(a: string, b: string): boolean {
@@ -85,13 +237,13 @@ const TIME_OPTS: Intl.DateTimeFormatOptions = {
 /** 添加时间：列表里按本地时区展示 */
 export const noteStamp = (ts: number): string => new Date(ts).toLocaleString('zh-CN', TIME_OPTS)
 
-const KIND_LABEL: Record<NoteKind, string> = { text: '文本', file: '文件', url: '网址' }
+const KIND_LABEL: Record<NoteKind, string> = { text: '文本', file: '文件', url: '网址', remark: '备注' }
 
 export const noteKindLabel = (kind: NoteKind): string => KIND_LABEL[kind]
 
-/** 便签占用的一行摘要：文件/网址便签在列表里显示路径，文本便签显示正文首行 */
+/** 便签占用的一行摘要：文件/网址便签在列表里显示路径，文本/备注便签显示正文首行 */
 export function noteSummary(note: Note): string {
-  if (note.kind === 'text') {
+  if (note.kind === 'text' || note.kind === 'remark') {
     const first = note.content.split('\n').find((line) => line.trim()) ?? ''
     return first.length > 60 ? `${first.slice(0, 60)}…` : first
   }

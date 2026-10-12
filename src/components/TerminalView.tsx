@@ -7,8 +7,10 @@ import {
   scrollTerminalToBottom,
   scrollTerminalToTop
 } from '../terminalPool'
-import { PHASE_LABEL } from '../display'
+import { PHASE_LABEL, isQuestionTool } from '../display'
+import ToolIcon from './ToolIcon'
 import { useSettings } from '../store'
+import { dismissSessionEnd, isSessionEndDot, useSessionEndTick } from '../sessionEndState'
 
 /** 滚动条两端的热区：鼠标贴住终端右边缘、且落在上下这么高的一段里才浮出图标。
  *  热区比图标宽 —— 图标故意浮在滚动条左侧，不挡住拖滚动条。 */
@@ -176,24 +178,49 @@ export function TerminalStatus({ info, statusExtra, gitBranch }: TerminalStatusP
       .catch(() => undefined)
   }
 
+  useSessionEndTick()
+  const isEndDot = isSessionEndDot(info)
   const usage = info?.usage
   const tokenLine = usage ? usageLine(usage) : null
   const showToken = !!tokenLine
   const phase = info?.runtime.phase
-  const phaseLabel = phase ? PHASE_LABEL[phase] : '连接中'
-  // 已就绪 = 空闲常态，异常只在顶部主会话卡片与加载层里给（状态栏这格留着是噪音），两者都不占位
-  const showPhase = !info || (phase !== 'ready' && phase !== 'error')
+  const phaseLabel = isEndDot ? '会话已结束' : phase ? PHASE_LABEL[phase] : '连接中'
+  // 已就绪 = 空闲常态，异常只在顶部主会话卡片与加载层里给（状态栏这格留着是噪音），两者都不占位；SessionEnd 红点时始终展示
+  const showPhase = !info || (phase !== 'ready' && phase !== 'error') || isEndDot
   const bar = (floating: boolean): JSX.Element => (
-    <div className={`terminal-status${floating ? ' terminal-status-float' : ''}`}>
+    <div
+      className={`terminal-status${floating ? ' terminal-status-float' : ''}`}
+      onClick={() => {
+        if (info && isEndDot) dismissSessionEnd(info.id, info.runtime.sessionEndedAt)
+      }}
+    >
       {showPhase ? (
         <>
-          <span className={`status-dot ${phase ?? 'booting'}`} />
+          <span className={`status-dot ${isEndDot ? 'error' : (phase ?? 'booting')}`} />
           <span title={info?.runtime.message}>
             {info?.runtime.submissionUncertain ? '提交待确认' : phaseLabel}
           </span>
         </>
       ) : null}
       {info?.runtime.deliveryAttempt ? <span>· 第 {info.runtime.deliveryAttempt} 次投递</span> : null}
+      {/* hook 报上来的工具执行中：不用翻终端就能看到 CLI 正在跑哪个工具 */}
+      {info?.runtime.hookTool ? (
+        <span className="status-tool" title={info.runtime.hookTool.detail}>
+          <ToolIcon
+            spin
+            size={11}
+            kind={isQuestionTool(info.runtime.hookTool.tool) ? 'question' : 'tool'}
+          />
+          执行 {info.runtime.hookTool.tool}
+        </span>
+      ) : null}
+      {/* hook 报上来的待审批（permission_prompt 通知）：CLI 停在权限确认上时这行是唯一不用翻终端就能看到的信号 */}
+      {info?.runtime.hookApproval ? (
+        <span className="status-approval" title={info.runtime.hookApproval.detail}>
+          {info.runtime.hookApproval.kind === 'question' ? '待选择' : '待审批'} ·{' '}
+          {info.runtime.hookApproval.tool}
+        </span>
+      ) : null}
       {/* CLI 类型从顶部页卡挪到这里：页卡窄、放不下档案名 + 类型两串字 */}
       {info ? <span className="status-cli" title={`CLI 类型：${info.cli}`}>{info.cli}</span> : null}
       {workDir ? (

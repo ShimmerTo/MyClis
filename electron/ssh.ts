@@ -60,10 +60,7 @@ export function resolveSshScope(workDir: string): { scopeId: string; label: stri
   return { scopeId: createHash('sha256').update(identity).digest('hex'), label }
 }
 
-export function registerSsh(
-  getWin: () => BrowserWindow | null,
-  onSkillChange: () => Promise<void>
-) {
+export function registerSsh(getWin: () => BrowserWindow | null) {
   const service = createSshService({ dataDir: getDataDirectory() })
   const channels: string[] = []
   const resolvedScopes = new Map<string, string>()
@@ -120,15 +117,7 @@ export function registerSsh(
       if (!label) throw Object.assign(new Error(), { code: 'INVALID_PARAMS' })
       update = { ...update, action: { ...action, scopeLabel: label } }
     }
-    const result = await service.updateConfig(update)
-    if (update.action.type === 'setSkillEnabled') {
-      try {
-        await onSkillChange()
-      } catch {
-        throw Object.assign(new Error(), { code: 'SKILL_SYNC_FAILED' })
-      }
-    }
-    return result
+    return await service.updateConfig(update)
   })
   handle(CH.sshConnect, (request: Parameters<SshControlApi['connect']>[0]) => service.connect(request))
   handle(CH.sshDisconnect, (id: string) => service.disconnect(id))
@@ -160,10 +149,6 @@ export function registerSsh(
 
   return {
     service,
-    async skillEnabled(): Promise<boolean> {
-      const snapshot = await service.getSnapshot()
-      return snapshot.config.skillEnabled && !snapshot.error
-    },
     createMainEnv(sessionId: string, workDir: string, label: string, bridgeUrl: string) {
       const scope = resolveSshScope(workDir)
       resolvedScopes.set(scope.scopeId, scope.label)
@@ -193,12 +178,12 @@ export function registerSsh(
       const snapshot = await service.getSnapshot()
       let failure: unknown
       for (const scope of snapshot.config.scopes.filter(scope => scopeIds.has(scope.scopeId))) {
-        for (const grant of scope.grants.filter(grant => grant.enabled)) {
+        for (const connectionId of scope.connectionIds) {
           try {
             const current = await service.getSnapshot()
             await service.updateConfig({ expectedRevision: current.config.revision, action: {
               type: 'setAccess', scopeId: scope.scopeId, scopeLabel: scope.label,
-              connectionId: grant.connectionId, enabled: false
+              connectionId, enabled: false
             } })
           } catch (error) { failure ??= error }
         }

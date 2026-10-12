@@ -1,10 +1,3 @@
-/* 页面顶部标题行：标题在左，审批记录入口与操作按钮在右 */
-.db-head { display: flex; align-items: flex-start; gap: 10px; flex-wrap: wrap; margin-bottom: 16px; }
-.db-head-title { min-width: 0; }
-.db-head h1 { margin: 0; font-size: 21px; letter-spacing: .2px; }
-.db-head .sub { margin: 5px 0 0; color: var(--text-dim); font-size: 13px; }
-.db-head .spacer { flex: 1; }
-.db-head > button, .db-head > label { align-self: center; }
 .db-grid { display: grid; grid-template-columns: minmax(0, 1fr); gap: 12px; }
 .db-card { font-size: 13px; }
 .db-card p { margin: 0; overflow-wrap: anywhere; }
@@ -15,6 +8,9 @@
 .db-wide { grid-column: 1 / -1; }
 .db-form input:not([type=checkbox]), .db-form select, .db-form textarea { width: 100%; box-sizing: border-box; }
 .db-form textarea { resize: vertical; min-height: 88px; }
+/* SQLite 文件：路径输入框与「选择文件」同一行，按钮贴右侧 */
+.db-form .db-row { display: flex; align-items: center; gap: 8px; }
+.db-form .db-row input { flex: 1; min-width: 0; }
 .db-check, .db-form > .db-check { display: flex; flex-direction: row; align-items: center; gap: 7px; }
 .db-projects { display: flex; flex-wrap: wrap; gap: 8px 14px; padding-top: 10px; border-top: 1px solid var(--border); }
 .db-projects label { max-width: 100%; overflow-wrap: anywhere; }
@@ -23,8 +19,16 @@
 .db-spinner { display: inline-block; width: 12px; height: 12px; margin-right: 6px; vertical-align: -2px; border: 1.5px solid currentColor; border-right-color: transparent; border-radius: 50%; animation: db-spin .7s linear infinite; }
 @keyframes db-spin { to { transform: rotate(360deg); } }
 .db-status-trigger { -webkit-app-region: no-drag; white-space: nowrap; }
-.db-connections-modal .approval-dialog { width: min(580px, 94vw); }
-.db-connections-modal .approval-dialog-body > .path { margin: 0 0 14px; overflow-wrap: anywhere; }
+/* 终端界面的 Database 弹窗：与 SSH 弹窗同口径，整页塞进去、内容区自己滚 */
+.db-manager-modal .approval-dialog { width: min(1160px, 96vw); height: calc(100dvh - 58px); }
+.db-manager-modal .approval-dialog-body { display: flex; flex-direction: column; }
+/* 弹窗里卡片撑满：shell-pane 的子元素默认限宽居中，与 SSH 弹窗放开 max-width 同口径 */
+.db-manager-modal .db-page > .shell-pane > * { max-width: none; }
+/* 连接编辑器是单列表单，比默认审批弹窗窄一点，输入框不至于拉太长 */
+.db-editor-modal .approval-dialog { width: min(800px, 94vw); }
+.db-page { display: flex; flex-direction: column; min-width: 0; min-height: 0; flex: 1; }
+/* 弹窗形态的操作行：只有审批记录入口，「新建连接」留在整页标题栏，不重复整页标题 */
+.db-tools { display: flex; align-items: center; justify-content: flex-end; flex-wrap: wrap; gap: 8px; margin: 0 0 12px; }
 .db-history-trigger { display: inline-flex; align-items: center; gap: 5px; height: 26px; padding: 0 9px; font-size: 12px; color: var(--text-dim); }
 .db-history-trigger svg { flex: none; }
 .db-history-trigger strong { color: var(--warn); font-weight: 600; }

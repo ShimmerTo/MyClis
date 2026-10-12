@@ -5,7 +5,8 @@ import { CH } from '../../shared/types'
 import type { OutputArtifact, OutputBundle, OutputMedia, OutputProducer, PresentRequest, TerminalInfo } from '../../shared/types'
 import type { TerminalManager } from '../pty/terminals'
 import { getAdapter } from '../cli/registry'
-import { IMAGES, toDataUrl } from '../media'
+import { IMAGES, VIDEOS, toDataUrl } from '../media'
+import { OUTPUT_SCHEME } from './protocol'
 
 type Emitter = (channel: string, payload: unknown) => void
 const MARKDOWN = new Set(['.md', '.markdown'])
@@ -84,14 +85,26 @@ export class OutputStore {
     return hit.map((item) => ({ ...item, artifacts: item.artifacts.map((a) => ({ ...a })) }))
   }
 
-  read(sessionId: string, artifactId: string): { media: OutputMedia; text?: string; dataUrl?: string } {
+  read(sessionId: string, artifactId: string): { media: OutputMedia; text?: string; dataUrl?: string; url?: string } {
     const bundle = this.list(sessionId).find((item) => item.artifacts.some((a) => a.id === artifactId))
     const artifact = bundle?.artifacts.find((item) => item.id === artifactId)
     if (!bundle || !artifact) throw new Error('输出文件不存在')
     if (artifact.media === 'url') return { media: 'url', text: artifact.path }
+    if (artifact.media === 'video') return { media: 'video', url: `${OUTPUT_SCHEME}://artifact/${artifact.id}` }
     const checked = this.resolveArtifact(bundle.workDir, artifact.path, artifact.label)
     if (checked.media === 'markdown') return { media: 'markdown', text: readFileSync(checked.path, 'utf-8') }
     return { media: 'image', dataUrl: toDataUrl(checked.path) }
+  }
+
+  /** 播放协议按 id 反查视频路径：只认已发布的视频产物，找不到就返回 undefined */
+  videoPath(artifactId: string): string | undefined {
+    for (const list of this.bundles.values()) {
+      for (const bundle of list) {
+        const hit = bundle.artifacts.find((item) => item.id === artifactId)
+        if (hit) return hit.media === 'video' ? hit.path : undefined
+      }
+    }
+    return undefined
   }
 
   /** 资源管理器定位用：返回产物在本机的绝对路径（渲染层不自己拼路径）；网址产出没有本地文件 */
@@ -127,9 +140,16 @@ export class OutputStore {
     const stat = statSync(actual)
     if (!stat.isFile()) throw new Error(`输出路径不是文件：${candidate}`)
     const ext = extname(actual).toLowerCase()
-    const media = MARKDOWN.has(ext) ? 'markdown' : IMAGES.has(ext) ? 'image' : undefined
+    const media = MARKDOWN.has(ext)
+      ? 'markdown'
+      : IMAGES.has(ext)
+        ? 'image'
+        : VIDEOS.has(ext)
+          ? 'video'
+          : undefined
     if (!media) throw new Error(`不支持的输出文件类型：${ext || '无扩展名'}`)
-    const cap = media === 'markdown' ? 5 * 1024 * 1024 : 20 * 1024 * 1024
+    // 视频按流式播放（走自定义协议），只在这里挡住离谱的体积
+    const cap = media === 'markdown' ? 5 * 1024 * 1024 : media === 'image' ? 20 * 1024 * 1024 : 200 * 1024 * 1024
     if (stat.size > cap) throw new Error(`输出文件过大：${candidate}`)
     return { id: randomUUID(), label: label?.trim() || basename(actual), path: actual, media, bytes: stat.size, mtime: stat.mtimeMs }
   }

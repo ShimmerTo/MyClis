@@ -7,7 +7,10 @@ import { useSshScope, useSshScopes, useSshStore } from './store'
 import { SshStoreNotice } from './ui'
 import './ssh.css'
 
-/** SSH 内容页，由宿主提供菜单和 AppShell；不自动连接或请求授权。 */
+/**
+ * SSH 内容页，由宿主提供菜单和 AppShell；不自动连接或请求授权。
+ * 整页与状态栏弹窗共用同一份内容，「新建连接」只在整页标题栏上。
+ */
 export function SshPageContent({ workDir }: { workDir?: string }): JSX.Element {
   const { cfg, loadError: settingsError } = useSettings()
   const { snapshot, loadError } = useSshStore()
@@ -23,14 +26,36 @@ export function SshPageContent({ workDir }: { workDir?: string }): JSX.Element {
   </div>
 }
 
+/** 状态栏 SSH 入口的图标：两台叠放的服务器（与左侧菜单 SSH 项同一形状，缩到 16 网格细线） */
+function IconSsh(): JSX.Element {
+  return (
+    <svg
+      viewBox="0 0 16 16"
+      width="13"
+      height="13"
+      fill="none"
+      stroke="currentColor"
+      strokeWidth="1.1"
+      strokeLinecap="round"
+      strokeLinejoin="round"
+      aria-hidden="true"
+      focusable="false"
+    >
+      <rect x="1.5" y="2.8" width="13" height="5" rx="1.4" />
+      <rect x="1.5" y="10.2" width="13" height="5" rx="1.4" />
+      <path d="M4.3 5.3h.01M4.3 12.7h.01" />
+    </svg>
+  )
+}
+
 /** 工作台状态入口：始终可打开，持续显示当前项目全部已启用免审批数。 */
 export function SshStatusTrigger({ workDir }: { workDir: string }): JSX.Element {
   const { snapshot, loadError } = useSshStore()
   const { scope, error } = useSshScope(workDir)
   const [open, setOpen] = useState(false)
   const access = snapshot?.config.scopes.find((item) => item.scopeId === scope?.scopeId)
-  const grants = access?.grants ?? []
-  const allowCount = grants.filter((grant) => grant.enabled && grant.commandPolicy === 'allow').length
+  const connectionIds = access?.connectionIds ?? []
+  const allowCount = connectionIds.filter((id) => snapshot?.config.connections.find((profile) => profile.id === id)?.commandPolicy === 'allow').length
   const runtimes = snapshot?.connections.filter((connection) => connection.scopeId === scope?.scopeId && !!scope) ?? []
   const connected = runtimes.filter((runtime) => runtime.state === 'connected').length
   const unresolved = runtimes.find((runtime) => ['host_key_required', 'auth_required', 'connecting', 'failed'].includes(runtime.state))
@@ -38,9 +63,16 @@ export function SshStatusTrigger({ workDir }: { workDir: string }): JSX.Element 
   const running = snapshot?.requests.filter((request) => request.scopeId === scope?.scopeId && ['ready', 'executing'].includes(request.state)).length ?? 0
   const status = loadError || error || snapshot?.error ? '有报错' : connected ? `已连接 ${connected}` : unresolved ? '等待处理' : '未连接'
   return <>
-    <button className={`ssh-status-trigger ${allowCount ? 'ssh-warning' : ''}`} type="button" onClick={() => setOpen(true)} title={`${workDir}\nSSH ${connected}/${grants.length}（已连接/已关联） · ${status} · 等你批准 ${pending} 条 · 正在执行 ${running} 条`}>
-      SSH {connected}/{grants.length}{allowCount > 0 && <strong> · 不再询问 {allowCount}</strong>}
+    <button
+      className={`ssh-status-trigger ${allowCount ? 'ssh-warning' : ''}`}
+      type="button"
+      onClick={() => setOpen(true)}
+      title={`${workDir}\nSSH ${connected}/${connectionIds.length}（已连接/已关联） · ${status} · 等你批准 ${pending} 条 · 正在执行 ${running} 条`}
+      aria-label={`SSH：已连接 ${connected} / 已关联 ${connectionIds.length}`}
+    >
+      <IconSsh />
+      <span className="status-count">{connected}/{connectionIds.length}</span>
     </button>
-    {open && <ModalFrame title="SSH" className="ssh-manager-modal" onClose={() => setOpen(false)}><ErrorBoundary label="SSH 面板"><SshPageContent workDir={workDir} /></ErrorBoundary></ModalFrame>}
+    {open && <ModalFrame title="SSH" className="ssh-manager-modal" backdropClose onClose={() => setOpen(false)}><ErrorBoundary label="SSH 面板"><SshPageContent workDir={workDir} /></ErrorBoundary></ModalFrame>}
   </>
 }

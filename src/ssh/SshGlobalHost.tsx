@@ -4,7 +4,7 @@ import { ApprovalHost, isExpired, formatLocalDate, ModalFrame, useApprovalClock,
 import { dismissSshNotice, dismissSshToast, refreshSsh, reportSshError, setSshUi, sshApi, sshError, useSshAction, useSshStore } from './store'
 import { mountSshTerminal, disposeSshTerminal, reconcileSshTerminals } from './terminalPool'
 import { SshRequestResult } from './Records'
-import { ActionFeedback, authorizationLabel, connectionLabels, Field, requestLabels, SshStoreNotice, sshRequestKey, sshTarget } from './ui'
+import { ActionFeedback, authorizationLabel, Field, requestLabels, SshStoreNotice, sshRequestKey, sshTarget } from './ui'
 import './ssh.css'
 
 function ChallengeDialog({ challenge, snapshot, onClose }: { challenge: SshChallenge; snapshot: SshSnapshot; onClose: () => void }): JSX.Element {
@@ -93,12 +93,10 @@ function TerminalDialog({ terminal, snapshot, onClose }: { terminal: SshTerminal
   const action = useSshAction()
   const profile = snapshot.config.connections.find((item) => item.id === terminal.connectionId)
   const scope = snapshot.config.scopes.find((item) => item.scopeId === terminal.scopeId)
-  const runtime = snapshot.connections.find((item) => item.id === terminal.runtimeId)
   const title = `${profile ? sshTarget(profile) : '这台服务器已删除'} · ${terminal.scopeId ? scope?.label ?? terminal.scopeId : '你自己在用的终端'}`
-  return <ModalFrame title={title} className={`ssh-terminal-modal ${maximized ? 'ssh-maximized' : ''}`} onClose={onClose}>
+  return <ModalFrame title={title} className={`ssh-terminal-modal ${maximized ? 'ssh-maximized' : ''}`} backdropClose onClose={onClose}
+    headerActions={<button type="button" className="ssh-window-btn" onClick={() => setMaximized((value) => !value)}>{maximized ? '还原' : '最大化'}</button>}>
     <div className="ssh-ui ssh-terminal-layout">
-      <div className="ssh-row"><strong className="ssh-warning">这是你手敲的终端，不做任何限制</strong><span>{runtime ? connectionLabels[runtime.state] : '连接已经不在了'}</span><button type="button" onClick={() => setMaximized((value) => !value)}>{maximized ? '还原' : '最大化'}</button></div>
-      <p className="ssh-muted">只能打字和粘文字，图片和截图路径不会自动插进来。点「收起」只是把窗口藏起来，shell 还在远端跑着；再点出来会给你看最近的内容。</p>
       <TerminalSurface terminalId={terminal.id} />
       <ActionFeedback {...action} />
       {confirmClose && <div className="ssh-confirm"><p>关掉这个终端只是退出这个 shell，已经在服务器上跑起来的命令不会停，也不会撤销。</p><button type="button" disabled={action.busy} onClick={() => { void action.run(async () => {
@@ -184,7 +182,7 @@ export function SshGlobalHost({ activeSessionId, inlineContainer }: { activeSess
       onOpenDetail={(approvalId) => setSshUi({ approvalId })} onDecision={decide}
       busyIds={disabledIds} errors={errors} disabled={!!loadError || !!snapshot?.error}
       renderOutcome={(id) => { const request = requests.find((item) => sshRequestKey(item) === id); return request ? <SshRequestResult key={id} request={request} /> : null }} />
-    {ui.queueOpen && <ModalFrame title="SSH 等你处理的事" onClose={closeQueue}><div className="ssh-ui">
+    {ui.queueOpen && <ModalFrame title="SSH 等你处理的事" backdropClose onClose={closeQueue}><div className="ssh-ui">
       <SshStoreNotice />
       {notices.map((notice) => <div key={notice.id} className="ssh-error" role="alert">{notice.message} <button type="button" onClick={() => dismissSshNotice(notice.id)}>知道了</button></div>)}
       <h3>等你批准的命令</h3><p className="ssh-muted">这里列出各个会话发来的命令申请；不在当前会话的也能在这里批，但只表示放行这一次。</p>
@@ -205,7 +203,7 @@ export function SshGlobalHost({ activeSessionId, inlineContainer }: { activeSess
       })}
       <button type="button" onClick={() => { void refreshSsh() }}>重新读一遍 SSH 状态</button>
     </div></ModalFrame>}
-    {ui.challengeId && snapshot && (challenge ? <ChallengeDialog key={challenge.id} challenge={challenge} snapshot={snapshot} onClose={() => setSshUi({ challengeId: undefined })} /> : <ModalFrame title="这次认证已经结束了" onClose={() => setSshUi({ challengeId: undefined })}><p>要么已经处理完，要么过期了，要么连接被关掉了。请回 SSH 页面看真实状态，系统不会接着跑刚才那一步。</p></ModalFrame>)}
-    {ui.terminalId && snapshot && (terminal ? <TerminalDialog key={terminal.id} terminal={terminal} snapshot={snapshot} onClose={() => setSshUi({ terminalId: undefined })} /> : <ModalFrame title="终端已经关闭，或者状态还没同步" onClose={() => setSshUi({ terminalId: undefined })}><p>不会自动给你开一个新的 shell。</p><button type="button" onClick={() => { void refreshSsh() }}>重新读一遍状态</button></ModalFrame>)}
+    {ui.challengeId && snapshot && (challenge ? <ChallengeDialog key={challenge.id} challenge={challenge} snapshot={snapshot} onClose={() => setSshUi({ challengeId: undefined })} /> : <ModalFrame title="这次认证已经结束了" backdropClose onClose={() => setSshUi({ challengeId: undefined })}><p>要么已经处理完，要么过期了，要么连接被关掉了。请回 SSH 页面看真实状态，系统不会接着跑刚才那一步。</p></ModalFrame>)}
+    {ui.terminalId && snapshot && (terminal ? <TerminalDialog key={terminal.id} terminal={terminal} snapshot={snapshot} onClose={() => setSshUi({ terminalId: undefined })} /> : <ModalFrame title="终端已经关闭，或者状态还没同步" backdropClose onClose={() => setSshUi({ terminalId: undefined })}><p>不会自动给你开一个新的 shell。</p><button type="button" onClick={() => { void refreshSsh() }}>重新读一遍状态</button></ModalFrame>)}
   </>
 }

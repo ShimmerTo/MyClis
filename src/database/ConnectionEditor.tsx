@@ -6,11 +6,12 @@ import { saveDatabase, useDatabaseAction } from './store'
 
 export const kindLabels: Record<DatabaseKind, string> = { mysql: 'MySQL / MariaDB', postgres: 'PostgreSQL', mssql: 'SQL Server', sqlite: 'SQLite' }
 const ports: Record<DatabaseKind, number> = { mysql: 3306, postgres: 5432, mssql: 1433, sqlite: 1 }
-export function ConnectionEditor({ profile, revision, onClose }: { profile?: DbProfile; revision: number; onClose: () => void }): JSX.Element {
-  const [draft, setDraft] = useState<DbProfileInput>(() => ({ name: profile?.name ?? '', kind: profile?.kind ?? 'mysql', host: profile?.host ?? '127.0.0.1', port: profile?.port ?? 3306,
-    database: profile?.database ?? '', username: profile?.username ?? '', filename: profile?.filename ?? '', tls: profile?.tls ?? false,
-    sshConnectionId: profile?.sshConnectionId, approvalTables: profile?.approvalTables ?? [] }))
-  const [password, setPassword] = useState(''), [changePassword, setChangePassword] = useState(!profile?.hasPassword)
+export function ConnectionEditor({ profile, duplicate, revision, onClose }: { profile?: DbProfile; duplicate?: DbProfile; revision: number; onClose: () => void }): JSX.Element {
+  const src = profile ?? duplicate
+  const [draft, setDraft] = useState<DbProfileInput>(() => ({ name: profile?.name ?? (duplicate ? `${duplicate.name}（副本）` : ''), kind: src?.kind ?? 'mysql', host: src?.host ?? '127.0.0.1', port: src?.port ?? 3306,
+    database: src?.database ?? '', username: src?.username ?? '', filename: src?.filename ?? '', tls: src?.tls ?? false,
+    sshConnectionId: src?.sshConnectionId, approvalTables: src?.approvalTables ?? [] }))
+  const [password, setPassword] = useState(''), [changePassword, setChangePassword] = useState(!src?.hasPassword)
   const [tables, setTables] = useState(profile?.approvalTables.join('\n') ?? ''), [validation, setValidation] = useState('')
   const [expectedRevision] = useState(revision)
   const action = useDatabaseAction(), ssh = useSshStore()
@@ -21,9 +22,11 @@ export function ConnectionEditor({ profile, revision, onClose }: { profile?: DbP
     setValidation('')
     const input: DbProfileInput = { ...draft, approvalTables: tables.split(/[\n,，]/).map(t => t.trim()).filter(Boolean),
       ...(changePassword ? { password } : {}), ...(!network ? { host: '', port: 1, database: '', username: '', sshConnectionId: undefined, tls: false, password: '' } : {}) }
-    void action.run(async () => { await saveDatabase({ type: 'saveConnection', id: profile?.id, profile: input }, expectedRevision); setPassword(''); onClose() })
+    // 复制默认沿用原连接的密码：只把源 id 交给主进程搬运凭据，密码本身不经过渲染层
+    const copyFrom = duplicate && !profile && network && !changePassword && duplicate.hasPassword ? duplicate.id : undefined
+    void action.run(async () => { await saveDatabase({ type: 'saveConnection', id: profile?.id, profile: input, ...(copyFrom ? { copyPasswordFrom: copyFrom } : {}) }, expectedRevision); setPassword(''); onClose() })
   }
-  return <ModalFrame title={profile ? '编辑 Database 连接' : '新建 Database 连接'} onClose={onClose}>
+  return <ModalFrame className="db-editor-modal" title={profile ? '编辑 Database 连接' : duplicate ? '复制为新连接' : '新建 Database 连接'} backdropClose onClose={onClose}>
     <form className="db-editor" onSubmit={event => { event.preventDefault(); save() }}>
       <fieldset className="db-form" disabled={action.busy}>
         <label>名称<input required maxLength={120} value={draft.name} onChange={event => patch({ name: event.target.value })} /></label>
@@ -39,7 +42,8 @@ export function ConnectionEditor({ profile, revision, onClose }: { profile?: DbP
           </select><small className="hint">桥接时数据库地址从 SSH 服务器访问；不会授予 SSH 命令权限。</small></label>
           {ssh.loadError && <p className="error db-wide">{ssh.loadError}</p>}
           <label className="db-check db-wide"><input type="checkbox" checked={draft.tls} onChange={event => patch({ tls: event.target.checked })} />启用 TLS（验证服务器证书）</label>
-          {profile?.hasPassword && <label className="db-check db-wide"><input type="checkbox" checked={changePassword} onChange={event => setChangePassword(event.target.checked)} />修改已保存的密码</label>}
+          {src?.hasPassword && <label className="db-check db-wide"><input type="checkbox" checked={changePassword} onChange={event => setChangePassword(event.target.checked)} />{profile ? '修改已保存的密码' : '换成新密码'}</label>}
+          {!changePassword && src?.hasPassword && <small className="hint db-wide">{profile ? '不勾选就保持现在保存的密码。' : '复制会带上原连接已保存的密码。'}</small>}
           {changePassword && <label className="db-wide">密码<input type="password" autoComplete="new-password" maxLength={8192} value={password} onChange={event => setPassword(event.target.value)} /><small className="hint">使用 Windows 凭据加密保存，不提供给 CLI；留空表示空密码。</small></label>}
         </> : <label className="db-wide">SQLite 文件<div className="db-row"><input readOnly required value={draft.filename} /><button type="button" onClick={() => { void action.run(async () => { const filename = await window.clichilds.databasePickFile(); if (filename) patch({ filename }) }) }}>选择文件</button></div></label>}
         <label className="db-wide">SELECT 需要批准的表<textarea rows={4} value={tables} onChange={event => setTables(event.target.value)} placeholder={'每行一个表名，例如 users 或 public.users'} /><small className="hint">适用于所有关联项目；同名表保守地一起保护，联表和子查询也检查。</small></label>

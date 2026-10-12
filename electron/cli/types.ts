@@ -38,6 +38,30 @@ export interface SessionHead {
 }
 
 /**
+ * 托管 hooks 要挂的应用事件。与各家的命令行事件名不必相同，
+ * 对应关系由适配器在 hookEventMap 里声明。
+ */
+export type ManagedHookEvent =
+  | 'SessionStart'
+  | 'SessionEnd'
+  | 'UserPromptSubmit'
+  | 'Stop'
+  | 'PostInvocation'
+  | 'PreToolUse'
+  | 'PostToolUse'
+  | 'Notification'
+
+/** 一个应用事件在本 CLI 里落在哪个事件、什么形态 */
+export interface HookBinding {
+  /** CLI 自己的 hook 事件名 */
+  cliEvent: string
+  /** 工具类事件的工具名匹配式；agy 用 `*` 表示所有工具 */
+  matcher?: string
+  /** true = 该事件下直接挂 handler 列表，不再包 matcher 分组（agy 的 Stop / PreInvocation） */
+  flat?: boolean
+}
+
+/**
  * 层1 投递的引用：正文已写进工作目录内的临时文件，命令行只带这一句引导语和文件路径。
  * 这样换行、引号、长度上限、粘贴折叠四件事都不再影响投递。
  */
@@ -88,8 +112,12 @@ export interface CliAdapter {
   label: string
   /** PATH 上可能命中多个，取第一个真实存在的 */
   candidates: string[]
-  /** 额外已知安装位置（qoder 的 PATH `qoder` 是 IDE 启动器，故用显式路径兜底） */
-  knownExes: () => string[]
+  /**
+   * 额外已知安装位置（qoder 的 PATH `qoder` 是 IDE 启动器，故用显式路径兜底）。
+   * home 是目标环境的家目录（Windows 绝对路径或 WSL 的 UNC）；
+   * WSL 探测不看这里 —— 发行版内没有 .cmd 这回事，只认 `command -v` 的原生命名。
+   */
+  knownExes: (home: string) => string[]
   /** 此 CLI 实际支持的权限模式，供设置页动态展示 */
   permissionOptions: CliPermissionOption[]
   /**
@@ -97,8 +125,60 @@ export interface CliAdapter {
    * extraPrompt 是应用要追加给 CLI 的系统提示（启动注入），各 CLI 自己挑参数与位置。
    */
   launchArgs: (bin: string, model: string, permissionMode?: string, extraPrompt?: string) => string[]
-  /** 本 CLI 用户级配置下，skills/自定义命令可写入的目录 */
-  skillTargets: () => SkillTarget[]
+  /** 本 CLI 用户级配置下，skills/自定义命令可写入的目录（相对目标环境家目录，结构两边一致） */
+  skillTargets: (home: string) => SkillTarget[]
+  /**
+   * 托管 hooks 写进哪个文件、以什么形态。只有支持 hooks 的 CLI 才给 ——
+   * 安装时只追加指向本应用脚本的那几条，卸载只摘这几条，用户自己的配置不动。
+   * settings = 挂在用户 settings.json 的 `hooks` 字段里（codebuddy / qoder）；
+   * hooks-json = 独立的 hooks.json，根底下就是 `hooks`（codex）；
+   * named-hooks-json = hooks.json 的顶层是 hook 名，事件挂在名字下（agy）。
+   * environments 收窄这套 hooks 在哪些环境里真能拿到东西：agy 实测在 Windows 上只执行命令、
+   * 不把 payload 写进 stdin，挂上去只是每次调用前空跑一趟，那就不在 Windows 侧写。
+   */
+  hookConfig?: (home: string) => {
+    path: string
+    style: 'settings' | 'hooks-json' | 'named-hooks-json'
+    environments?: ('windows' | 'wsl')[]
+  }
+  /** named-hooks-json 形态下，本应用那几条 hook 用的名字 */
+  hookName?: string
+  /**
+   * 各家的 hook 事件集不同：这里声明「应用要的事件在本 CLI 里叫什么、什么形态」。
+   * 没列出来的事件就是这一家不支持 —— 挂上去只会每次白白跑一趟上报。
+   * 省略 = 全部同名同形态（qoder / codebuddy / codex）。
+   */
+  hookEventMap?: Partial<Record<ManagedHookEvent, HookBinding>>
+  /**
+   * hooks 需要功能开关才生效的 CLI（codex 要 `[features] codex_hooks = true`）。
+   * 开关在 TOML 里，所以给的是文件与键路径；打开时记下原值，卸载时按原值还原。
+   */
+  hookFeature?: (home: string) => { path: string; section: string; key: string }
+  /**
+   * 有没有 permission_prompt / idle_prompt 这类 Notification 事件（待审批的另一路来源）。
+   * 省略 = 有（codebuddy / qoder）；codex 没有这套事件，别为它白跑一趟 POST。
+   */
+  hookNotification?: boolean
+  /**
+   * hook 的裁决响应这个 CLI 认不认。
+   * hookSpecificOutput = Claude 系那套 `hookSpecificOutput.permissionDecision`（codebuddy / qoder）；
+   * plain = 顶层就是 `decision` 字段（agy）。
+   * codex 的 PreToolUse 只实现了 deny（allow 属「解析但不支持」），pi 的 tool_call 只能 block ——
+   * 这两家挂 PreToolUse 只用来上报，不回裁决。
+   */
+  hookSupportsDecision?: boolean
+  hookDecisionFormat?: 'hookSpecificOutput' | 'plain'
+  /**
+   * 本机哪几个工具是「停下来问用户选哪个」（AskUserQuestion 这类）。
+   * 它不弹权限框、不上报 notification，CLI 只是停在选项上等你点；
+   * 只能从 PreToolUse 的工具名认出来，认不出就会把它画成「正在执行工具」或干脆一个静态点。
+   */
+  hookQuestionTools?: string[]
+  /**
+   * 没有 settings hooks、只有扩展机制的 CLI（pi）走这里：把上报扩展脚本拼进启动参数。
+   * 好处是不碰用户目录（扩展随命令行加载），关掉开关只是不再带这个参数。
+   */
+  hookExtensionArgs?: (script: string) => string[]
   /**
    * 启动握手：CLI 启动期对特定界面自动按键。
    * 返回要发送的按键，或 undefined 不处理。由终端在输出稳定后调用。
@@ -109,7 +189,8 @@ export interface CliAdapter {
 
   /**
    * 用指定模型跑一次非交互最小测试的命令行（省略 = 设置页不提供测试按钮）。
-   * 模型为空表示测 CLI 自己的默认模型；实现里不要带任何权限参数。
+   * 模型为空表示测 CLI 自己的默认模型；原则上不带权限参数，
+   * 但 headless 下会因工具权限被自动拒绝而拿不到任何输出的 CLI（实测 agy / WSL 就是如此）可以带。
    */
   testArgs?: (bin: string, model: string) => string[]
   /**
@@ -134,8 +215,11 @@ export interface CliAdapter {
     sessionId: string,
     extraPrompt?: string
   ) => string[]
-  /** 该 CLI 存放会话 transcript 的根目录 */
-  sessionRoot: () => string
+  /**
+   * 该 CLI 存放会话 transcript 的根目录。返回的永远是主进程 fs 能直接用的形态
+   * （WSL 即 `\\wsl.localhost\<distro>\home\<user>\...`），POSIX 形态由使用点现转。
+   */
+  sessionRoot: (home: string) => string
   /**
    * 用原生 id 匹配 transcript 文件名。目录名对 cwd 的编码规则三家各不相同，
    * 所以一律「在 root 下递归找文件名」，不猜目录。
@@ -143,10 +227,33 @@ export interface CliAdapter {
   sessionFileMatch: (sessionId: string) => RegExp
   /** 从 sessionRoot 往下递归的最大层数（codex 按年月日分目录，需要更深） */
   sessionScanDepth?: number
+  /**
+   * 递归扫描会话目录时，是否允许进入某个子目录。
+   * 默认全部允许；agy 这类在 brain/<id> 下存在庞大项目树的 CLI 可在此剪枝（只进 .system_generated 与 logs）。
+   */
+  shouldDescendDirectory?: (name: string, depth: number) => boolean
   /** 把一行已解析的 jsonl 记录归一化进 out；无关记录直接返回 */
   parseTranscript?: (line: Record<string, unknown>, out: ChatEntry[]) => void
   /** 从原生 transcript 的一行提取 token/cost 使用事件。 */
   parseUsage?: (line: Record<string, unknown>) => UsageSample | undefined
   /** 从文件前几行提取 cwd / 开始时间 / 标题 */
   readSessionHead?: (lines: string[]) => SessionHead
+  /**
+   * 按会话 id 给出 cwd 与标题。只有 transcript 里没有这些字段的 CLI 才需要 ——
+   * agy 的正文落在 `brain/<id>/` 下，cwd 只在它自己的 sqlite 会话索引里。
+   * 拿不到就返回空表，别用文件改动时间之类的猜。
+   */
+  readSessionIndex?: (home: string) => Map<string, SessionHead>
+  /**
+   * 该 CLI 每次会话都自动加载的用户级规则文件（md）。
+   * 没有追加系统提示参数的 CLI 走它做启动注入（agy 加载的是 `~/.gemini/GEMINI.md`）：
+   * 由注入器按起止标记整块写入，重复写不叠加、换会话就替换、卸载时整块摘掉。
+   */
+  rulesFile?: (home: string) => string
+  /**
+   * 自带更新子命令、又不通过 npm 分发的 CLI（qoder / agy）：升级就是跑 `<bin> update`。
+   * probe 用来在每次升级前核对这个二进制的帮助里确实写着 update —— 版本换了能力可能没了，
+   * 照着旧默认直接执行只会得到一个看不懂的失败。
+   */
+  nativeUpdate?: { args: string[]; probe: RegExp }
 }

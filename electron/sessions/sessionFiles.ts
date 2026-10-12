@@ -1,7 +1,14 @@
-import { closeSync, openSync, readdirSync, readSync, statSync } from 'fs'
+/**
+ * 这一层的文件 IO 一律异步。
+ * 会话目录要递归枚举成百上千个文件，其中一半在 WSL 那边 —— 主进程 fs 是跨 9P/UNC 直接读它的，
+ * 每一次 stat / read 都要等一次来回。同步写法的代价是把整个主进程（也就是整个界面）按住：
+ * 实测 Windows + 发行版两环境整表回填 0.6~1s（冷盘更久），这段时间窗口连重绘都没有。
+ * 改成 await 之后，等待的这段时间主线程还能继续处理 IPC 与渲染，列表该 loading 就 loading。
+ */
+import { open, readdir, stat } from 'node:fs/promises'
 import { join } from 'path'
 import type { ChatEntry } from '../../shared/types'
-import type { CliAdapter } from '../cli/types'
+import type { CliAdapter, SessionHead } from '../cli/types'
 
 export interface SessionFile {
   file: string
@@ -11,29 +18,62 @@ export interface SessionFile {
 
 const ID_IN_NAME = /[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}/i
 
-/** 文件名里的原生 id（四家都把 uuid 原样写进文件名） */
+/**
+ * 文件归属的原生会话 id。
+ * 多数 CLI 把 uuid 写进文件名（codex / codebuddy / pi），但把会话正文放在 `<id>/…` 目录树里的
+ * （agy 是 `brain/<id>/.system_generated/logs/transcript_full.jsonl`）文件名是固定的，
+ * 这种只能回落到路径上的目录名 —— id 必须来自真写下来的地方，绝不从文件内容猜。
+ */
 export function sessionIdOfFile(adapter: CliAdapter, file: string): string | undefined {
-  const base = file.slice(Math.max(file.lastIndexOf('/'), file.lastIndexOf('\\')) + 1)
-  const id = base.match(ID_IN_NAME)?.[0]
-  return id && adapter.sessionFileMatch(id).test(base) ? id : undefined
+  const parts = file.split(/[/\\]/)
+  const base = parts[parts.length - 1] ?? ''
+  // 先看文件名（近的那份优先），文件里没有再往上层找目录
+  const fromName = ID_IN_NAME.exec(base)?.[0]
+  if (fromName && adapter.sessionFileMatch(fromName).test(base)) return fromName
+  for (let i = parts.length - 2; i >= 0; i -= 1) {
+    const id = ID_IN_NAME.exec(parts[i])?.[0]
+    if (id && adapter.sessionFileMatch(id).test(base)) return id
+  }
+  return undefined
+}
+
+/**
+ * 一个会话的元信息：先按各家自己的头部记录读，缺的部分再用该 CLI 声明的索引补。
+ * 索引由调用方按 home 现算一次传进来 —— 它可能是查 sqlite 之类的重活，别逐文件重复读。
+ */
+export function sessionHeadOf(
+  adapter: CliAdapter,
+  sessionId: string,
+  lines: string[],
+  index?: Map<string, SessionHead>
+): SessionHead {
+  const head = adapter.readSessionHead?.(lines) ?? {}
+  const fallback = index?.get(sessionId)
+  return {
+    cwd: head.cwd ?? fallback?.cwd,
+    startedAt: head.startedAt ?? fallback?.startedAt,
+    title: head.title ?? fallback?.title
+  }
 }
 
 /**
  * 在 sessionRoot 下递归收集 transcript。
- * 目录名对 cwd 的编码规则三家各不相同，所以只按深度和文件名筛，绝不从 cwd 反推目录名。
+ * 目录名对 cwd 的编码规则各家各不相同，所以只按深度和文件名筛，绝不从 cwd 反推目录名。
+ * home 由调用方按环境给（Windows 是 `C:\Users\x`，WSL 是 `\\wsl.localhost\<发行版>\home\x`）。
  */
-export function walkSessionFiles(
+export async function walkSessionFiles(
   adapter: CliAdapter,
+  home: string,
   minMtime = 0,
   maxFiles = 4000
-): { files: SessionFile[]; missing: boolean } {
-  const root = adapter.sessionRoot()
+): Promise<{ files: SessionFile[]; missing: boolean }> {
+  const root = adapter.sessionRoot(home)
   const maxDepth = adapter.sessionScanDepth ?? 2
   const files: SessionFile[] = []
-  const step = (dir: string, depth: number): void => {
+  const step = async (dir: string, depth: number): Promise<void> => {
     let entries
     try {
-      entries = readdirSync(dir, { withFileTypes: true })
+      entries = await readdir(dir, { withFileTypes: true })
     } catch {
       return
     }
@@ -41,13 +81,16 @@ export function walkSessionFiles(
       if (files.length >= maxFiles) return
       const full = join(dir, entry.name)
       if (entry.isDirectory()) {
-        if (depth < maxDepth) step(full, depth + 1)
+        if (adapter.shouldDescendDirectory && !adapter.shouldDescendDirectory(entry.name, depth)) {
+          continue
+        }
+        if (depth < maxDepth) await step(full, depth + 1)
         continue
       }
       if (!entry.name.endsWith('.jsonl')) continue
       let st
       try {
-        st = statSync(full)
+        st = await stat(full)
       } catch {
         continue
       }
@@ -55,8 +98,8 @@ export function walkSessionFiles(
       files.push({ file: full, mtime: st.mtimeMs, bytes: st.size })
     }
   }
-  step(root, 0)
-  return { files, missing: !safeIsDir(root) }
+  await step(root, 0)
+  return { files, missing: !(await safeIsDir(root)) }
 }
 
 /** 头部行里第一条真实用户消息 = 这条会话的问题描述；启动握手和工具结果不算 */
@@ -76,11 +119,11 @@ export function initialQueryOf(adapter: CliAdapter, lines: string[]): string | u
  * 文件尾部最后一条用户消息。层1 投递确认要看尾而不是头：
  * resume 出来的会话头部是历史消息，只有尾部才是这次刚提交的那条。
  */
-export function lastUserMessageOf(adapter: CliAdapter, file: string): string | undefined {
-  const size = sizeOf(file)
+export async function lastUserMessageOf(adapter: CliAdapter, file: string): Promise<string | undefined> {
+  const size = await sizeOf(file)
   if (size <= 0) return undefined
   const budget = Math.min(Math.max(size, 64 * 1024), 1024 * 1024)
-  const chunk = readChunk(file, Math.max(0, size - budget), budget)
+  const chunk = await readChunk(file, Math.max(0, size - budget), budget)
   const entries: ChatEntry[] = []
   for (const raw of chunk.lines) {
     try {
@@ -96,21 +139,24 @@ export function lastUserMessageOf(adapter: CliAdapter, file: string): string | u
   return undefined
 }
 
-export function safeIsDir(path: string): boolean {
+/** 目录是否存在；cwd 可能是发行版内的路径，stat 同样是跨 9P 的一次来回，所以也走异步 */
+export async function safeIsDir(path: string): Promise<boolean> {
   try {
-    return statSync(path).isDirectory()
+    return (await stat(path)).isDirectory()
   } catch {
     return false
   }
 }
 
 /** 按原生 id 定位 transcript（同一 id 只会有一份，取最新的） */
-export function locateSessionFile(
+export async function locateSessionFile(
   adapter: CliAdapter,
   sessionId: string,
+  home: string,
   minMtime = 0
-): SessionFile | undefined {
-  return walkSessionFiles(adapter, minMtime).files
+): Promise<SessionFile | undefined> {
+  const { files } = await walkSessionFiles(adapter, home, minMtime)
+  return files
     .filter((f) => sessionIdOfFile(adapter, f.file) === sessionId)
     .sort((a, b) => b.mtime - a.mtime)[0]
 }
@@ -120,11 +166,11 @@ export function locateSessionFile(
  * codex 把 session_meta 连同基础指令塞在第一行，实测单行 40KB+，所以要按需放大。
  * maxBytes 供「知道字段大概落在哪里」的调用方放宽窗口，默认只取头部一小段。
  */
-export function readHeadLines(file: string, maxBytes = 64 * 1024): string[] {
+export async function readHeadLines(file: string, maxBytes = 64 * 1024): Promise<string[]> {
   let budget = maxBytes
   const CAP = 1024 * 1024
   for (;;) {
-    const chunk = readChunk(file, 0, budget)
+    const chunk = await readChunk(file, 0, budget)
     if (chunk.lines.length > 0 || chunk.bytes < budget || budget >= CAP) return chunk.lines
     budget *= 4
   }
@@ -138,29 +184,30 @@ export interface Chunk {
 }
 
 /** 从 offset 起读 maxBytes 字节；用于「只读尾部」这种大文件场景 */
-export function readChunk(file: string, offset: number, maxBytes: number): Chunk {
-  let fd = -1
+export async function readChunk(file: string, offset: number, maxBytes: number): Promise<Chunk> {
   try {
-    fd = openSync(file, 'r')
-    const buffer = Buffer.alloc(maxBytes)
-    const read = readSync(fd, buffer, 0, maxBytes, offset)
-    const text = buffer.subarray(0, read).toString('utf-8')
-    const parts = text.split('\n')
-    const eof = offset + read >= sizeOf(file)
-    const tail = eof ? parts.length : parts.length - 1
-    const lines = parts.slice(offset > 0 ? 1 : 0, tail).filter(Boolean)
-    return { lines, droppedHead: offset > 0, bytes: read }
+    const handle = await open(file, 'r')
+    try {
+      const buffer = Buffer.alloc(maxBytes)
+      const { bytesRead } = await handle.read(buffer, 0, maxBytes, offset)
+      const text = buffer.subarray(0, bytesRead).toString('utf-8')
+      const parts = text.split('\n')
+      const eof = offset + bytesRead >= (await sizeOf(file))
+      const tail = eof ? parts.length : parts.length - 1
+      const lines = parts.slice(offset > 0 ? 1 : 0, tail).filter(Boolean)
+      return { lines, droppedHead: offset > 0, bytes: bytesRead }
+    } finally {
+      await handle.close()
+    }
   } catch {
     return { lines: [], droppedHead: false, bytes: 0 }
-  } finally {
-    if (fd >= 0) closeSync(fd)
   }
 }
 
 /** 文件大小；层1 确认轮询靠它判断 transcript 有没有长大，避免每次都重新解析 */
-export function sizeOf(file: string): number {
+export async function sizeOf(file: string): Promise<number> {
   try {
-    return statSync(file).size
+    return (await stat(file)).size
   } catch {
     return 0
   }

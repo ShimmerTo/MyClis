@@ -1,8 +1,7 @@
 import { useEffect, useState } from 'react'
 import type { DbHistoryRecord, DbProfile, DbSnapshot } from '@shared/database'
-import type { ThemeKind } from '@shared/types'
 import { ShellRail, type View } from '../components/AppShell'
-import { applyTheme, saveConfig, useSettings } from '../store'
+import { useSettings } from '../store'
 import { formatLocalDate, ModalFrame } from '../components/approval'
 import { setSshUi, useSshStore } from '../ssh/store'
 import { ConnectionEditor, kindLabels } from './ConnectionEditor'
@@ -10,7 +9,7 @@ import DatabaseManager from './DatabaseManager'
 import { refreshDatabase, requestKey, saveDatabase, stateLabels, useDatabase, useDatabaseAction } from './store'
 import './database.css'
 
-function ConnectionCard({ profile, snapshot, projects, onEdit, onManage }: { profile: DbProfile; snapshot: DbSnapshot; projects: { scopeId: string; label: string }[]; onEdit: () => void; onManage: () => void }): JSX.Element {
+function ConnectionCard({ profile, snapshot, projects, onEdit, onCopy, onManage }: { profile: DbProfile; snapshot: DbSnapshot; projects: { scopeId: string; label: string }[]; onEdit: () => void; onCopy: () => void; onManage: () => void }): JSX.Element {
   const action = useDatabaseAction(), ssh = useSshStore()
   const [deleting, setDeleting] = useState(false), [testing, setTesting] = useState(false)
   const test = snapshot.tests.find(test => test.connectionId === profile.id)
@@ -32,7 +31,7 @@ function ConnectionCard({ profile, snapshot, projects, onEdit, onManage }: { pro
     {test && <p role="status" className={test.ok ? 'db-success' : 'error'}>{test.ok ? `连接成功 · ${test.durationMs} ms` : test.error?.message ?? '连接失败'}</p>}
     {challenges.map(challenge => <button key={challenge.id} type="button" onClick={() => setSshUi({ challengeId: challenge.id })}>{challenge.kind === 'host_key' ? '确认 SSH 指纹' : '输入 SSH 密码或口令'}</button>)}
     {action.error && <p role="alert" className="error">{action.error}</p>}
-    <div className="db-actions"><button className="primary" disabled={action.busy} onClick={onManage}>管理面板</button><button disabled={action.busy} onClick={() => { setTesting(true); void action.run(async () => { await window.clichilds.database.testConnection(profile.id); await refreshDatabase() }).finally(() => setTesting(false)) }}>{testing && <span className="db-spinner" />}{action.busy ? '处理中…' : '测试连接'}</button><button disabled={action.busy} onClick={onEdit}>编辑</button><button disabled={action.busy} onClick={() => setDeleting(true)}>删除</button></div>
+    <div className="db-actions"><button className="primary" disabled={action.busy} onClick={onManage}>管理面板</button><button disabled={action.busy} onClick={() => { setTesting(true); void action.run(async () => { await window.clichilds.database.testConnection(profile.id); await refreshDatabase() }).finally(() => setTesting(false)) }}>{testing && <span className="db-spinner" />}{action.busy ? '处理中…' : '测试连接'}</button><button disabled={action.busy} onClick={onEdit}>编辑</button><button disabled={action.busy} onClick={onCopy}>复制</button><button disabled={action.busy} onClick={() => setDeleting(true)}>删除</button></div>
     {deleting && <ModalFrame title="删除 Database 连接" onClose={() => setDeleting(false)}><p>删除「{profile.name}」及其项目关联？未执行的申请将作废，不会删除数据库本身。</p>{action.error && <p className="error">{action.error}</p>}<div className="db-actions"><button onClick={() => setDeleting(false)}>取消</button><button className="danger" disabled={action.busy} onClick={() => { void action.run(async () => { await saveDatabase({ type: 'deleteConnection', connectionId: profile.id }, snapshot.config.revision); setDeleting(false) }) }}>确认删除连接</button></div></ModalFrame>}
   </article>
 }
@@ -46,7 +45,7 @@ function HistoryTrigger({ history, pending }: { history: DbHistoryRecord[]; pend
       审批记录 {history.length}
       {pending > 0 && <strong> · 待批准 {pending}</strong>}
     </button>
-    {open && <ModalFrame title="Database 审批记录" className="db-history-modal" onClose={() => setOpen(false)}>
+    {open && <ModalFrame title="Database 审批记录" className="db-history-modal" backdropClose onClose={() => setOpen(false)}>
       <HistoryList history={history} />
     </ModalFrame>}
   </>
@@ -84,13 +83,21 @@ function HistoryList({ history }: { history: DbHistoryRecord[] }): JSX.Element {
   </div>
 }
 
-export default function DatabasePage({ onNav }: { onNav: (view: View) => void }): JSX.Element {
+/**
+ * Database 的内容部分：导航页与终端界面的状态栏弹窗共用，
+ * 弹窗里也要能增删改连接、勾项目、开管理面板、查审批记录（与 SSH 一个口径）。
+ * standalone：作为整页出现，带自己的标题栏；弹窗里只给内容区 + 一行操作，
+ * 不再把整页的标题和说明塞进去（弹窗标题由 ModalFrame 给）。
+ * 新建入口只在整页标题栏上，弹窗里不放（与 SSH 一个口径）。
+ */
+export function DatabasePageContent({ workDir, standalone }: { workDir?: string; standalone?: boolean }): JSX.Element {
   const { cfg, setCfg, loadError } = useSettings(), { snapshot, error } = useDatabase()
-  const [editor, setEditor] = useState<DbProfile | 'new' | null>(null)
+  const [editor, setEditor] = useState<{ mode: 'new' } | { mode: 'edit'; profile: DbProfile } | { mode: 'copy'; profile: DbProfile } | null>(null)
   const [managerId, setManagerId] = useState<string>()
   const [projects, setProjects] = useState<{ scopeId: string; label: string }[]>([]), [scopeError, setScopeError] = useState('')
   const action = useDatabaseAction()
-  const dirs = JSON.stringify(cfg?.workDirs ?? [])
+  // 弹窗里也要能勾当前目录：它不一定在配置的工作目录清单里
+  const dirs = JSON.stringify([...new Set([...(cfg?.workDirs ?? []), ...(workDir ? [workDir] : [])])].filter(Boolean))
   useEffect(() => {
     let alive = true
     const list = JSON.parse(dirs) as string[]
@@ -100,24 +107,43 @@ export default function DatabasePage({ onNav }: { onNav: (view: View) => void })
     return () => { alive = false }
   }, [dirs])
   if (!cfg) return <div className="boot">{loadError || '加载中…'}</div>
-  const changeTheme = (theme: ThemeKind) => { void action.run(async () => { const next = { ...cfg, theme }; await saveConfig(next); setCfg(next); applyTheme(theme) }) }
   const pending = snapshot?.requests.filter(request => request.state === 'pending_approval').length ?? 0
   const manager = snapshot?.config.connections.find(profile => profile.id === managerId)
-  return <div className="launch">
-    <ShellRail view="database" onNav={onNav} theme={cfg.theme} onTheme={changeTheme} />
-    <div className="launch-body">
-      <div className="db-head">
-        <div className="db-head-title"><h1>Database</h1><p className="sub">管理数据库连接，勾选允许主 CLI 使用的项目</p></div>
-        <span className="spacer" />
-        {snapshot && <HistoryTrigger history={snapshot.history} pending={pending} />}
-        <label className="db-check" title="关闭后主 CLI 用不了 /myclis-db"><input type="checkbox" checked={snapshot?.config.skillEnabled ?? false} disabled={!snapshot || !!snapshot.error || action.busy} onChange={event => { if (snapshot) { const enabled = event.target.checked; void action.run(() => saveDatabase({ type: 'setSkillEnabled', enabled }, snapshot.config.revision)) } }} />启用 /myclis-db</label>
-        <button className="primary" disabled={!snapshot || !!snapshot.error} onClick={() => setEditor('new')}>新建连接</button>
+  const actions = <>
+    {snapshot && <HistoryTrigger history={snapshot.history} pending={pending} />}
+    {standalone && <button className="primary" disabled={!snapshot || !!snapshot.error} onClick={() => setEditor({ mode: 'new' })}>新建连接</button>}
+  </>
+  return <div className="db-page">
+    {standalone && <header className="shell-header">
+      <div>
+        <div className="shell-header-title">
+          <h1>Database</h1>
+        </div>
+        <p className="sub">管理数据库连接，勾选允许主 CLI 使用的项目</p>
       </div>
+      <span className="spacer" />
+      {actions}
+    </header>}
+    <div className="shell-pane">
+      {/* 弹窗里只给这一行操作：审批记录不能丢，但不带整页的标题与说明 */}
+      {!standalone && <div className="db-tools">{actions}</div>}
       {(error || snapshot?.error || action.error || scopeError) && <p className="error" role="alert">{error || snapshot?.error?.message || action.error || scopeError} <button onClick={() => { void refreshDatabase() }}>刷新</button></p>}
-      {manager ? <DatabaseManager key={`${manager.id}:${manager.revision}`} profile={manager} onBack={() => setManagerId(undefined)} /> : !snapshot ? <div className="empty">正在读取数据库配置…</div> : !snapshot.config.connections.length ? <div className="empty">还没有数据库连接，点击「新建连接」添加。</div> :
-        <div className="db-grid">{snapshot.config.connections.map(profile => <ConnectionCard key={profile.id} profile={profile} snapshot={snapshot} projects={projects} onEdit={() => setEditor(profile)} onManage={() => setManagerId(profile.id)} />)}</div>}
-      {!manager && <div className="launch-actions"><span className="hint">凭据仅在本机使用；CLI 发起的查询结果仅交给对应主 CLI，本机管理面板可独立使用。配置修改立即影响权限。</span></div>}
+      {manager ? <DatabaseManager key={`${manager.id}:${manager.revision}`} profile={manager} onBack={() => setManagerId(undefined)} /> : !snapshot ? <div className="empty">正在读取数据库配置…</div> :
+        <div className="db-grid">{snapshot.config.connections.map(profile => <ConnectionCard key={profile.id} profile={profile} snapshot={snapshot} projects={projects} onEdit={() => setEditor({ mode: 'edit', profile })} onCopy={() => setEditor({ mode: 'copy', profile })} onManage={() => setManagerId(profile.id)} />)}</div>}
     </div>
-    {editor && snapshot && <ConnectionEditor profile={editor === 'new' ? undefined : editor} revision={snapshot.config.revision} onClose={() => setEditor(null)} />}
+    {editor && snapshot && <ConnectionEditor key={`${editor.mode}:${editor.mode !== 'new' ? editor.profile.id : ''}:${snapshot.config.revision}`} profile={editor.mode === 'edit' ? editor.profile : undefined} duplicate={editor.mode === 'copy' ? editor.profile : undefined} revision={snapshot.config.revision} onClose={() => setEditor(null)} />}
+  </div>
+}
+
+/** 导航页：套一层侧栏导航（弹窗里不需要） */
+export default function DatabasePage({ onNav }: { onNav: (view: View) => void }): JSX.Element {
+  const { cfg, loadError } = useSettings()
+  if (!cfg) return <div className="boot">{loadError || '加载中…'}</div>
+  // 与其它页面同一个 .shell（flex）外壳：导轨宽度跟着拖动走，统一套 .shell-main
+  return <div className="shell">
+    <ShellRail view="database" onNav={onNav} />
+    <div className="shell-main">
+      <DatabasePageContent standalone />
+    </div>
   </div>
 }

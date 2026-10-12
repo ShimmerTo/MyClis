@@ -1,34 +1,48 @@
 import { useEffect, useRef, useState } from 'react'
 import { createPortal } from 'react-dom'
 import type { CSSProperties, PointerEvent as ReactPointerEvent, ReactNode } from 'react'
-import type { CliId, HistoryChild, Note, SessionSummary, TerminalKind, UiConfig } from '@shared/types'
+import type {
+  CliId,
+  HistoryChild,
+  Note,
+  ReviewerLayout,
+  SessionSummary,
+  TerminalKind,
+  TerminalProgram,
+  UiConfig
+} from '@shared/types'
 import { latestHistoryChildren } from '@shared/children'
 import { TranscriptModal } from '../components/TranscriptModal'
-import { TERMINALS } from '@shared/types'
+import { REVIEWER_LAYOUTS, TERMINALS } from '@shared/types'
 import TerminalView, { TerminalStatus } from '../components/TerminalView'
 import ReviewerPanel from '../components/ReviewerPanel'
 import BootOverlay from '../components/BootOverlay'
-import { WindowBar } from '../components/AppShell'
-import { OutputDrawer, OutputMaxDrawer, OutputTrigger, useOutputSession } from '../components/OutputDrawer'
+import ToolIcon from '../components/ToolIcon'
+import { OutputDrawer, OutputMaxDrawer, OutputTrigger, forgetOutputSession, useOutputSession } from '../components/OutputDrawer'
 import { ChangesDrawer, ChangesMaxDrawer, ChangesTrigger, useChanges } from '../components/ChangesDrawer'
 import { NewTabModal } from '../components/NewTabModal'
 import { NotesTrigger } from '../components/NotesPanel'
+import { toast } from '../components/ToastHost'
 import { sameDir } from '../notes'
 import { focusTerminal } from '../terminalPool'
 import { saveConfig, startMainSession, useHistory, useNotes, useSessions, useSettings } from '../store'
-import { PHASE_LABEL, outputState, runTime, shellLabel } from '../display'
+import { PHASE_LABEL, isQuestionTool, outputState, runTime, shellLabel } from '../display'
 import { sessionPermission } from '@shared/profile'
 import { ModalFrame } from '../components/approval'
 import { ErrorBoundary } from '../components/ErrorBoundary'
 import { SshBadge, SshPageContent, SshStatusTrigger } from '../ssh'
+import { mountSshTerminal } from '../ssh/terminalPool'
 import { setSshUi, useSshStore } from '../ssh/store'
 import { DatabaseBadge, DatabaseStatusTrigger } from '../database/DatabaseHost'
 import { sshRequestKey } from '../ssh/ui'
+import { clearDismissedSessionEnd, dismissSessionEnd, isSessionEndDot, useSessionEndTick } from '../sessionEndState'
 
 interface Props {
   workDir: string
-  cli: CliId
+  cli: TerminalProgram
   profileId?: string
+  /** 纯终端页卡的显示名（如 PowerShell） */
+  plainLabel?: string
   /** 复用在跑的会话（从启动页任务面板点进来时有值） */
   sessionId?: string
   /** 恢复某条历史会话（有值 = 新建 pty，但让 CLI resume 那个原生会话） */
@@ -37,36 +51,60 @@ interface Props {
   initialPrompt?: string
   /** 初始提示词所含便签：启动时关联到主会话 */
   noteIds?: string[]
+  /** 子项目目录：不在其中执行，只写进提示词并在任务栏并列展示 */
+  extraWorkDirs?: string[]
   onBack: () => void
   onApprovalTargetChange: (target: { sessionId: string; container: HTMLDivElement } | null) => void
+  /** 当前页卡对应的主会话变了（切页卡 / 新会话就绪）：左侧导轨据此定位并选中它 */
+  onMainSessionChange?: (sessionId: string) => void
 }
 
 const DEFAULT_UI: UiConfig = {
-  reviewerLayout: 'vertical',
-  tileWidthMode: 'fixed',
-  tileWidth: 480,
+  reviewerLayout: 'pane',
+  horizontalWidthMode: 'fixed',
+  horizontalWidth: 480,
+  verticalHeightMode: 'equal',
+  verticalHeight: 320,
+  paneColumns: 2,
   workbenchMode: 'tabs',
   // 与主进程 schema 的默认值保持一致
   outputDrawerHeight: 324,
   changesDrawerHeight: 378,
   diffMode: 'unified',
-  statusBarMode: 'always'
+  statusBarMode: 'always',
+  autoOpenOutput: true
 }
 
-/** 平铺时每个子终端的最小宽度：右栏放不下这么多格就向左挤压主终端（主终端保留 240px，见 .wb-body.tile .wb-main） */
-const TILE_MIN_W = 150
+/** 横向模式每个子终端的最小宽度：右栏放不下这么多格就向左挤压主终端（主终端保留 240px，见 .wb-body.horizontal .wb-main） */
+const CHILD_MIN_W = 150
+/** 窗格模式最多两排：装不下就自动加列，绝不出现第三排 */
+const PANE_MAX_ROWS = 2
 
 const dirBase = (p: string): string => p.replace(/[\\/]+$/, '').split(/[\\/]/).pop() || p
 const hiddenBySession = new Map<string, Set<string>>()
-/** 拖动后的宽度只属于当前主会话的 UI 状态：切页回来保留，不写进配置 */
-const layoutBySession = new Map<string, { sideWidth: number; childWidths: Record<string, number> }>()
+/** 一种展示形式下的拖动结果：右栏宽度 + 横向模式逐格拖出来的宽度 */
+interface LayoutSizing {
+  sideWidth: number
+  childWidths: Record<string, number>
+}
+const DEFAULT_SIDE_W = 480
+/**
+ * 拖动后的宽度只属于当前主会话的 UI 状态：切页回来保留，不写进配置。
+ * 按展示形式分桶 —— 纵向拖出来的右栏宽度不该被横向/窗格拿去用，切形式各用各的。
+ */
+const layoutBySession = new Map<string, Partial<Record<ReviewerLayout, LayoutSizing>>>()
 
 /** 标签最小描述：会话刚启动、还没出现在会话列表时也要能画出标签本身 */
 interface TabDesc {
   id: string
   workDir: string
-  cli: CliId
+  /** 'shell' = 手动开的终端页卡（PowerShell / WSL / SSH），不参与 CLI 会话逻辑 */
+  cli: CliId | 'shell'
   profileId?: string
+  /** 纯终端页卡的显示名（SSH·连接名 / Shell 名）；CLI 会话不用它 */
+  plainLabel?: string
+  /** 托管 SSH 终端页卡：值是 SSH 服务的 terminalId，主区渲染远程终端视图而非 pty */
+  sshTerminalId?: string
   /** 已在会话列表里见过一次：只有“确认过的”标签才会因为会话消失而被摘掉 */
   confirmed?: boolean
 }
@@ -83,6 +121,7 @@ function forgetTab(id: string): void {
   tabDesc.delete(id)
   hiddenBySession.delete(id)
   layoutBySession.delete(id)
+  forgetOutputSession(id)
 }
 
 /**
@@ -93,12 +132,15 @@ export default function WorkbenchPage({
   workDir,
   cli,
   profileId,
+  plainLabel,
   sessionId,
   resumeSessionId,
   initialPrompt,
   noteIds,
+  extraWorkDirs,
   onBack,
-  onApprovalTargetChange
+  onApprovalTargetChange,
+  onMainSessionChange
 }: Props): JSX.Element {
   const [mainId, setMainId] = useState<string | null>(sessionId ?? null)
   const [approvalContainer, setApprovalContainer] = useState<HTMLDivElement | null>(null)
@@ -106,13 +148,16 @@ export default function WorkbenchPage({
     onApprovalTargetChange(mainId && approvalContainer ? { sessionId: mainId, container: approvalContainer } : null)
     return () => onApprovalTargetChange(null)
   }, [mainId, approvalContainer, onApprovalTargetChange])
+  // 切页卡要把「在看哪条会话」报上去：左侧导轨选中它、必要时展开它所在的目录
+  useEffect(() => {
+    if (mainId) onMainSessionChange?.(mainId)
+  }, [mainId, onMainSessionChange])
   const [error, setError] = useState('')
-  const [sideWidth, setSideWidth] = useState(() => (sessionId ? layoutBySession.get(sessionId)?.sideWidth : undefined) ?? 480)
-  const [childWidths, setChildWidths] = useState<Record<string, number>>(
-    () => (sessionId ? layoutBySession.get(sessionId)?.childWidths : undefined) ?? {}
-  )
+  const [sideWidth, setSideWidth] = useState(DEFAULT_SIDE_W)
+  const [childWidths, setChildWidths] = useState<Record<string, number>>({})
   const [hidden, setHidden] = useState<Set<string>>(() => new Set(sessionId ? hiddenBySession.get(sessionId) : []))
   const [tabTick, setTabTick] = useState(0)
+  useSessionEndTick()
   /** 「静默」判定的当前时间：输出停了之后主进程不再推会话，靠本地定时器驱动重算 */
   const [now, setNow] = useState(() => Date.now())
   const [pickOpen, setPickOpen] = useState(false)
@@ -142,8 +187,21 @@ export default function WorkbenchPage({
   }, [mainId])
   const { snapshot: sshSnapshot } = useSshStore()
   const notes = useNotes()
-  const output = useOutputSession(mainId)
   const ui = cfg?.ui ?? DEFAULT_UI
+  const output = useOutputSession(mainId, ui.autoOpenOutput !== false)
+  // SSH 页卡的存活跟着 SSH 快照走：远程终端被关掉（连接断开/别处关闭）就摘掉对应标签
+  useEffect(() => {
+    if (!sshSnapshot) return
+    const live = new Set(sshSnapshot.terminals.map((t) => t.id))
+    let changed = false
+    for (const id of [...tabOrder]) {
+      const cur = tabDesc.get(id)
+      if (!cur?.sshTerminalId || live.has(cur.sshTerminalId)) continue
+      forgetTab(id)
+      changed = true
+    }
+    if (changed) setTabTick((v) => v + 1)
+  }, [sshSnapshot])
   /** 终端打开模式：页卡（常驻）/ 隐藏式卡片（鼠标移到顶部弹悬浮卡片） */
   const tabsMode = (ui.workbenchMode ?? 'tabs') !== 'hover'
   /** UI 偏好（抽屉高度、对比模式）改一次就落盘：下次启动会话时按上次的来 */
@@ -154,9 +212,32 @@ export default function WorkbenchPage({
     void saveConfig(next).catch(() => undefined)
   }
 
+  // 当前这组宽度属于哪种展示形式：null = 刚挂载还没按配置归位，此时不能回写，免得污染别的桶
+  const ownedLayout = useRef<ReviewerLayout | null>(null)
+  const layout = (cfg?.ui ?? DEFAULT_UI).reviewerLayout
+  /** 读某个主会话在某种展示形式下的拖动结果 */
+  const sizingOf = (id: string, kind: ReviewerLayout): LayoutSizing => {
+    const saved = layoutBySession.get(id)?.[kind]
+    return { sideWidth: saved?.sideWidth ?? DEFAULT_SIDE_W, childWidths: saved?.childWidths ?? {} }
+  }
+  /** 拖动结果回写：只写当前展示形式那一桶 */
+  const rememberSizing = (id: string, kind: ReviewerLayout, sizing: LayoutSizing): void => {
+    layoutBySession.set(id, { ...layoutBySession.get(id), [kind]: sizing })
+  }
+
   useEffect(() => {
-    if (mainId) layoutBySession.set(mainId, { sideWidth, childWidths })
+    if (!mainId || ownedLayout.current === null) return
+    rememberSizing(mainId, ownedLayout.current, { sideWidth, childWidths })
   }, [mainId, sideWidth, childWidths])
+
+  // 换展示形式 / 换主会话：换成那一桶自己的宽度（挂载时也会归位一次）
+  useEffect(() => {
+    if (!mainId) return
+    ownedLayout.current = layout
+    const saved = sizingOf(mainId, layout)
+    setSideWidth(saved.sideWidth)
+    setChildWidths(saved.childWidths)
+  }, [mainId, layout])
 
   const main = sessions.find((s) => s.id === mainId)
   const mains = sessions.filter((s) => s.role === 'main')
@@ -165,7 +246,6 @@ export default function WorkbenchPage({
   const changes = useChanges(activeWorkDir, ui.diffMode === 'split', (v) =>
     patchUi({ diffMode: v ? 'split' : 'unified' })
   )
-
   // 当工作目录变化时异步查 Git 分支（不必阻塞）
   useEffect(() => {
     setGitBranch(null)
@@ -179,20 +259,16 @@ export default function WorkbenchPage({
     return () => clearInterval(timer)
   }, [tabsMode])
 
-  // 子任务终端挂在主会话下；手动开的纯 shell 只认工作目录（它不属于任何任务）
+  // 子任务终端挂在主会话下；手动开的纯 shell 是独立页卡，不进子终端区
   const children = sessions
-    .filter((s) =>
-      s.role === 'shell'
-        ? s.workDir === activeWorkDir
-        : s.role === 'child' && (mainId ? s.parentTermId === mainId : s.workDir === activeWorkDir)
-    )
+    .filter((s) => s.role === 'child' && (mainId ? s.parentTermId === mainId : s.workDir === activeWorkDir))
     .sort((a, b) => a.startedAt - b.startedAt || (a.index ?? 0) - (b.index ?? 0))
   const historicalChildren = latestHistoryChildren(history.find((record) => record.sessionId === mainId)?.children ?? [])
     .filter((child) => !children.some((live) => live.id === child.termId ||
       (!!child.nativeSessionId && live.cli === child.cli && live.nativeSessionId === child.nativeSessionId)))
   const visibleChildren = children.filter((child) => !hidden.has(child.id))
   /** 全局还在跑的子终端与手动终端数：主会话都结束后，靠它判断要不要留在执行页 */
-  const runningChildren = sessions.filter((s) => s.role === 'child' || s.role === 'shell').length
+  const runningChildren = sessions.filter((s) => s.role !== 'main').length
 
   const setHiddenIds = (next: Set<string>): void => {
     setHidden(next)
@@ -200,30 +276,31 @@ export default function WorkbenchPage({
   }
 
   /**
-   * 返回进入工作台前的那个页面（由 App 保留的 view 决定）。主会话与子任务留在后台继续跑，
-   * 但手动开的纯 shell 一并关掉 —— 它们只属于工作台的子终端区，出去就没有入口能再点回来。
+   * 返回进入工作台前的那个页面（由 App 保留的 view 决定）。主会话、子任务与手动开的
+   * 终端页卡都留在后台继续跑 —— 页卡跨页面保留，回来还有入口能点回去。
    */
   const goBack = (): void => {
-    for (const s of sessions) {
-      if (s.role === 'shell') window.clichilds.termKill(s.id)
-    }
     onBack()
   }
 
   /** 切换标签：布局与隐藏集合按各自会话恢复，终端本身常驻不重建；
    *  from = 刚被关掉的标签，不再把它的布局写回去 */
   const activate = (id: string, from?: string): void => {
+    dismissSessionEnd(id)
     if (id === mainId) return
     const prev = from ?? mainId
     if (prev && prev !== id && tabOrder.includes(prev)) {
-      layoutBySession.set(prev, { sideWidth, childWidths })
+      // 旧标签的宽度写回它当时用的那种展示形式，别把纵向拖的宽度算到窗格头上
+      if (ownedLayout.current) rememberSizing(prev, ownedLayout.current, { sideWidth, childWidths })
       hiddenBySession.set(prev, new Set(hidden))
     }
     setMainId(id)
     setHistoryChild(null)
-    const layout = layoutBySession.get(id)
-    setSideWidth(layout?.sideWidth ?? 480)
-    setChildWidths(layout?.childWidths ?? {})
+    // 新标签按**当前**展示形式取它自己那一桶
+    const saved = sizingOf(id, layout)
+    ownedLayout.current = layout
+    setSideWidth(saved.sideWidth)
+    setChildWidths(saved.childWidths)
     setHidden(new Set(hiddenBySession.get(id) ?? []))
   }
 
@@ -231,7 +308,14 @@ export default function WorkbenchPage({
   useEffect(() => {
     if (sessionId) {
       startedRef.current = true
-      rememberTab({ id: sessionId, workDir, cli, profileId })
+      rememberTab({
+        id: sessionId,
+        workDir,
+        cli,
+        profileId,
+        plainLabel: plainLabel ?? (cli === 'shell' ? 'PowerShell' : undefined),
+        confirmed: true
+      })
       setMainId(sessionId)
       setTabTick((v) => v + 1)
       return
@@ -241,7 +325,7 @@ export default function WorkbenchPage({
       return
     }
     let alive = true
-    startMainSession({ workDir, profileId, resumeSessionId, initialPrompt, noteIds })
+    startMainSession({ workDir, profileId, resumeSessionId, initialPrompt, noteIds, extraWorkDirs })
       .then((id) => {
         if (!alive) return
         startedRef.current = true
@@ -254,15 +338,34 @@ export default function WorkbenchPage({
     return () => {
       alive = false
     }
-  }, [workDir, profileId, sessionId, resumeSessionId, initialPrompt, noteIds, cli])
+  }, [workDir, profileId, sessionId, resumeSessionId, initialPrompt, noteIds, extraWorkDirs, cli, plainLabel])
 
-  // 后台还在跑的主会话也补成标签，并对齐目录/档案；已退出的摘掉
+  // 后台还在跑的主会话也补成标签，并对齐目录/档案；手动开的终端页卡一并补齐；已退出的摘掉
   useEffect(() => {
     let changed = false
     const alive = new Set<string>()
     for (const s of sessions) {
-      // 纯 shell 不是主会话，不参与页卡
-      if (s.role !== 'main' || s.cli === 'shell') continue
+      if (s.role === 'shell') {
+        // 纯终端页卡：标签由发起处先登记，这里等会话列表确认它真的活着
+        alive.add(s.id)
+        const cur = tabDesc.get(s.id)
+        const plain = s.profileLabel ?? shellLabel(s.shell)
+        if (!cur) {
+          rememberTab({ id: s.id, workDir: s.workDir, cli: 'shell', plainLabel: plain, confirmed: true })
+          changed = true
+        } else if (!cur.confirmed || cur.workDir !== s.workDir || cur.plainLabel !== plain) {
+          tabDesc.set(s.id, {
+            id: s.id,
+            workDir: s.workDir,
+            cli: 'shell',
+            plainLabel: plain,
+            confirmed: true
+          })
+          changed = true
+        }
+        continue
+      }
+      if (s.role !== 'main') continue
       alive.add(s.id)
       const cur = tabDesc.get(s.id)
       if (!cur) {
@@ -285,6 +388,8 @@ export default function WorkbenchPage({
       // 还没被会话列表确认过的标签先留着：工作台刚挂载时列表可能是空的（或缓存未命中），
       // 此时摘标签会把刚点进来的会话直接弹回启动页
       if (!cur || !cur.confirmed) continue
+      // SSH 页卡不在 pty 会话列表里，它的存活由 SSH 快照的 terminals 决定，不在这里摘
+      if (cur.sshTerminalId) continue
       forgetTab(id)
       changed = true
     }
@@ -306,11 +411,17 @@ export default function WorkbenchPage({
     onBack()
   }, [sessions, mainId, tabTick])
 
-  /** 结束一个标签：杀掉它的主终端与其名下子终端，再关闭标签 */
+  /** 结束一个标签：杀掉它的主终端与其名下子终端，再关闭标签；SSH 页卡关的是远程终端 */
   const closeTab = (id: string): void => {
-    window.clichilds.termKill(id)
+    const desc = tabDesc.get(id)
+    if (desc?.sshTerminalId) {
+      void window.clichilds.ssh.terminalClose(desc.sshTerminalId).catch(() => undefined)
+    } else {
+      window.clichilds.termKill(id)
+    }
     const idx = tabOrder.indexOf(id)
     forgetTab(id)
+    clearDismissedSessionEnd(id)
     setClosingId(null)
     if (id === mainId) {
       const next = tabOrder[idx] ?? tabOrder[idx - 1] ?? tabOrder[0] ?? null
@@ -423,11 +534,55 @@ export default function WorkbenchPage({
       .catch((e: unknown) => setStripErr(e instanceof Error ? e.message : String(e)))
   }
 
-  const openShell = (kind?: TerminalKind): void => {
+  /** 开一个纯终端页卡（PowerShell / WSL），不参与 CLI 会话逻辑 */
+  const openShellTab = (kind?: TerminalKind): void => {
     setStripErr('')
     window.clichilds
       .termOpenShell(activeWorkDir, kind)
+      .then((id) => {
+        rememberTab({ id, workDir: activeWorkDir, cli: 'shell', plainLabel: shellLabel(kind ?? cfg?.terminal ?? 'powershell') })
+        activate(id)
+        setTabTick((v) => v + 1)
+      })
       .catch((e: unknown) => setStripErr(e instanceof Error ? e.message : String(e)))
+  }
+
+  /**
+   * 用已配置的 SSH 连接开一个终端页卡：复用 SSH 管理的托管终端（密码/私钥在连接配置里自动认证，
+   * 不再让用户在终端里手敲密码）。需要输密码或确认指纹时先弹对应对话框，连上后自动开终端；
+   * 已有「本机手动」的已连接 runtime 直接复用，不重复建连接。
+   */
+  const openSshTab = (connection: { id: string; name: string }): void => {
+    setStripErr('')
+    void (async () => {
+      const snapshot = await window.clichilds.ssh.getSnapshot()
+      const human = snapshot.connections.filter((runtime) => runtime.connectionId === connection.id && !runtime.scopeId)
+      let runtimeId = human.find((runtime) => runtime.state === 'connected')?.id
+      if (!runtimeId) {
+        const info = await window.clichilds.ssh.connect({ connectionId: connection.id })
+        if (info.state === 'failed') throw new Error(info.error?.message ?? '连接失败，请检查地址、端口和登录方式')
+        if (info.state === 'connected') {
+          runtimeId = info.id
+        } else {
+          // 停在等密码/等指纹：把对应挑战弹出来（SshGlobalHost 渲染），完成后这里接着开终端
+          const latest = await window.clichilds.ssh.getSnapshot()
+          const challenge = latest.challenges.find((item) => item.connectionId === connection.id)
+          if (challenge) {
+            setSshUi({ challengeId: challenge.id })
+            toast(`正在等待「${connection.name}」完成登录，连上后自动打开终端`)
+          }
+          const settled = await waitSshConnected(connection.id, 60_000)
+          if (settled === 'failed') throw new Error('连接失败，请到 SSH 页面查看原因')
+          if (settled !== 'connected') return
+          runtimeId = settled
+        }
+      }
+      const terminal = await window.clichilds.ssh.terminalOpen(runtimeId)
+      const id = `ssh-${connection.id}-${Date.now()}`
+      rememberTab({ id, workDir: activeWorkDir, cli: 'shell', plainLabel: `SSH·${connection.name}`, sshTerminalId: terminal.id })
+      activate(id)
+      setTabTick((v) => v + 1)
+    })().catch((e: unknown) => setStripErr(`SSH 连接失败：${e instanceof Error ? e.message : String(e)}`))
   }
 
   const doneCount = children.filter((child) => child.done).length
@@ -435,18 +590,72 @@ export default function WorkbenchPage({
   // 主终端在 CLI 就绪前先显示加载层：此时不挂载 xterm，启动命令行不会出现在界面里
   const mainConcealed =
     !!main && (main.runtime.phase === 'booting' || (main.runtime.phase === 'error' && !revealed.includes(main.id)))
-  const tile = ui.reviewerLayout === 'tile'
-  // 平铺时右栏至少要放得下「每格 150px」：不够就靠这个 min-width 把主终端往左挤，绝不出现右栏内的横向滚动条
-  const sideStyle: CSSProperties = tile
-    ? { width: `${sideWidth}px`, minWidth: `${Math.max(320, visibleChildren.length * TILE_MIN_W)}px` }
-    : { width: `${sideWidth}px` }
-  // 平铺模式：每格最小 150px；设定宽度（或手动拖出来的宽度）只当上限，右栏放不下时各格一起收窄
-  const panelStyle = (id: string): CSSProperties | undefined => {
-    if (!tile) return undefined
-    const max = childWidths[id] ?? (ui.tileWidthMode === 'fixed' ? ui.tileWidth : null)
-    const base: CSSProperties = { flex: '1 1 0', minWidth: `${TILE_MIN_W}px` }
-    return max ? { ...base, maxWidth: `${max}px` } : base
+  const horizontal = layout === 'horizontal'
+  const pane = layout === 'pane'
+  const paneColumns = Math.round(ui.paneColumns)
+  // 窗格：最多两排。设定列数装不下就自动加列（5 个且列数 2 → 上 3 下 2），最后一排不满时占满整排
+  const paneRows = ((): SessionSummary[][] => {
+    if (!pane || visibleChildren.length === 0) return []
+    const rows = Math.min(PANE_MAX_ROWS, Math.max(1, Math.ceil(visibleChildren.length / paneColumns)))
+    const first = Math.ceil(visibleChildren.length / rows)
+    // 只有一格时第二排是空的：必须扔掉，否则空排会白占一半高度
+    return [visibleChildren.slice(0, first), visibleChildren.slice(first)].filter((row) => row.length > 0)
+  })()
+  /** 窗格实际占的列数：右栏最小宽度按最宽的一排算 */
+  const paneRowColumns = paneRows[0]?.length ?? 0
+  // 横向 / 窗格：右栏至少要放得下「每格 150px」；不够就靠这个 min-width 把主终端往左挤，绝不出现右栏内的横向滚动条
+  const sideStyle: CSSProperties = {
+    width: `${sideWidth}px`,
+    ...(horizontal || pane
+      ? {
+          minWidth: `${Math.max(
+            320,
+            (horizontal ? visibleChildren.length : paneRowColumns) * CHILD_MIN_W
+          )}px`
+        }
+      : {})
   }
+  // 横向：每格最小 150px；设定宽度（或手动拖出来的宽度）只当上限，右栏放不下时各格一起收窄
+  // 纵向：均分高度，或按设定高度定死（超出由右栏滚动）
+  const panelStyle = (id: string): CSSProperties | undefined => {
+    if (horizontal) {
+      const max = childWidths[id] ?? (ui.horizontalWidthMode === 'fixed' ? ui.horizontalWidth : null)
+      const base: CSSProperties = { flex: '1 1 0', minWidth: `${CHILD_MIN_W}px` }
+      return max ? { ...base, maxWidth: `${max}px` } : base
+    }
+    if (layout === 'vertical' && ui.verticalHeightMode === 'fixed') {
+      return { flex: '0 0 auto', height: `${Math.round(ui.verticalHeight)}px`, minHeight: 0 }
+    }
+    return undefined
+  }
+
+  /** 一个子终端卡片：三种布局共用同一份，只有外层容器决定它怎么排 */
+  const renderChild = (child: SessionSummary): JSX.Element => (
+    <ReviewerPanel
+      key={child.id}
+      info={child}
+      done={!!child.done}
+      resultFile={child.resultFile}
+      style={panelStyle(child.id)}
+      onClose={closeChild}
+      onRestart={restartChild}
+      onOpenExternal={openExternal}
+      onMinimize={(id) => {
+        const next = new Set(hidden)
+        next.add(id)
+        setHiddenIds(next)
+      }}
+      onResizeStart={horizontal ? (event, id) => {
+        // equal 模式下没有存过宽度，就以面板当前实际宽度为起点，拖完这一格改成固定宽度
+        const box = event.currentTarget.parentElement?.getBoundingClientRect()
+        const start = childWidths[id] ?? box?.width ?? ui.horizontalWidth
+        beginDrag(event, (delta) => setChildWidths((old) => ({
+          ...old,
+          [id]: Math.max(CHILD_MIN_W, Math.min(1600, start + delta))
+        })))
+      } : undefined}
+    />
+  )
 
   const tabs = tabOrder
     .map((id) => ({ id, desc: tabDesc.get(id), info: sessions.find((s) => s.id === id) }))
@@ -468,23 +677,24 @@ export default function WorkbenchPage({
     <div className={`workbench ${tabsMode ? 'tabs-mode' : 'hover-mode'}`}>
       {tabsMode && (
       <div className="wb-tabstrip">
-        <button className="wb-back" onClick={goBack} title="返回来时的页面（主会话与子任务继续在后台运行；手动开的终端会关闭）">
-          ←
-        </button>
         <div className="wb-tabs">
           {tabs.map((t) => {
-            const label = t.info?.profileLabel ?? t.desc.cli
+            const plain = t.desc.cli === 'shell'
+            const label = plain
+              ? t.info?.profileLabel ?? t.desc.plainLabel ?? '终端'
+              : t.info?.profileLabel ?? t.desc.cli
             const phase = t.info?.runtime.phase ?? 'booting'
-            const approvals = sshSnapshot?.requests.filter((request) => request.sessionId === t.id && request.state === 'pending_approval') ?? []
+            const approvals = plain ? [] : sshSnapshot?.requests.filter((request) => request.sessionId === t.id && request.state === 'pending_approval') ?? []
             const busy = phase === 'delivering' || phase === 'running'
             // 干活中（投递/运行）却 30 秒没输出：页卡文字加粗；启动中与已完成不算
             const quiet = !!t.info && busy && now - t.info.lastOutputAt >= 30_000
-            // 转圈只表示「还在吐输出」：静默即 CLI 已停下等输入，与静态的 phase 无关
-            const spinning = busy && !quiet
+            // 只要干活中（投递/运行），始终显示转圈/贪吃蛇指示器，绝不因静默变为空白
+            const spinning = busy
             const detail = t.info
               ? `${PHASE_LABEL[phase]} · 已运行 ${runTime(t.info.startedAt)} · ${outputState(t.info.lastOutputAt)}`
               : '正在启动…'
-            const permission = t.info ? sessionPermission(clis, t.info.cli, t.info.permissionMode) : null
+            const permission = t.info && !plain ? sessionPermission(clis, t.info.cli, t.info.permissionMode) : null
+            const endDot = isSessionEndDot(t.info)
             return (
               <div
                 key={t.id}
@@ -493,11 +703,15 @@ export default function WorkbenchPage({
                 tabIndex={0}
                 title={`${label} · ${t.desc.workDir}\n${detail}${
                   permission ? `\n运行权限：${permission.label}${permission.dangerous ? '（高危）' : ''}` : ''
-                }\n点 × 结束该会话并关闭标签`}
-                onClick={() => activate(t.id)}
+                }\n点 × 结束该标签的终端并关闭`}
+                onClick={() => {
+                  dismissSessionEnd(t.id, t.info?.runtime.sessionEndedAt)
+                  activate(t.id)
+                }}
                 onKeyDown={(e) => {
                   if (e.key === 'Enter' || e.key === ' ') {
                     e.preventDefault()
+                    dismissSessionEnd(t.id, t.info?.runtime.sessionEndedAt)
                     activate(t.id)
                   }
                 }}
@@ -512,22 +726,35 @@ export default function WorkbenchPage({
                     count={approvals.length}
                     title={`待审核 ${approvals.length} 条 SSH 命令，点击处理`}
                     onClick={() => {
+                      dismissSessionEnd(t.id, t.info?.runtime.sessionEndedAt)
                       activate(t.id)
                       setSshUi({ approvalId: sshRequestKey(approvals[0]) })
                     }}
                   />
                 ) : spinning ? (
-                  <svg className="wb-tab-snake" viewBox="0 0 14 14" width="12" height="12" aria-hidden="true">
-                    <rect className="wb-tab-snake-base" x="1" y="1" width="12" height="12" rx="2" pathLength={100} />
-                    <rect className="wb-tab-snake-run" x="1" y="1" width="12" height="12" rx="2" pathLength={100} />
-                  </svg>
+                  t.info?.runtime.hookTool ? (
+                    <ToolIcon
+                      spin
+                      size={12}
+                      className="wb-tab-tool"
+                      kind={isQuestionTool(t.info.runtime.hookTool.tool) ? 'question' : 'tool'}
+                      title={`${isQuestionTool(t.info.runtime.hookTool.tool) ? '提问' : '执行工具'} ${t.info.runtime.hookTool.tool}${t.info.runtime.hookTool.detail ? ` · ${t.info.runtime.hookTool.detail}` : ''}`}
+                    />
+                  ) : (
+                    <svg className="wb-tab-snake" viewBox="0 0 14 14" width="12" height="12" aria-hidden="true">
+                      <rect className="wb-tab-snake-base" x="1" y="1" width="12" height="12" rx="2" pathLength={100} />
+                      <rect className="wb-tab-snake-run" x="1" y="1" width="12" height="12" rx="2" pathLength={100} />
+                    </svg>
+                  )
+                ) : endDot ? (
+                  <span className="wb-tab-end-dot" aria-hidden="true" title="CLI 会话已结束" />
                 ) : null}
                 <span className="wb-tab-text">
-                  <b>{dirBase(t.desc.workDir)}</b>
+                  <b>{plain ? label : dirBase(t.desc.workDir)}</b>
                 </span>
                 <button
                   className="wb-tab-close"
-                  title="结束该会话并关闭标签"
+                  title="结束该标签的终端并关闭标签"
                   onClick={(e) => {
                     e.stopPropagation()
                     setClosingId(t.id)
@@ -538,56 +765,50 @@ export default function WorkbenchPage({
               </div>
             )
           })}
-          {/* 标签右侧的空白：整条标题栏的可拖动区（标签自身是 no-drag） */}
-          <span className="wb-tabs-fill" />
         </div>
+        <TerminalMenu
+          title={`新增：新建标签（选工作目录与主 CLI）、终端页卡（定位到 ${activeWorkDir}）、SSH 连接；移入展开菜单`}
+          defaultKind={cfg?.terminal ?? 'powershell'}
+          buttonClass="wb-term"
+          onOpen={openShellTab}
+          onOpenSsh={openSshTab}
+          sshConnections={sshSnapshot?.config.connections ?? []}
+          onNewTab={() => {
+            setPickNote(null)
+            setPickOpen(true)
+          }}
+        >
+          <svg viewBox="0 0 16 16" width="15" height="15" aria-hidden="true" focusable="false">
+            <path
+              d="M8 3.4v9.2M3.4 8h9.2"
+              fill="none"
+              stroke="currentColor"
+              strokeWidth="1.6"
+              strokeLinecap="round"
+            />
+          </svg>
+        </TerminalMenu>
+        {/* 标签右侧的空白：整条标题栏的可拖动区（标签自身是 no-drag） */}
+        <span className="wb-tabs-fill" />
         {stripErr ? (
           <span className="wb-strip-err" title={stripErr}>
             {stripErr}
           </span>
         ) : null}
-        <button
-          className="wb-newtab"
-          onClick={() => {
-            setPickNote(null)
-            setPickOpen(true)
-          }}
-          title="新建标签：选工作目录与主 CLI"
-        >
-          ＋
-        </button>
-        <TerminalMenu
-          title={`在下方子终端区新开一个终端并定位到 ${activeWorkDir}，移入可选择 Shell`}
-          defaultKind={cfg?.terminal ?? 'powershell'}
-          buttonClass="wb-term"
-          onOpen={openShell}
-        >
-          <svg viewBox="0 0 16 16" width="15" height="15" aria-hidden="true" focusable="false">
-            <path
-              d="M2.2 3.8 6.4 8l-4.2 4.2"
-              fill="none"
-              stroke="currentColor"
-              strokeWidth="1.6"
-              strokeLinecap="round"
-              strokeLinejoin="round"
-            />
-            <path d="M8.4 12.2h5.4" fill="none" stroke="currentColor" strokeWidth="1.6" strokeLinecap="round" />
-          </svg>
-        </TerminalMenu>
+        {children.length > 0 && (
+          <LayoutSwitch layout={layout} onPick={(next) => patchUi({ reviewerLayout: next })} />
+        )}
       </div>
       )}
 
-      {/* 非页卡模式下面没有页卡栏充当标题栏，补一条通用标题栏：
-          否则悬浮工具栏会顶到窗口按钮区，和最小化/最大化/关闭叠在一起 */}
-      {!tabsMode && <WindowBar />}
+      {/* 非页卡模式下面没有页卡栏，补一条与页卡栏同高的空白：
+          悬浮工具栏要靠它让开顶部（窗口标题栏由外层那条通用标题栏充当） */}
+      {!tabsMode && <div className="wb-titlebar-space" />}
 
       {!tabsMode && (
         <div className="wb-topzone">
           <div className="wb-toolbar">
             <div className="wb-row">
-              <button onClick={goBack} title="返回来时的页面（主会话与子任务继续在后台运行；手动开的终端会关闭）">
-                ← 返回
-              </button>
               <span className="wb-info">
                 {mainLabel} · {activeWorkDir}
               </span>
@@ -606,12 +827,15 @@ export default function WorkbenchPage({
                 </span>
               ) : null}
               <TerminalMenu
-                title={`在下方子终端区新开一个终端并定位到 ${activeWorkDir}，移入可选择 Shell`}
+                title={`新开一个终端页卡并定位到 ${activeWorkDir}，移入可选择 Shell`}
                 defaultKind={cfg?.terminal ?? 'powershell'}
-                onOpen={openShell}
+                onOpen={openShellTab}
               >
                 终端
               </TerminalMenu>
+              {children.length > 0 && (
+                <LayoutSwitch layout={layout} onPick={(next) => patchUi({ reviewerLayout: next })} />
+              )}
               <button onClick={() => mainId && setClosingId(mainId)} title="结束当前标签的会话并关闭标签">
                 结束会话
               </button>
@@ -637,9 +861,11 @@ export default function WorkbenchPage({
         </div>
       ) : (
         <>
-        <div className={`wb-body${tile ? ' tile' : ''}`}>
+        <div className={`wb-body${horizontal ? ' horizontal' : ''}${pane ? ' pane' : ''}`}>
           <div className="wb-main">
-            {mainId && main ? (
+            {mainId && tabDesc.get(mainId)?.sshTerminalId ? (
+              <SshTerminalPane terminalId={tabDesc.get(mainId)!.sshTerminalId!} />
+            ) : mainId && main ? (
               mainConcealed ? (
                 <BootOverlay
                   info={main}
@@ -671,33 +897,15 @@ export default function WorkbenchPage({
             />
           )}
           {visibleChildren.length > 0 && (
-            <div className={`wb-side${tile ? ' tile' : ''}`} style={sideStyle}>
-              {visibleChildren.map((child) => (
-                <ReviewerPanel
-                  key={child.id}
-                  info={child}
-                  done={!!child.done}
-                  resultFile={child.resultFile}
-                  style={panelStyle(child.id)}
-                  onClose={closeChild}
-                  onRestart={restartChild}
-                  onOpenExternal={openExternal}
-                  onMinimize={(id) => {
-                    const next = new Set(hidden)
-                    next.add(id)
-                    setHiddenIds(next)
-                  }}
-                  onResizeStart={tile ? (event, id) => {
-                    // equal 模式下没有存过宽度，就以面板当前实际宽度为起点，拖完这一格改成固定宽度
-                    const box = event.currentTarget.parentElement?.getBoundingClientRect()
-                    const start = childWidths[id] ?? box?.width ?? ui.tileWidth
-                    beginDrag(event, (delta) => setChildWidths((old) => ({
-                      ...old,
-                      [id]: Math.max(TILE_MIN_W, Math.min(1600, start + delta))
-                    })))
-                  } : undefined}
-                />
-              ))}
+            <div className={`wb-side${horizontal ? ' horizontal' : ''}${pane ? ' pane' : ''}`} style={sideStyle}>
+              {/* 窗格：最多两排，每排自己均分宽度，两排各占一半高度 */}
+              {pane
+                ? paneRows.map((row) => (
+                    <div className="pane-row" key={row[0]?.id ?? 'pane-row'}>
+                      {row.map(renderChild)}
+                    </div>
+                  ))
+                : visibleChildren.map(renderChild)}
             </div>
           )}
         </div>
@@ -718,8 +926,9 @@ export default function WorkbenchPage({
           />
         ) : null}
         {mainId ? <OutputMaxDrawer session={output} /> : null}
-        {/* 状态栏压在整个窗口最底部：输出栏/变更栏打开时也从它下面顶出来，不再被挤到抽屉上方 */}
-        {mainId ? (
+        {/* 状态栏压在整个窗口最底部：输出栏/变更栏打开时也从它下面顶出来，不再被挤到抽屉上方。
+            SSH 页卡不是 pty 会话，没有 CLI 阶段/用量可言，不渲染这条 */}
+        {mainId && !tabDesc.get(mainId)?.sshTerminalId ? (
           <TerminalStatus
             info={main}
             statusExtra={
@@ -796,12 +1005,20 @@ export default function WorkbenchPage({
             <div className="picker-head">
               <h2>结束并关闭标签</h2>
               <span className="spacer" />
-              <span className="hint">{closingDesc ? dirBase(closingDesc.workDir) : ''}</span>
+              <span className="hint">
+                {closingDesc
+                  ? closingDesc.cli === 'shell'
+                    ? closingDesc.plainLabel ?? '终端'
+                    : dirBase(closingDesc.workDir)
+                  : ''}
+              </span>
             </div>
             <p className="hint">
-              将结束该标签的主终端
-              {closingChildren.length > 0 ? `与 ${closingChildren.length} 个子终端` : ''}
-              进程，正在运行的任务会立即中断。
+              {closingDesc?.cli === 'shell'
+                ? '将关闭这个终端页卡并结束其中的终端进程（Shell / SSH 连接一并断开）。'
+                : `将结束该标签的主终端${
+                    closingChildren.length > 0 ? `与 ${closingChildren.length} 个子终端` : ''
+                  }进程，正在运行的任务会立即中断。`}
             </p>
             <div className="picker-foot">
               <span className="spacer" />
@@ -815,7 +1032,7 @@ export default function WorkbenchPage({
       )}
 
       {sshPanelDir && (
-        <ModalFrame title="SSH" className="ssh-manager-modal" onClose={() => setSshPanelDir(null)}>
+        <ModalFrame title="SSH" className="ssh-manager-modal" backdropClose onClose={() => setSshPanelDir(null)}>
           <ErrorBoundary label="SSH 面板"><SshPageContent workDir={sshPanelDir} /></ErrorBoundary>
         </ModalFrame>
       )}
@@ -824,8 +1041,35 @@ export default function WorkbenchPage({
 }
 
 /**
- * 顶部「终端」按钮：鼠标移入向下弹出三种 Shell（PowerShell / CMD / Git Bash），
- * 点哪项就用哪种 Shell 新开一个系统终端窗口；点按钮本体则用配置里的默认 Shell。
+ * 轮询 SSH 快照，等某条连接的「本机手动」runtime 到达终态：
+ * connected 返回 runtimeId；failed 返回 'failed'；超时返回 'timeout'。
+ * 只做等待不改状态 —— 认证对话框由 SshGlobalHost 按 challengeId 弹出。
+ */
+async function waitSshConnected(connectionId: string, timeoutMs: number): Promise<string | 'failed' | 'timeout'> {
+  const deadline = Date.now() + timeoutMs
+  for (;;) {
+    await new Promise((resolve) => setTimeout(resolve, 800))
+    try {
+      const snapshot = await window.clichilds.ssh.getSnapshot()
+      const states = snapshot.connections
+        .filter((runtime) => runtime.connectionId === connectionId && !runtime.scopeId)
+        .map((runtime) => runtime.state)
+      if (states.includes('connected')) {
+        return snapshot.connections.find(
+          (runtime) => runtime.connectionId === connectionId && !runtime.scopeId && runtime.state === 'connected'
+        )!.id
+      }
+      if (states.length > 0 && states.every((state) => state === 'failed' || state === 'disconnected')) return 'failed'
+    } catch {
+      // 快照暂时拿不到（服务忙）就继续等，直到超时
+    }
+    if (Date.now() >= deadline) return 'timeout'
+  }
+}
+
+/**
+ * 顶部「＋」按钮（最后一个标签右侧）：点本体用配置默认 Shell 新开一个终端页卡，
+ * 移入向下弹「新建标签」、各 Shell 与 SSH 连接（SSH 再往右弹二级菜单）；
  * 弹出层靠 CSS :hover / :focus-within 控制，移出即收起。
  */
 function TerminalMenu(props: {
@@ -836,6 +1080,12 @@ function TerminalMenu(props: {
   buttonClass?: string
   children: ReactNode
   onOpen: (kind: TerminalKind) => void
+  /** 弹层首项「新建标签」：拉起新建标签弹窗（选工作目录与主 CLI） */
+  onNewTab?: () => void
+  /** 传了才显示 SSH 项；二级菜单列出已配置的连接 */
+  sshConnections?: { id: string; name: string; host?: string; username?: string }[]
+  /** 点某个 SSH 连接：开一个连到它的终端页卡 */
+  onOpenSsh?: (connection: { id: string; name: string }) => void
 }): JSX.Element {
   return (
     <div className="term-menu">
@@ -843,12 +1093,117 @@ function TerminalMenu(props: {
         {props.children}
       </button>
       <div className="term-menu-pop">
+        {props.onNewTab ? (
+          <button
+            className="term-menu-newtab"
+            onClick={props.onNewTab}
+            title="新建标签：选工作目录与主 CLI，开一个新的工作台标签"
+          >
+            新建标签
+          </button>
+        ) : null}
         {TERMINALS.map((t) => (
-          <button key={t.id} onClick={() => props.onOpen(t.id)} title={`用 ${t.label} 打开`}>
+          <button key={t.id} onClick={() => props.onOpen(t.id)} title={`用 ${t.label} 开一个终端页卡`}>
             {t.label}
           </button>
         ))}
+        {props.sshConnections && props.onOpenSsh ? (
+          <div className="term-submenu">
+            <button className="term-submenu-title" title="移入展开已配置的 SSH 连接">
+              SSH
+              <span className="term-submenu-arrow" aria-hidden="true">›</span>
+            </button>
+            <div className="term-submenu-pop">
+              {props.sshConnections.length === 0 ? (
+                <span className="term-submenu-empty">还没有配置 SSH 连接</span>
+              ) : (
+                props.sshConnections.map((c) => (
+                  <button
+                    key={c.id}
+                    onClick={() => props.onOpenSsh?.(c)}
+                    title={c.username && c.host ? `连接 ${c.username}@${c.host}` : '打开这个 SSH 连接'}
+                  >
+                    {c.name}
+                  </button>
+                ))
+              )}
+            </div>
+          </div>
+        ) : null}
       </div>
+    </div>
+  )
+}
+
+/**
+ * SSH 终端页卡的主区视图：复用 SSH 管理的托管终端（远程 shell，自动认证），
+ * 终端不在 pty 会话列表里，没有主 CLI 会话状态可跟。
+ */
+function SshTerminalPane({ terminalId }: { terminalId: string }): JSX.Element {
+  const container = useRef<HTMLDivElement>(null)
+  const [failure, setFailure] = useState('')
+  useEffect(() => {
+    if (!container.current) return
+    try {
+      setFailure('')
+      return mountSshTerminal(terminalId, container.current)
+    } catch (cause: unknown) {
+      setFailure(cause instanceof Error ? cause.message : String(cause))
+    }
+  }, [terminalId])
+  return (
+    <div className="wb-ssh-pane">
+      {failure ? <p className="wb-strip-err">{failure}</p> : null}
+      <div className="wb-ssh-term" ref={container} />
+    </div>
+  )
+}
+
+/** 三种展示形式的图标：纵向上下两条 / 横向左右两条 / 窗格四宫格 */
+const LAYOUT_ICON: Record<ReviewerLayout, JSX.Element> = {
+  vertical: (
+    <>
+      <rect x="2.5" y="2.5" width="9" height="4" rx="1" />
+      <rect x="2.5" y="7.5" width="9" height="4" rx="1" />
+    </>
+  ),
+  horizontal: (
+    <>
+      <rect x="2.5" y="2.5" width="4" height="9" rx="1" />
+      <rect x="7.5" y="2.5" width="4" height="9" rx="1" />
+    </>
+  ),
+  pane: (
+    <>
+      <rect x="2" y="2" width="5" height="5" rx="1" />
+      <rect x="8" y="2" width="5" height="5" rx="1" />
+      <rect x="2" y="8" width="5" height="5" rx="1" />
+      <rect x="8" y="8" width="5" height="5" rx="1" />
+    </>
+  )
+}
+
+/**
+ * 右上角（页卡栏最右 / 悬浮工具栏右侧）的展示形式切换：与设置页写同一份配置，
+ * 只在有子终端时出现 —— 没有子终端时右栏本身不渲染，给了按钮也看不出变化。
+ */
+function LayoutSwitch(props: { layout: ReviewerLayout; onPick: (layout: ReviewerLayout) => void }): JSX.Element {
+  return (
+    <div className="seg wb-layout" role="group" aria-label="子 CLI 窗口展示形式">
+      {REVIEWER_LAYOUTS.map((item) => (
+        <button
+          key={item.id}
+          className={props.layout === item.id ? 'on' : ''}
+          aria-pressed={props.layout === item.id}
+          aria-label={item.label}
+          title={`${item.label}${props.layout === item.id ? '（当前）' : ''}`}
+          onClick={() => props.onPick(item.id)}
+        >
+          <svg viewBox="0 0 14 14" width="13" height="13" fill="currentColor" aria-hidden="true" focusable="false">
+            {LAYOUT_ICON[item.id]}
+          </svg>
+        </button>
+      ))}
     </div>
   )
 }
@@ -872,16 +1227,22 @@ function MainsCards(props: {
     <div className="wb-row wb-mains">
       <span className="hint">运行中的主 CLI</span>
       {props.mains.map((m) => {
-        const problem = m.initialQuery?.trim()
+        // hook 上报的是「这一轮正在做的事」，比开会话时的第一句话更贴近当前状态
+        const problem = m.runtime.hookPrompt?.trim() || m.initialQuery?.trim()
+        const approval = m.runtime.hookApproval
+        const endDot = isSessionEndDot(m)
         return (
           <button
             key={m.id}
             className={`wb-mcard ${m.id === props.mainId ? 'on' : ''} ${m.runtime.phase === 'error' ? 'bad' : ''}`}
-            onClick={() => props.onSwitch(m.id)}
+            onClick={() => {
+              dismissSessionEnd(m.id, m.runtime.sessionEndedAt)
+              props.onSwitch(m.id)
+            }}
             title={`${m.profileLabel ?? m.cli} · ${m.workDir}`}
           >
             <span className="wb-mcard-head">
-              <span className={`status-dot ${m.runtime.phase}`} />
+              <span className={`status-dot ${endDot ? 'error' : m.runtime.phase}`} />
               <span className="wb-mcard-name">
                 <b>{dirBase(m.workDir)}</b>
                 <span className="wb-mcard-label"> · {m.profileLabel ?? m.cli}</span>
@@ -890,6 +1251,12 @@ function MainsCards(props: {
             <span className="wb-mcard-state" title={m.runtime.message}>
               {PHASE_LABEL[m.runtime.phase]} · 已运行 {runTime(m.startedAt)} · {outputState(m.lastOutputAt)}
             </span>
+            {approval ? (
+              <span className="wb-mcard-query warn" title={approval.detail}>
+                {approval.kind === 'question' ? '待选择' : '待审批'} · {approval.tool}
+                {approval.detail ? ` · ${approval.detail}` : ''}
+              </span>
+            ) : null}
             {problem || m.runtime.message ? (
               <span className="wb-mcard-query" title={problem ?? m.runtime.message}>
                 {problem ?? m.runtime.message}

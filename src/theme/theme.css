@@ -23,6 +23,8 @@ html[data-theme='light'] {
   --err-soft: rgba(192, 57, 43, 0.12);
   --term-bg: #eaf1e1;
   --term-selection: #c9deb4;
+  --term-cursor: #26301f;
+  --term-cursor-accent: #eaf1e1;
   /* 便签专用的正文色与状态色：深色主题下 --text 近纯白，整屏便签会刺眼，所以单独降一档 */
   --note-text: #26301f;
   --note-doing: #2f6bd0;
@@ -54,6 +56,8 @@ html[data-theme='paper'] {
   --err-soft: rgba(192, 57, 43, 0.1);
   --term-bg: #ffffff;
   --term-selection: #cfe3ff;
+  --term-cursor: #1f2328;
+  --term-cursor-accent: #ffffff;
   /* 便签专用的正文色与状态色：深色主题下 --text 近纯白，整屏便签会刺眼，所以单独降一档 */
   --note-text: #1f2328;
   --note-doing: #2f6feb;
@@ -82,7 +86,9 @@ html[data-theme='dark'] {
   --err: #f76464;
   --err-soft: rgba(247, 100, 100, 0.16);
   --term-bg: #1b1c1f;
-  --term-selection: #3a4a63;
+  --term-selection: #30598f;
+  --term-cursor: #f0f3f6;
+  --term-cursor-accent: #1b1c1f;
   /* 便签专用的正文色与状态色：深色主题下 --text (#e6e6e8) 近纯白，整屏便签太刺眼，所以单独降一档 */
   --note-text: #c6cad2;
   --note-doing: #6ea3ff;
@@ -228,28 +234,36 @@ button:focus-visible {
   flex: 1;
   min-height: 0;
   display: flex;
+  background: var(--bg-rail);
 }
 
-/* 页面让出右侧会话栏的宽度；栏本身固定宽，不参与压缩 */
-.app-page > *:first-child {
+/* 左侧导轨固定宽（收起时只剩一条窄边，靠 .shell-rail 自己的 flex-basis），
+   其余页面根元素吃掉剩下的空间 */
+.app-page > *:not(.shell-rail) {
   flex: 1;
   min-width: 0;
 }
 
-/* 非执行页的通用标题栏（代替被隐藏的系统标题栏）：整条可拖动 */
+/* 自绘窗口通用顶部栏：无分割线，整条可拖动 */
 .window-bar {
   flex: 0 0 auto;
   height: 34px;
   display: flex;
   align-items: center;
-  gap: 8px;
   padding-left: 12px;
-  /* 右侧预留原生最小化/最大化/关闭所占宽度；WCO 不可用时退回 140px */
-  padding-right: calc(100vw - env(titlebar-area-x, 0px) - env(titlebar-area-width, calc(100vw - 140px)) + 8px);
-  background: var(--bg-panel);
-  border-bottom: 1px solid var(--border);
+  padding-right: 0;
+  background: var(--bg-rail);
+  border-bottom: none;
   -webkit-app-region: drag;
   user-select: none;
+}
+
+.window-bar-brand {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex: 0 0 auto;
+  pointer-events: none;
 }
 
 .window-bar-name {
@@ -258,11 +272,58 @@ button:focus-visible {
   color: var(--text-dim);
 }
 
+.window-bar-drag {
+  flex: 1 1 auto;
+  height: 100%;
+}
+
+/* 顶部右侧自绘窗口控制按钮区 */
+.window-controls {
+  flex: 0 0 auto;
+  display: flex;
+  align-items: stretch;
+  height: 100%;
+  -webkit-app-region: no-drag;
+}
+
+.window-control-btn {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 46px;
+  height: 100%;
+  padding: 0;
+  border: none;
+  outline: none;
+  background: transparent;
+  color: var(--text-dim);
+  cursor: pointer;
+  transition: background-color 0.1s ease, color 0.1s ease;
+}
+
+.window-control-btn:hover {
+  background-color: var(--bg-hover);
+  color: var(--text);
+}
+
+.window-control-btn:active {
+  background-color: color-mix(in srgb, var(--bg-hover) 80%, black);
+}
+
+.window-control-btn.window-control-close:hover {
+  background-color: #e81123;
+  color: #ffffff;
+}
+
+.window-control-btn.window-control-close:active {
+  background-color: #c4101e;
+  color: #ffffff;
+}
+
+/* 导轨用 flex 而不是固定列的 grid：收起时列宽要跟着变成一条窄边 */
 .shell {
   height: 100%;
-  display: grid;
-  grid-template-columns: 176px 1fr;
-  grid-template-rows: minmax(0, 1fr);
+  display: flex;
   overflow: hidden;
 }
 
@@ -273,15 +334,118 @@ button:focus-visible {
   color: var(--text-dim);
 }
 
+/* 加载蒙层：盖住所在区域（页面级靠 .shell-pane，整页级用 .full），
+   原来这类等待只把按钮置灰，看着像卡死 */
+.loading-mask {
+  position: absolute;
+  inset: 0;
+  z-index: 20;
+  display: grid;
+  place-content: center;
+  background: color-mix(in srgb, var(--bg) 72%, transparent);
+  border-radius: 10px;
+}
+.loading-mask.full {
+  position: fixed;
+  background: var(--bg);
+  border-radius: 0;
+}
+.loading-box {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: 8px;
+  padding: 14px 20px;
+}
+.loading-text {
+  font-size: 13px;
+  color: var(--text);
+}
+.loading-sub {
+  font-size: 12px;
+  color: var(--text-dim);
+}
+.loading-host {
+  position: relative;
+}
+
 .shell-rail {
+  /* 收起/展开按钮与拖动条都挂在导轨右边缘上 */
+  position: relative;
+  flex: 0 0 160px;
+  /* 必须显式给 0：否则里面 nowrap 的长任务名会把导轨整个顶开（宽度由 flex-basis 说了算） */
+  min-width: 0;
+  /* 与右侧主区之间不画竖线：底色差已经把两栏分开，多了这条线反而割裂 */
   background: var(--bg-rail);
-  border-right: 1px solid var(--border);
   display: flex;
   flex-direction: column;
   padding: 14px 10px 12px;
   gap: 4px;
   min-height: 0;
-  overflow-y: auto;
+  /* 不裁剪：收起按钮与拖动条有一半挂在导轨右边缘外面；滚动交给里面的任务区 */
+  overflow: visible;
+}
+
+/* 右边缘那 6px：光标变左右箭头，拖着改宽度 */
+.shell-rail-resizer {
+  position: absolute;
+  z-index: 2;
+  top: 0;
+  bottom: 0;
+  right: -3px;
+  width: 6px;
+  cursor: col-resize;
+  touch-action: none;
+}
+
+.shell-rail-resizer:hover {
+  background: color-mix(in srgb, var(--accent) 40%, transparent);
+}
+
+/* 收起后只留一条窄边和展开箭头；内容整块卸掉，不参与布局 */
+.shell-rail.is-collapsed {
+  flex-basis: 16px;
+  padding-left: 0;
+  padding-right: 0;
+}
+
+.shell-rail-body {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  flex: 1;
+  min-width: 0;
+  min-height: 0;
+}
+
+.shell-rail-body[hidden] {
+  display: none;
+}
+
+.shell-rail-toggle {
+  position: absolute;
+  z-index: 3;
+  /* 贴在顶部：右边缘正中要让给宽度拖动条 */
+  top: 10px;
+  right: -12px;
+  display: grid;
+  place-items: center;
+  width: 24px;
+  height: 40px;
+  padding: 0;
+  border-radius: 8px;
+  color: var(--text-dim);
+}
+
+
+.shell-rail.is-collapsed .shell-rail-toggle {
+  right: -14px;
+  width: 20px;
+}
+
+.shell-rail-toggle:hover:not(:disabled) {
+  color: var(--accent);
+  border-color: var(--accent);
 }
 
 .brand {
@@ -308,12 +472,24 @@ button:focus-visible {
   letter-spacing: 0.2px;
 }
 
+/* 菜单贴在导轨顶部，下面整块留给按工作目录分组的任务 */
 .shell-nav {
   display: flex;
   flex-direction: column;
-  gap: 2px;
-  /* 导轨顶部不再有品牌区，菜单整体垂直居中；rail-foot 的 margin-top:auto 仍把它压在一侧 */
-  margin: auto 0;
+  gap: 1px;
+}
+
+/* 一行 = 主导航按钮（撑满整行的圆角色块）+ 可选的行尾小按钮（目前只有便签的新建便签）。
+   行尾按钮绝对定位压在这个色块里面，看着才是菜单的一部分，而不是主菜单右侧单独多出一块 */
+.shell-nav-item {
+  position: relative;
+  display: flex;
+  align-items: center;
+}
+
+.shell-nav-item > button:first-child {
+  flex: 1;
+  min-width: 0;
 }
 
 .shell-nav button {
@@ -321,43 +497,85 @@ button:focus-visible {
   background: transparent;
   text-align: left;
   height: auto;
-  padding: 8px 10px;
+  padding: 5px 8px;
   border-radius: 8px;
   color: var(--text-dim);
-  font-size: 13.5px;
+  font-size: 12.5px;
+  display: flex;
+  align-items: center;
+  gap: 7px;
 }
 
-.shell-nav button:hover:not(:disabled) {
+.shell-nav-icon {
+  flex: 0 0 auto;
+}
+
+.shell-nav-label {
+  flex: 1;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+/* 目录行尾添加目录、便签行尾新建便签：常显（不用悬停才显形），绝对定位压在主导航按钮的圆角色块内 */
+.shell-nav-dir-add,
+.shell-nav-note-add {
+  position: absolute;
+  top: 50%;
+  right: 5px;
+  transform: translateY(-50%);
+  /* 覆盖全局 button { height: 30px }：这里用 24px 方块，清晰醒目易点 */
+  width: 24px;
+  height: 24px;
+  padding: 0;
+  border: 0;
+  border-radius: 6px;
+  background: color-mix(in srgb, var(--text) 6%, transparent);
+  color: var(--text);
+  display: grid;
+  place-items: center;
+  transition: background 0.12s ease, color 0.12s ease, transform 0.1s ease;
+}
+
+.shell-nav-item:has(.shell-nav-dir-add) > button:first-child,
+.shell-nav-item:has(.shell-nav-note-add) > button:first-child {
+  padding-right: 32px;
+}
+
+/* 鼠标进到这一行就把图标提亮；整行已经在悬停底色里了 */
+.shell-nav-item:hover .shell-nav-dir-add,
+.shell-nav-dir-add:focus-visible,
+.shell-nav-item:hover .shell-nav-note-add,
+.shell-nav-note-add:focus-visible {
+  background: color-mix(in srgb, var(--text) 12%, transparent);
+  color: var(--text);
+}
+
+.shell-nav-dir-add:hover:not(:disabled),
+.shell-nav-note-add:hover:not(:disabled) {
+  /* 叠在整行的悬停底色上还能看出边界：比直接用 --bg-hover 更实一点 */
+  background: color-mix(in srgb, var(--text) 20%, transparent);
+  color: var(--text);
+}
+
+/* 悬停以整行为准：鼠标移到行尾的「+」上时，菜单这一行的底色不会当场塌掉 */
+.shell-nav button:hover:not(:disabled),
+.shell-nav-item:hover > button:not(:disabled) {
   background: var(--bg-hover);
   border-color: transparent;
   color: var(--text);
 }
 
+/* 选中态只留整行背景色：不加任何描边与色条 */
 .shell-nav button.active {
   background: var(--bg-panel);
   color: var(--text);
   font-weight: 600;
-  box-shadow: var(--shadow), inset 3px 0 0 var(--accent);
-}
-
-.rail-foot {
-  margin-top: auto;
-  padding: 0 4px;
-}
-
-.theme-toggle {
-  display: flex;
-  flex-direction: column;
-  gap: 5px;
-  color: var(--text-dim);
-  font-size: 11.5px;
-}
-
-.theme-toggle select {
-  width: 100%;
 }
 
 .shell-main {
+  flex: 1;
   min-width: 0;
   min-height: 0;
   height: 100%;
@@ -367,18 +585,54 @@ button:focus-visible {
 
 .shell-header {
   flex: 0 0 auto;
+  min-height: 76px;
+  box-sizing: border-box;
   display: flex;
-  align-items: flex-end;
+  align-items: center;
   gap: 12px;
-  padding: 18px 28px 14px;
-  border-bottom: 1px solid var(--border);
-  background: var(--bg);
+  padding: 16px 28px;
+  /* 页头不拿底色包成一条横幅：背景透明、底边也不画线，与内容靠间距分开 */
+  border-bottom: 0;
+  background: transparent;
+}
+
+.shell-header-title {
+  display: flex;
+  align-items: center;
+  gap: 8px;
 }
 
 .shell-header h1 {
   margin: 0;
   font-size: 19px;
   font-weight: 650;
+  line-height: 1.2;
+}
+
+/* 标题右侧轻量图标按钮（如便签页打开便签窗口）：去除包裹框，纯图标对齐，悬停仅图标提亮 */
+.shell-title-action {
+  width: 20px;
+  height: 20px;
+  padding: 0;
+  border: 0;
+  background: transparent;
+  color: var(--text-dim);
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  border-radius: 4px;
+  line-height: 1;
+  transition: color 0.12s ease;
+}
+
+.shell-title-action svg {
+  display: block;
+}
+
+.shell-title-action:hover:not(:disabled) {
+  border: 0;
+  background: transparent;
+  color: var(--text);
 }
 
 .shell-header .sub {
@@ -416,13 +670,28 @@ button:focus-visible {
   min-height: 0;
   overflow-y: auto;
   padding: 18px 28px 28px;
+  /* 页面级加载蒙层的定位上下文 */
+  position: relative;
 }
 
 .shell-pane > *,
 .shell-pane > .section {
-  max-width: 880px;
+  max-width: 960px;
   margin-left: auto;
   margin-right: auto;
+}
+
+/* 内嵌的会话详情不吃这条居中限宽：它本来就要铺满主区 */
+.shell-pane > .chat-panel.is-inline {
+  max-width: none;
+  margin: 0;
+}
+
+/* 详情铺满主区时连内边距一起撤掉：与终端页同口径（一样大、不留左右留白），
+   滚动交给里面那块正文，圆角只留顶部与工作台一致的那一处 */
+.shell-pane.is-flush {
+  padding: 0;
+  overflow: hidden;
 }
 
 .section {
@@ -537,6 +806,14 @@ button:focus-visible {
 .row input.num {
   flex: 0 0 110px;
   width: 110px;
+}
+
+/** 行尾的状态说明（不可用原因）：推到右端，别跟开关抢位置 */
+.row .row-note {
+  margin-left: auto;
+  color: var(--text-dim);
+  font-size: 12px;
+  white-space: nowrap;
 }
 
 .seg {
@@ -754,17 +1031,10 @@ button.danger:hover:not(:disabled) {
   display: grid;
   grid-template-columns:
     22px minmax(180px, 1.2fr) minmax(104px, 0.7fr) minmax(120px, 0.85fr) minmax(100px, 0.6fr)
-    minmax(120px, 0.9fr) auto;
+    auto;
   align-items: center;
   gap: 8px;
   margin: 9px 0;
-}
-
-.permission-hint {
-  min-width: 0;
-  color: var(--text-dim);
-  font-size: 11.5px;
-  line-height: 1.35;
 }
 
 .cli-config-row input,
@@ -773,20 +1043,11 @@ button.danger:hover:not(:disabled) {
   min-width: 0;
 }
 
-/* 权限下拉本身只显示选项文案，容易被当成别的下拉，行内给一个显式名称 */
+/* 权限下拉独占一列：文案去掉后靠 select 的 title 与选项文案自行说明 */
 .permission-cell {
   display: flex;
-  flex-direction: column;
-  align-items: stretch;
-  gap: 2px;
+  align-items: center;
   min-width: 0;
-}
-
-.permission-cell .cell-label {
-  color: var(--text-dim);
-  font-size: 10.5px;
-  line-height: 1.2;
-  white-space: nowrap;
 }
 
 .danger-select {
@@ -909,6 +1170,14 @@ button.cli-test.ok {
   background: var(--ok);
 }
 
+.cli-card.env-unavailable {
+  border-style: dashed;
+}
+
+.cli-card.env-unavailable .dot {
+  background: var(--warn, #f59e0b);
+}
+
 .cli-name {
   font-weight: 600;
 }
@@ -942,6 +1211,367 @@ button.cli-test.ok {
   text-overflow: ellipsis;
 }
 
+/* ---------- 导轨下半部分：按工作目录分组的任务 ---------- */
+
+.rail-tasks {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  flex: 1;
+  min-width: 0;
+  min-height: 0;
+  padding-top: 8px;
+  border-top: 1px solid var(--border);
+}
+
+.rail-tasks-head {
+  display: flex;
+  align-items: center;
+  gap: 4px;
+  min-width: 0;
+}
+
+.rail-tasks-head .grow {
+  flex: 1;
+  min-width: 0;
+  height: 26px;
+  font-size: 12px;
+}
+
+.rail-tasks-head button {
+  flex: 0 0 auto;
+  height: 26px;
+  padding: 0 8px;
+  font-size: 11.5px;
+}
+
+.rail-tasks-body {
+  flex: 1;
+  min-width: 0;
+  min-height: 0;
+  /* 横向不滚：长任务名一律靠省略号截断，滚动条只出现在纵向 */
+  overflow-x: hidden;
+  overflow-y: auto;
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+}
+
+.rail-tasks-empty {
+  padding: 6px 4px;
+  font-size: 12px;
+  color: var(--text-dim);
+}
+
+.rail-dir {
+  display: flex;
+  flex-direction: column;
+  min-width: 0;
+}
+
+.rail-dir-head {
+  display: flex;
+  align-items: center;
+  gap: 2px;
+  min-width: 0;
+  cursor: grab;
+}
+
+.rail-dir-toggle {
+  flex: 1;
+  min-width: 0;
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  height: auto;
+  padding: 5px 6px;
+  border: 0;
+  border-radius: 6px;
+  background: transparent;
+  color: var(--text-dim);
+  font-size: 13px;
+  text-align: left;
+}
+
+.rail-dir-toggle:hover:not(:disabled) {
+  background: var(--bg-hover);
+  border-color: transparent;
+  color: var(--text);
+}
+
+.rail-dir-arrow {
+  flex: 0 0 auto;
+  transition: transform 0.12s ease;
+}
+
+.rail-dir-arrow.open {
+  transform: rotate(90deg);
+}
+
+.rail-dir-name {
+  flex: 1;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+/* 行尾一块 20px 宽的地：任务数与「+」叠放，平时露数字，鼠标移到整行才换成 +
+   高度不写死、跟整行拉伸（align-self: stretch）：目录名那一行的实际高度是「行高 + 上下内边距」，
+   固定成 20px 会让「+」的悬停块比名字行矮一截，两个色块在同一行里对不齐 */
+.rail-dir-tail {
+  position: relative;
+  flex: 0 0 auto;
+  width: 20px;
+  align-self: stretch;
+}
+
+.rail-dir-count {
+  position: absolute;
+  inset: 0;
+  display: grid;
+  place-items: center;
+  font-size: 11px;
+  color: var(--text-dim);
+  transition: opacity 0.1s ease;
+}
+
+.rail-dir-add {
+  position: absolute;
+  inset: 0;
+  display: grid;
+  place-items: center;
+  padding: 0;
+  border: 0;
+  border-radius: 5px;
+  background: transparent;
+  color: var(--text-dim);
+  /* 覆盖全局 button { height: 30px }：让 inset:0 控制高度，与 20px 的父容器严格齐平 */
+  height: auto;
+  opacity: 0;
+  transition: opacity 0.1s ease;
+}
+
+.rail-dir-head:hover .rail-dir-count {
+  opacity: 0;
+}
+
+.rail-dir-head:hover .rail-dir-add,
+.rail-dir-add:focus-visible {
+  opacity: 1;
+}
+
+.rail-dir-add:hover:not(:disabled) {
+  background: var(--bg-hover);
+  border-color: transparent;
+  color: var(--text);
+}
+
+/* 目录行拖动排序：拖动中的源行半透明；目标行上/下缘的亮线示意落点（上/下半 = 插到前/后面） */
+.rail-dir-head.dragging {
+  opacity: 0.45;
+}
+
+.rail-dir-head.drop-before {
+  box-shadow: inset 0 2px 0 var(--accent);
+}
+
+.rail-dir-head.drop-after {
+  box-shadow: inset 0 -2px 0 var(--accent);
+}
+
+.rail-task {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  width: 100%;
+  min-width: 0;
+  height: auto;
+  padding: 4px 6px 4px 20px;
+  border: 0;
+  border-radius: 6px;
+  background: transparent;
+  color: var(--text-dim);
+  font-size: 13px;
+  text-align: left;
+}
+
+.rail-task:hover:not(:disabled) {
+  background: var(--bg-hover);
+  border-color: transparent;
+  color: var(--text);
+}
+
+/* 终端里正在看的那个会话 */
+.rail-task.on {
+  background: var(--bg-panel);
+  color: var(--text);
+  font-weight: 600;
+  box-shadow: inset 2px 0 0 var(--accent);
+}
+
+.rail-task-name {
+  flex: 1;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+/* 任务行外层：行本体与行尾删除按钮的载体（button 不能嵌 button，两者并排放） */
+.rail-task-row {
+  position: relative;
+  min-width: 0;
+}
+
+/* 行尾的删除：盖在行右端，鼠标移到行上才浮出；不套方块底，高度贴着任务名那一行 */
+.rail-task-del {
+  position: absolute;
+  top: 0;
+  right: 0;
+  bottom: 0;
+  /* 全局 button 的 30px 会把图标顶得比任务名高：交回给 top/bottom 撑，正好与行同高 */
+  height: auto;
+  width: 22px;
+  display: grid;
+  place-items: center;
+  padding: 0;
+  border: 0;
+  background: transparent;
+  color: var(--text-dim);
+  opacity: 0;
+  transition: opacity 0.1s ease;
+}
+
+.rail-task-row:hover .rail-task-del,
+.rail-task-del:focus-visible {
+  opacity: 1;
+}
+
+.rail-task-del:hover:not(:disabled) {
+  background: transparent;
+  color: var(--err);
+}
+
+/* 行尾的改名：紧挨在删除左侧，同样只在 hover 行时浮出 */
+.rail-task-rename {
+  position: absolute;
+  top: 0;
+  right: 22px;
+  bottom: 0;
+  height: auto;
+  width: 22px;
+  display: grid;
+  place-items: center;
+  padding: 0;
+  border: 0;
+  background: transparent;
+  color: var(--text-dim);
+  opacity: 0;
+  transition: opacity 0.1s ease;
+}
+
+.rail-task-row:hover .rail-task-rename,
+.rail-task-rename:focus-visible {
+  opacity: 1;
+}
+
+.rail-task-rename:hover:not(:disabled) {
+  background: transparent;
+  color: var(--text);
+}
+
+/* 图标不再自带底色，hover 时把名字的截断位置提前，别让省略号压到图标下面 */
+.rail-task-row:hover .rail-task {
+  padding-right: 48px;
+}
+
+/* 行内改名框：顶掉整行的位置，底色与选中行一致 */
+.rail-task-input {
+  width: 100%;
+  min-width: 0;
+  height: 100%;
+  padding: 4px 6px 4px 20px;
+  border: 0;
+  border-radius: 6px;
+  background: var(--bg-panel);
+  color: var(--text);
+  font-size: 13px;
+  box-shadow: inset 0 0 0 1px var(--accent);
+}
+
+/* 在跑的会话：左侧一个转圈 */
+.rail-spin {
+  flex: 0 0 auto;
+  width: 9px;
+  height: 9px;
+  border: 1.5px solid var(--border);
+  border-top-color: var(--accent);
+  border-radius: 50%;
+  animation: rail-spin 0.8s linear infinite;
+}
+
+/* 停在等你操作：与转圈同位，问号=待选择、盾牌=待审批，都用警示色跟「已就绪」区分开 */
+.rail-wait {
+  flex: 0 0 auto;
+  color: var(--warn);
+}
+
+/* 已结束的会话：同一位置留一个静态点，名字对齐 */
+.rail-dot {
+  flex: 0 0 auto;
+  width: 9px;
+  height: 9px;
+  border-radius: 50%;
+  background: var(--border);
+}
+
+.rail-dot.end-dot {
+  width: 6px;
+  height: 6px;
+  margin: 1.5px;
+  background: var(--danger);
+}
+
+.wb-tab-end-dot {
+  flex: 0 0 auto;
+  width: 6px;
+  height: 6px;
+  border-radius: 50%;
+  background: var(--danger);
+  margin-right: 6px;
+}
+
+@keyframes rail-spin {
+  to {
+    transform: rotate(360deg);
+  }
+}
+
+/* 工具图标转圈：hook 报上「工具正在执行」时替代普通转圈，图标本体旋转 */
+.icon-spin {
+  display: inline-block;
+  animation: rail-spin 0.9s linear infinite;
+}
+
+/* 任务列表行与页卡里的工具图标与转圈同位：高亮色，尺寸对齐 9px 转圈 */
+.rail-tool,
+.wb-tab-tool {
+  flex: 0 0 auto;
+  color: var(--accent);
+}
+
+.rail-more {
+  align-self: flex-start;
+  height: auto;
+  margin-left: 20px;
+  padding: 2px 0;
+  border: 0;
+  background: transparent;
+  color: var(--accent);
+  font-size: 11.5px;
+}
+
 /* ---------- 启动页（导轨 + 页内操作） ---------- */
 .launch {
   height: 100%;
@@ -951,169 +1581,10 @@ button.cli-test.ok {
   overflow: hidden;
 }
 
-/* 导轨跨满整列，头部与主体走第二列 */
-.launch > .shell-rail {
-  grid-area: 1 / 1 / -1 / 2;
-}
-
 .launch > .boot {
   grid-area: 1 / 1 / -1 / -1;
 }
 
-.launch-body {
-  flex: 1;
-  min-height: 0;
-  overflow-y: auto;
-  padding: 22px 24px 26px;
-}
-
-/* 右侧会话栏常驻，正文不再按「有没有任务」换宽度 */
-.launch-body > * {
-  max-width: 720px;
-  margin-left: auto;
-  margin-right: auto;
-}
-
-.side-rail {
-  flex: 0 0 318px;
-  min-width: 260px;
-  display: flex;
-  flex-direction: column;
-  gap: 10px;
-  padding: 22px 18px 24px 16px;
-  overflow-y: auto;
-  border-left: 1px solid var(--border);
-  background: var(--bg-rail);
-}
-
-.side-rail > .ssh-rail-todo {
-  align-self: flex-start;
-  margin-bottom: -4px;
-}
-
-.tasks-head h2 {
-  margin: 0;
-  font-size: 14px;
-}
-
-.tasks-head .hint {
-  display: block;
-  margin-top: 3px;
-}
-
-.task-card {
-  display: flex;
-  flex-direction: column;
-  align-items: stretch;
-  gap: 4px;
-  height: auto;
-  padding: 11px 12px;
-  text-align: left;
-  background: var(--bg-panel);
-  border: 1px solid var(--border);
-  border-radius: 10px;
-  cursor: pointer;
-}
-
-.task-card:hover {
-  border-color: var(--accent);
-  box-shadow: var(--shadow);
-}
-
-.task-card.quiet {
-  cursor: default;
-  opacity: 0.92;
-}
-
-.task-top {
-  display: flex;
-  flex-wrap: wrap;
-  align-items: center;
-  gap: 4px 7px;
-  font-size: 13px;
-}
-
-/* 目录名先让位给标签：不给省略号的话标签会被压成一列竖排汉字 */
-.task-top b {
-  min-width: 0;
-  max-width: 100%;
-  overflow: hidden;
-  text-overflow: ellipsis;
-  white-space: nowrap;
-}
-
-.task-sub {
-  font-size: 12px;
-  line-height: 1.45;
-  color: var(--text-dim);
-}
-
-.side-rail .dim {
-  color: var(--text-dim);
-}
-
-.task-foot {
-  display: flex;
-  align-items: center;
-  justify-content: space-between;
-  gap: 8px;
-  margin-top: 2px;
-  font-size: 11px;
-  color: var(--text-dim);
-}
-
-.task-foot .dim {
-  overflow: hidden;
-  white-space: nowrap;
-  text-overflow: ellipsis;
-}
-
-.task-kill {
-  flex: 0 0 auto;
-  padding: 1px 7px;
-  border: 1px solid transparent;
-  border-radius: 6px;
-  color: var(--err);
-  cursor: pointer;
-}
-
-.task-kill:hover {
-  border-color: var(--err);
-  background: var(--err-soft);
-}
-
-/* 进行中卡片的动作：外层本身是 button，内层只能用 span，这里补上与 .task-kill 同一档的外观。
-   限定 span 是为了不碰历史卡片里同为 .task-detail 的真按钮 */
-.task-card span.task-detail {
-  flex: 0 0 auto;
-  height: auto;
-  padding: 1px 7px;
-  font-size: inherit;
-  border: 1px solid transparent;
-  border-radius: 6px;
-  cursor: pointer;
-}
-
-.task-card span.task-detail:hover {
-  border-color: var(--accent);
-  background: var(--bg-hover);
-}
-
-.launch-hero {
-  margin-bottom: 16px;
-}
-
-.launch-hero h1 {
-  margin: 0;
-  font-size: 21px;
-  letter-spacing: 0.2px;
-}
-
-.launch-hero .sub {
-  margin: 5px 0 0;
-  color: var(--text-dim);
-  font-size: 13px;
-}
 
 .pick-grid {
   display: grid;
@@ -1156,6 +1627,232 @@ button.cli-test.ok {
 
 .pick-card.on .pick-sub {
   color: var(--accent);
+}
+
+/* 目录卡片列表：通栏单列排列，整洁大方 */
+.dir-list {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+}
+
+.dir-card {
+  position: relative;
+  border: 1px solid var(--border);
+  border-radius: 10px;
+  background: var(--bg);
+  transition: border-color 0.15s ease;
+}
+
+.dir-card:hover {
+  border-color: var(--text-dim);
+}
+
+.dir-card.editing {
+  border-color: var(--accent);
+}
+
+.dir-card-body {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 16px;
+  padding: 12px 16px;
+}
+
+.dir-card-info {
+  flex: 1;
+  min-width: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 3px;
+  cursor: pointer;
+}
+
+.dir-card-name {
+  font-size: 13.5px;
+  font-weight: 600;
+  line-height: 1.3;
+  color: var(--text);
+  word-break: break-all;
+}
+
+.dir-card-path {
+  font-size: 11.5px;
+  color: var(--text-dim);
+  word-break: break-all;
+}
+
+.dir-card-tools {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-shrink: 0;
+}
+
+.dir-tool-btn {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 5px;
+  height: 28px;
+  padding: 0 10px;
+  font-size: 12px;
+  border-radius: 6px;
+  border: 1px solid var(--border);
+  background: var(--bg-panel);
+  color: var(--text);
+  cursor: pointer;
+  transition: border-color 0.1s ease, background 0.1s ease, color 0.1s ease;
+}
+
+.dir-tool-btn:hover:not(:disabled) {
+  border-color: var(--accent);
+  color: var(--accent);
+}
+
+.dir-tool-btn.danger:hover:not(:disabled) {
+  border-color: var(--danger);
+  color: var(--danger);
+  background: var(--danger-soft);
+}
+
+.dir-git-btn {
+  padding: 0 8px;
+  color: var(--text-dim);
+}
+
+.dir-git-btn.has-changes {
+  color: var(--accent);
+  border-color: color-mix(in srgb, var(--accent) 40%, var(--border));
+  background: color-mix(in srgb, var(--accent) 8%, var(--bg-panel));
+}
+
+.dir-git-count {
+  font-weight: 600;
+  font-variant-numeric: tabular-nums;
+  font-size: 11px;
+}
+
+.dir-link-btn.is-linked {
+  color: var(--ok);
+  border-color: color-mix(in srgb, var(--ok) 40%, var(--border));
+  background: color-mix(in srgb, var(--ok) 8%, var(--bg-panel));
+}
+
+.dir-card-edit-row {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  padding: 10px 14px;
+}
+
+.dir-card-edit-row input.dir {
+  flex: 1;
+  min-width: 0;
+  height: 32px;
+}
+
+.dir-card-actions {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+}
+
+/* 目录关联 SSH / DB 弹窗样式 */
+.dir-access-modal .approval-dialog {
+  width: min(640px, 92vw);
+}
+
+.dir-access-dialog {
+  display: flex;
+  flex-direction: column;
+  gap: 14px;
+}
+
+.dir-access-hint {
+  margin: 0;
+  font-size: 12px;
+  color: var(--text-dim);
+  line-height: 1.4;
+}
+
+.dir-access-empty {
+  padding: 30px 16px;
+  text-align: center;
+  color: var(--text-dim);
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: 12px;
+}
+
+.dir-access-list {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  max-height: 380px;
+  overflow-y: auto;
+  padding-right: 4px;
+}
+
+.dir-access-item {
+  display: flex;
+  align-items: center;
+  gap: 12px;
+  padding: 10px 14px;
+  border: 1px solid var(--border);
+  border-radius: 8px;
+  background: var(--bg);
+  cursor: pointer;
+  transition: border-color 0.12s ease, background 0.12s ease;
+}
+
+.dir-access-item:hover {
+  border-color: var(--text-dim);
+  background: var(--bg-hover);
+}
+
+.dir-access-item.checked {
+  border-color: color-mix(in srgb, var(--accent) 50%, var(--border));
+  background: color-mix(in srgb, var(--accent) 5%, var(--bg));
+}
+
+.dir-access-info {
+  flex: 1;
+  min-width: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+}
+
+.dir-access-name {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+}
+
+.dir-access-name strong {
+  font-size: 13px;
+  color: var(--text);
+}
+
+.dir-access-target {
+  font-size: 12px;
+  color: var(--text-dim);
+}
+
+.dir-access-meta {
+  font-size: 11px;
+}
+
+.dir-access-footer {
+  display: flex;
+  align-items: center;
+  gap: 12px;
+  margin-top: 4px;
+  padding-top: 10px;
+  border-top: 1px solid var(--border);
 }
 
 .profile-choice-grid {
@@ -1215,6 +1912,20 @@ button.cli-test.ok {
   background: var(--accent);
 }
 
+/* 复选框形态（label 包 input）：点整块只切一次，方框跟主题色走 */
+.profile-choice input[type='checkbox'] {
+  flex: 0 0 auto;
+  margin: 0;
+  width: 16px;
+  height: 16px;
+  accent-color: var(--accent);
+  cursor: pointer;
+}
+
+label.profile-choice {
+  cursor: pointer;
+}
+
 .selected-list {
   display: flex;
   flex-direction: column;
@@ -1232,8 +1943,17 @@ button.cli-test.ok {
   font-size: 13px;
 }
 
-.selected-row .spacer {
-  flex: 1;
+/* 只按勾选注入：取消勾选（点左侧复选框）就等于把这一条移除 */
+.selected-row input[type='checkbox'] {
+  flex: 0 0 auto;
+  margin: 0;
+  accent-color: var(--accent);
+  cursor: pointer;
+}
+
+/* 本机没检测到：还列着，取消勾选就能摘掉 */
+.selected-row.missing {
+  opacity: 0.6;
 }
 
 .selected-row b {
@@ -1248,6 +1968,8 @@ button.cli-test.ok {
   overflow: hidden;
   text-overflow: ellipsis;
   white-space: nowrap;
+  /* 模型与权限说明可以挤，名字优先：省略号落在 small 上 */
+  min-width: 0;
 }
 
 .selected-row .seq {
@@ -1260,12 +1982,6 @@ button.cli-test.ok {
   border-radius: 50%;
   color: var(--text-dim);
   font-size: 11px;
-}
-
-.selected-row button.danger {
-  min-width: 24px;
-  height: 24px;
-  padding: 0;
 }
 
 .picker-overlay {
@@ -1329,6 +2045,12 @@ button.cli-test.ok {
 
 .picker-panel.confirm {
   width: min(460px, 100%);
+}
+
+/* 启动弹窗（目录行的 +）：内容就是启动页主体，比普通选择器弹窗宽一档，
+   底部「启动」条靠 .launch-actions 自带的 sticky 贴在滚动区底 */
+.launch-modal-panel {
+  width: min(920px, 100%);
 }
 
 .picker-foot {
@@ -1409,72 +2131,6 @@ button.cli-test.ok {
   line-height: 15px;
 }
 
-/* ---- 启动页右侧栏：历史会话 ---- */
-
-.history-rail {
-  display: flex;
-  flex-direction: column;
-  gap: 10px;
-  margin-top: 4px;
-  padding-top: 12px;
-  border-top: 1px solid var(--border);
-}
-
-.session-filter {
-  display: flex;
-  align-items: center;
-  gap: 6px;
-}
-
-.session-filter select {
-  flex: 0 0 auto;
-  height: 26px;
-  padding: 0 6px;
-  font-size: 12px;
-}
-
-.session-filter input {
-  flex: 1;
-  min-width: 0;
-  height: 26px;
-  font-size: 12px;
-}
-
-.session-filter button {
-  height: 26px;
-  padding: 0 9px;
-  font-size: 12px;
-}
-
-.task-card.history {
-  cursor: default;
-}
-
-.task-card.history:focus-visible {
-  border-color: var(--accent);
-  box-shadow: 0 0 0 3px color-mix(in srgb, var(--accent) 22%, transparent);
-}
-
-.task-actions {
-  display: flex;
-  flex: 0 0 auto;
-  align-items: center;
-  gap: 5px;
-}
-
-.task-open,
-.task-detail {
-  height: 24px;
-  padding: 0 8px;
-  font-size: 11.5px;
-  border-radius: 6px;
-}
-
-.task-open:disabled,
-.task-detail:disabled {
-  cursor: not-allowed;
-  opacity: 0.5;
-}
 
 /* ---- 会话详情弹窗 ---- */
 
@@ -1483,9 +2139,22 @@ button.cli-test.ok {
   max-height: calc(100vh - 80px);
 }
 
+/* 内嵌在主区的会话详情：占满那一栏，去掉弹窗的边框与阴影，
+   只留左上角圆角（与工作台顶栏同一处，右侧与底部贴到窗口边） */
+.chat-panel.is-inline {
+  width: 100%;
+  height: 100%;
+  max-height: none;
+  border: 0;
+  border-radius: 0;
+  border-top-left-radius: 10px;
+  box-shadow: none;
+}
+
 .chat-tabs {
   display: flex;
   flex-wrap: wrap;
+  align-items: center;
   gap: 6px;
 }
 
@@ -1725,6 +2394,15 @@ button.link:hover:not(:disabled) {
   height: 100%;
   display: flex;
   flex-direction: column;
+  border-top-left-radius: 10px;
+}
+
+/* 非页卡模式下页卡栏不存在，补一条同高的空白顶开工具栏（窗口标题栏由外层那条充当） */
+.wb-titlebar-space {
+  flex: 0 0 34px;
+  border-top-left-radius: 10px;
+  -webkit-app-region: drag;
+  user-select: none;
 }
 
 /* 顶部触发区：平时只留 6px，鼠标移上去才展开工具栏（hover 子元素也算，所以展开后不会抖） */
@@ -1739,29 +2417,17 @@ button.link:hover:not(:disabled) {
   z-index: 40;
 }
 
-.wb-tabstrip .wb-back {
-  align-self: center;
-  width: 28px;
-  height: 24px;
-  padding: 0;
-  border: 0;
-  border-radius: 6px;
-  background: transparent;
-  color: var(--text-dim);
-  font-size: 15px;
-  line-height: 1;
-}
-
 /* 浏览器式标签栏：常驻工作台最上方，同时充当窗口标题栏（整条可拖动） */
 .wb-tabstrip {
   flex: 0 0 34px;
   display: flex;
   align-items: stretch;
   gap: 8px;
-  padding-left: 6px;
-  /* 右侧预留原生窗口按钮的位置；WCO 不可用时退回 140px */
-  padding-right: calc(100vw - env(titlebar-area-x, 0px) - env(titlebar-area-width, calc(100vw - 140px)) + 6px);
+  padding-left: 10px;
+  /* 顶部窗口栏已自绘控件，标签栏右侧无需预留系统叠加层间距 */
+  padding-right: 8px;
   background-color: var(--bg-panel);
+  border-top-left-radius: 10px;
   /* 底部 1px 分隔线用背景画（不用 border）：这样当前页卡能用同色底边框把它盖掉，
      形成「页卡与下面终端接通」的效果，其余位置那条线照旧。 */
   background-image: linear-gradient(var(--border), var(--border));
@@ -1773,10 +2439,9 @@ button.link:hover:not(:disabled) {
 }
 
 /* 标签里的控件与可滚动区不能触发窗口拖动，否则点不动、滚不动 */
-.wb-tabstrip .wb-back,
 .wb-tabstrip .wb-tab,
-.wb-tabstrip .wb-newtab,
-.wb-tabstrip .wb-term {
+.wb-tabstrip .wb-term,
+.wb-tabstrip .wb-layout {
   -webkit-app-region: no-drag;
 }
 
@@ -1787,7 +2452,8 @@ button.link:hover:not(:disabled) {
 }
 
 .wb-tabs {
-  flex: 1;
+  /* 按内容收缩：紧贴其后的是「＋」终端菜单（最后一个标签右侧）；标签多了先压缩本区并横向滚动 */
+  flex: 0 1 auto;
   min-width: 0;
   display: flex;
   align-items: stretch;
@@ -1922,25 +2588,6 @@ button.link:hover:not(:disabled) {
   color: #fff;
 }
 
-/* 新建标签：做成和右侧原生窗口按钮同尺寸的方块（46 宽 × 标签栏满高） */
-.wb-newtab {
-  flex: 0 0 auto;
-  align-self: stretch;
-  width: 46px;
-  height: auto;
-  padding: 0;
-  border: 0;
-  border-radius: 0;
-  white-space: nowrap;
-  background: transparent;
-  color: var(--text-dim);
-  font-size: 16px;
-  line-height: 1;
-  display: flex;
-  align-items: center;
-  justify-content: center;
-}
-
 /* 终端：图标按钮，和 + 同尺寸同风格（无边框、满高、hover 才出色） */
 .wb-term {
   flex: 0 0 auto;
@@ -1959,13 +2606,25 @@ button.link:hover:not(:disabled) {
   justify-content: center;
 }
 
-.wb-back:hover,
-.wb-newtab:hover,
+/* 右上角展示形式切换：分段控件（.seg）压到页卡栏能放下的尺寸，只有图标没有文字 */
+.wb-layout {
+  align-self: center;
+}
+
+.wb-layout button {
+  width: 28px;
+  height: 22px;
+  padding: 0;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+}
+
 .wb-term:hover {
   color: var(--text);
 }
 
-/* «←» / «＋» / 终端图标常驻显示：鼠标移入只提亮颜色（见上面的 :hover 规则） */
+/* «＋» / 终端图标常驻显示：鼠标移入只提亮颜色（见上面的 :hover 规则） */
 
 /* ---------- 顶部「终端」按钮：鼠标移入向下弹三种 Shell ---------- */
 .term-menu {
@@ -2013,6 +2672,65 @@ button.link:hover:not(:disabled) {
 
 .term-menu-pop button:hover {
   background: var(--bg-rail);
+}
+
+/* 弹层首项「新建标签」：底边一条分隔线与 Shell 项分组，强调色示意它开的是工作台标签 */
+.term-menu-pop .term-menu-newtab {
+  color: var(--accent);
+  border-bottom: 1px solid var(--border);
+  border-radius: 6px 6px 0 0;
+  margin-bottom: 3px;
+}
+
+/* ＋菜单的 SSH 项：移入再向右弹二级菜单（已配置的连接清单） */
+.term-submenu {
+  position: relative;
+  display: flex;
+}
+
+.term-submenu-title {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 6px;
+  width: 100%;
+}
+
+.term-submenu-arrow {
+  font-size: 13px;
+  line-height: 1;
+}
+
+.term-submenu-pop {
+  position: absolute;
+  left: 100%;
+  top: -5px;
+  z-index: 61;
+  display: none;
+  flex-direction: column;
+  gap: 2px;
+  min-width: 148px;
+  padding: 4px;
+  margin-top: 0;
+  background: var(--bg-panel);
+  border: 1px solid var(--border);
+  border-radius: 8px;
+  box-shadow: 0 10px 24px rgba(0, 0, 0, 0.22);
+  -webkit-app-region: no-drag;
+}
+
+/* 与一级菜单同一机制：移入 SSH 项或二级层本身都算，滑过去不闪断 */
+.term-submenu:hover .term-submenu-pop,
+.term-submenu:focus-within .term-submenu-pop {
+  display: flex;
+}
+
+.term-submenu-empty {
+  display: block;
+  padding: 6px 10px;
+  color: var(--text-dim);
+  font-size: 12px;
+  white-space: nowrap;
 }
 
 .wb-topzone::after {
@@ -2148,6 +2866,13 @@ button.link:hover:not(:disabled) {
   opacity: 0.72;
   -webkit-box-orient: vertical;
   -webkit-line-clamp: 2;
+}
+
+/* 待审批：这一行是「CLI 卡在等你」的信号，要比任务名更显眼 */
+.wb-mcard-query.warn {
+  opacity: 1;
+  color: var(--accent);
+  -webkit-line-clamp: 1;
 }
 
 .wb-row {
@@ -2320,6 +3045,28 @@ button.link:hover:not(:disabled) {
   color: var(--text);
 }
 
+.status-approval {
+  flex: 0 0 auto;
+  max-width: 40%;
+  overflow: hidden;
+  white-space: nowrap;
+  text-overflow: ellipsis;
+  color: var(--accent);
+}
+
+/* 状态栏的「执行工具」段：图标 + 工具名，与待审批同款截断 */
+.status-tool {
+  flex: 0 0 auto;
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  max-width: 40%;
+  overflow: hidden;
+  white-space: nowrap;
+  text-overflow: ellipsis;
+  color: var(--accent);
+}
+
 .status-dot {
   width: 7px;
   height: 7px;
@@ -2333,6 +3080,8 @@ button.link:hover:not(:disabled) {
 .status-dot.delivering,
 .status-dot.booting { background: var(--warn, #d69e2e); }
 .status-dot.done { background: var(--ok); }
+/* CLI 会话已结束（pty 只剩 shell）：灰点，不再有运行色 */
+.status-dot.ended { background: var(--text-dim); }
 .status-dot.error { background: var(--danger); }
 
 .wb-main {
@@ -2341,6 +3090,21 @@ button.link:hover:not(:disabled) {
   display: flex;
   flex-direction: column;
   background: var(--term-bg);
+}
+
+/* SSH 终端页卡的主区：远程终端视图撑满（与 pty 终端同一块位置） */
+.wb-ssh-pane {
+  flex: 1;
+  min-height: 0;
+  display: flex;
+  flex-direction: column;
+}
+
+.wb-ssh-pane .wb-ssh-term {
+  flex: 1;
+  min-height: 0;
+  padding: 6px;
+  overflow: hidden;
 }
 
 .pane-resizer {
@@ -2372,22 +3136,45 @@ button.link:hover:not(:disabled) {
   background: var(--term-bg);
 }
 
-/* 平铺 = 右栏内左右并排；每格最小 150px（内联样式给的 min-width），
+/* 横向 = 右栏内左右并排；每格最小 150px（内联样式给的 min-width），
    排不下时靠 .wb-side 的 min-width 把主终端往左挤，绝不出现横向滚动条 */
-.wb-side.tile {
+.wb-side.horizontal {
   flex-direction: row;
   flex-wrap: nowrap;
   overflow: hidden;
 }
 
-/* 平铺时主终端保留的最小宽度：右栏要挤也只能挤到这条线为止（数值需与 TILE_MIN_W 一起看） */
-.wb-body.tile .wb-main {
+/* 横向 / 窗格时主终端保留的最小宽度：右栏要挤也只能挤到这条线为止（数值需与 CHILD_MIN_W 一起看） */
+.wb-body.horizontal .wb-main,
+.wb-body.pane .wb-main {
   min-width: 240px;
 }
 
-.wb-side.tile .reviewer-panel {
+.wb-side.horizontal .reviewer-panel {
   border-bottom: none;
   border-right: 1px solid var(--border);
+}
+
+/* 窗格 = 右栏内最多两排：每排一个 flex 行，两排各占一半高度（.pane-row 的 flex:1 1 0），
+   排内各格均分宽度；高度与宽度都不再由设置项控制，永远铺满右栏 */
+.wb-side.pane {
+  display: flex;
+  flex-direction: column;
+  overflow: hidden;
+}
+
+.pane-row {
+  display: flex;
+  flex: 1 1 0;
+  min-height: 0;
+}
+
+.wb-side.pane .reviewer-panel {
+  flex: 1 1 0;
+  min-width: 0;
+  min-height: 0;
+  border-right: 1px solid var(--border);
+  border-bottom: 1px solid var(--border);
 }
 
 /* xterm 实例常驻，挂载时被搬进这个容器；容器本身必须能被量出尺寸 */
@@ -2405,6 +3192,26 @@ button.link:hover:not(:disabled) {
      浏览器为了露出焦点处的光标就把整页横向滚出去，于是每敲一个拼音终端整体左右抖。
      必须是 clip：hidden 只是不显示滚动条，盒子照样能被滚走。 */
   overflow-x: clip;
+}
+
+/* 终端右侧那条常驻滚动条槽位约 15px，正好吃掉一列字符，看着像凭空多了一列空白。
+   压成 6px（不足一格字符宽），终端就能多显示一列。
+   不改成 overflow-y:auto：滚动条出现/消失会改变终端宽度，xterm 跟着重排会来回抖。 */
+.xterm-viewport {
+  scrollbar-width: thin;
+}
+
+.xterm-viewport::-webkit-scrollbar {
+  width: 6px;
+}
+
+.xterm-viewport::-webkit-scrollbar-track {
+  background: transparent;
+}
+
+.xterm-viewport::-webkit-scrollbar-thumb {
+  background: var(--border);
+  border-radius: 3px;
 }
 
 .reviewer-panel {
@@ -2526,22 +3333,33 @@ button.link:hover:not(:disabled) {
   line-height: 14px;
 }
 
-.task-query {
-  display: -webkit-box;
-  overflow: hidden;
-  color: var(--text);
-  font-size: 12px;
-  line-height: 1.4;
-  -webkit-box-orient: vertical;
-  -webkit-line-clamp: 2;
+/* 命令页「命令名」行：标签不再占固定 150px，「/」改成输入框前缀，整行紧凑 */
+.prompt-box .cmd-name-row { gap: 6px; }
+.prompt-box .cmd-name-row .field { flex: 0 0 auto; }
+.cmd-name-input {
+  display: inline-flex;
+  align-items: center;
+  height: 30px;
+  padding: 0 8px 0 7px;
+  border: 1px solid var(--border);
+  border-radius: 7px;
+  background: var(--bg-input);
 }
-
-.task-path {
-  overflow: hidden;
-  text-overflow: ellipsis;
-  white-space: nowrap;
-  font-family: Consolas, 'Cascadia Mono', monospace;
+.cmd-name-input:focus-within {
+  border-color: var(--accent);
+  box-shadow: 0 0 0 3px color-mix(in srgb, var(--accent) 22%, transparent);
 }
+.cmd-prefix { color: var(--text-dim); font-size: 13px; }
+.prompt-box .cmd-name-input input {
+  flex: 0 0 220px;
+  width: 220px;
+  height: 28px;
+  padding: 0 2px;
+  border: 0;
+  background: transparent;
+  box-shadow: none;
+}
+.prompt-box .cmd-name-input input:focus { border: 0; box-shadow: none; }
 
 .prompt-box.disabled { opacity: 0.62; }
 .switch-field { display: inline-flex; align-items: center; gap: 6px; white-space: nowrap; }
@@ -2682,22 +3500,17 @@ button.link:hover:not(:disabled) {
   box-shadow: var(--shadow-bar);
 }
 
-/* 右侧最大化抽屉：当前文档占满高度。
-   同样从标题栏下方开始，别压住右上角的原生窗口按钮；底部让开状态栏，别把它切掉 */
+/* 整屏抽屉：盖住工作区、高度撑满（与 .changes-max 同一布局口径），左侧列表还在，可以连续换文档看。
+   顶部让开标题栏（原生窗口按钮在那条里），底部让开状态栏 */
 .output-max {
   position: absolute;
-  top: 34px;
-  right: 0;
-  bottom: var(--status-h);
-  z-index: 45;
-  width: min(860px, 64vw);
+  inset: 68px 0 var(--status-h) 0;
+  z-index: 46;
   display: flex;
   flex-direction: column;
   font-size: 12.5px;
   color: var(--text);
   background: var(--bg-panel);
-  border-left: 1px solid var(--border);
-  box-shadow: -18px 0 40px rgba(0, 0, 0, 0.32);
 }
 
 .output-resizer {
@@ -2855,12 +3668,100 @@ button.link:hover:not(:disabled) {
   color: var(--accent);
 }
 
+/* 行内菜单（三个点）：portal 到 body 的弹层，尺寸沿用 .notes-menu，只放宽以放下「在浏览器中打开」 */
+.output-row-menu {
+  min-width: 160px;
+}
+
+.output-preview-col {
+  flex: 1;
+  min-width: 0;
+  display: flex;
+  flex-direction: column;
+}
+
 .output-preview {
   flex: 1;
   min-width: 0;
+  min-height: 0;
   overflow: auto;
   padding: 18px 24px 36px;
   line-height: 1.65;
+}
+
+/* 查看栏底部的备注编辑框：右下角可拖高，草稿不在样式管辖内（渲染层模块级 Map 持有） */
+.output-remark {
+  flex: 0 0 auto;
+  height: 220px;
+  min-height: 120px;
+  max-height: 65%;
+  display: flex;
+  flex-direction: column;
+  border-top: 1px solid var(--border);
+  background: var(--bg-panel);
+  overflow: hidden;
+  resize: vertical;
+}
+
+.output-remark-head {
+  flex: 0 0 32px;
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  min-width: 0;
+  padding: 0 6px 0 12px;
+  border-bottom: 1px solid var(--border);
+  font-size: 12px;
+}
+
+.output-remark-title {
+  min-width: 0;
+  overflow: hidden;
+  white-space: nowrap;
+  text-overflow: ellipsis;
+}
+
+.output-remark-dirty {
+  flex: 0 0 auto;
+  padding: 0 6px;
+  border-radius: 8px;
+  color: var(--warn);
+  background: color-mix(in srgb, var(--warn) 14%, transparent);
+  font-size: 10px;
+  line-height: 15px;
+}
+
+.output-remark-head button {
+  flex: 0 0 auto;
+  height: 22px;
+  padding: 0 8px;
+  font-size: 11px;
+}
+
+.output-remark-head .output-remark-min {
+  width: 24px;
+  padding: 0;
+  color: var(--text-dim);
+}
+
+.output-remark-area {
+  flex: 1;
+  min-height: 0;
+  box-sizing: border-box;
+  width: 100%;
+  padding: 8px 12px;
+  border: 0;
+  outline: none;
+  resize: none;
+  background: transparent;
+  color: var(--text);
+  font: 12px/1.6 Consolas, 'Cascadia Mono', monospace;
+}
+
+/* 列表第三行：发布时间，比产生者一行再小一号 */
+.output-time {
+  font-size: 10px;
+  opacity: 0.85;
 }
 
 .output-preview img {
@@ -2874,6 +3775,21 @@ button.link:hover:not(:disabled) {
 /* 可点击放大的图片 */
 .output-zoomable {
   cursor: zoom-in;
+}
+
+/* 视频产出：容器自己撑满预览区，播放器按宽度自适应、留一条深色底衬 */
+.output-video {
+  display: flex;
+  min-height: 0;
+  height: 100%;
+}
+
+.output-video video {
+  width: 100%;
+  max-height: 100%;
+  margin: auto;
+  background: #000;
+  border-radius: 6px;
 }
 
 /* 点开的图片铺满整窗；z-index 高于确认弹窗的 1300，保证不会被任何层盖住。
@@ -3031,6 +3947,60 @@ button.link:hover:not(:disabled) {
   padding: 6px 4px;
 }
 
+/* 三个分组（更改 / 已暂存 / 未跟踪）：小节之间留一点间距，组内不留 */
+.chg-group {
+  margin-bottom: 6px;
+}
+
+.chg-group:last-child {
+  margin-bottom: 0;
+}
+
+/* 小节标题：跟文件行同高，靠字体与字重区分层级，不额外加边框 */
+.chg-group-head {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  width: 100%;
+  height: 20px;
+  padding: 0 8px;
+  border: 0;
+  border-radius: 5px;
+  background: transparent;
+  color: var(--text);
+  text-align: left;
+  font-size: inherit;
+  cursor: pointer;
+}
+
+.chg-group-head:hover {
+  background: var(--bg-hover);
+}
+
+.chg-group-name {
+  flex: 0 0 auto;
+  font-size: 11.5px;
+  font-weight: 700;
+}
+
+.chg-group-count {
+  flex: 0 0 auto;
+  margin-left: auto;
+  color: var(--text-dim);
+  font-size: 11px;
+}
+
+/* 操作失败的原因：挤在表头里，超长截断后靠 title 看全文 */
+.chg-act-error {
+  flex: 0 1 auto;
+  min-width: 0;
+  overflow: hidden;
+  white-space: nowrap;
+  text-overflow: ellipsis;
+  color: var(--err);
+  font-size: 11px;
+}
+
 .chg-row {
   display: flex;
   align-items: center;
@@ -3091,6 +4061,11 @@ button.link:hover:not(:disabled) {
   background: var(--bg-rail);
   border-color: transparent;
   color: var(--text);
+}
+
+/* 放弃更改 / 删除未跟踪文件：hover 时转红，提示这一步不可逆 */
+.chg-act.danger:hover {
+  color: var(--err);
 }
 
 .chg-arrow {
@@ -3228,6 +4203,7 @@ button.link:hover:not(:disabled) {
    这里按容器选就不用一条条列面板 */
 .changes-drawer .chg-mode,
 .changes-max .chg-mode,
+.dir-changes .chg-mode,
 .output-head .output-min,
 .reviewer-head button {
   border: 0;
@@ -3237,6 +4213,7 @@ button.link:hover:not(:disabled) {
 
 .changes-drawer .chg-mode:hover,
 .changes-max .chg-mode:hover,
+.dir-changes .chg-mode:hover,
 .output-head .output-min:hover,
 .reviewer-head button:hover:not(:disabled) {
   background: var(--bg-hover);
@@ -3263,12 +4240,56 @@ button.link:hover:not(:disabled) {
    底部同样让开状态栏 —— 整屏对比时工作目录/分支/用量还得看得见 */
 .changes-max {
   position: absolute;
-  inset: 34px 0 var(--status-h) 0;
+  inset: 68px 0 var(--status-h) 0;
   z-index: 46;
   display: flex;
   flex-direction: column;
   color: var(--text);
   background: var(--bg-panel);
+}
+
+/* 目录页点 Git 图标打开的变更页：与上面那套变更栏同一个结构，
+   只是铺满主区（.shell-pane 的居中限宽对它不成立），表头左侧换成返回 */
+.shell-pane > .dir-changes {
+  max-width: none;
+  margin: 0;
+}
+
+.dir-changes {
+  position: relative;
+  display: flex;
+  flex-direction: column;
+  height: 100%;
+  min-height: 320px;
+  overflow: hidden;
+  font-size: 12.5px;
+  color: var(--text);
+  background: var(--bg-panel);
+  border: 1px solid var(--border);
+  border-radius: 12px;
+}
+
+/* 表头里的按钮跟随面板字号，也不吃全局 30px 的行高 */
+.dir-changes .output-head button {
+  height: 22px;
+  font-size: inherit;
+}
+
+.dir-changes .dir-back {
+  flex: 0 0 auto;
+  padding: 0 9px;
+  border-radius: 5px;
+}
+
+/* 这里的「并排 / 统一」是文字，不吃图标按钮那 24px 定宽 */
+.dir-changes .chg-mode {
+  width: auto;
+  padding: 0 8px;
+}
+
+/* 整屏对比原本定位在工作台上（让开标题栏与状态栏），在这里改成盖住整个变更面板 */
+.dir-changes .changes-max {
+  inset: 0;
 }
 
 /* ---------- 便签 ---------- */
@@ -3514,7 +4535,8 @@ body.notes-dragging-h {
   display: flex;
   align-items: center;
   gap: 6px;
-  padding: 4px 6px;
+  /* 条目被拉宽后右侧那排图标会贴到边框上，左右留出与正文（.note-body 10px）同档的余量 */
+  padding: 6px 12px;
   font-size: 12px;
 }
 .note-toggle {
@@ -3565,6 +4587,44 @@ body.notes-dragging-h {
 .note-kind.url {
   border-color: var(--warn);
   color: var(--warn);
+}
+/* 备注类：产出附属说明，绿色系与文本/文件/网址区分 */
+.note-kind.remark {
+  border-color: var(--ok);
+  color: var(--ok);
+}
+
+/* 备注便签底部：关联的产出文档一行（点产物名打开，文件类可定位） */
+.note-remark-link {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  min-width: 0;
+  padding: 5px 10px 8px;
+  border-top: 1px dashed var(--border);
+  font-size: 11px;
+}
+.note-remark-tag {
+  flex: 0 0 auto;
+  color: var(--ok);
+}
+.note-remark-target {
+  min-width: 0;
+  overflow: hidden;
+  white-space: nowrap;
+  text-overflow: ellipsis;
+  padding: 0;
+  height: auto;
+  color: var(--accent);
+}
+.note-remark-target:hover {
+  text-decoration: underline;
+}
+.note-remark-link button {
+  flex: 0 0 auto;
+  height: 20px;
+  padding: 0 8px;
+  font-size: 11px;
 }
 .note-time {
   flex: 0 0 auto;
@@ -3668,7 +4728,7 @@ body.notes-dragging-h {
   display: flex;
   flex-direction: column;
   gap: 10px;
-  padding: 12px;
+  padding: 0;
 }
 .notes-toolbar {
   display: flex;
@@ -3682,6 +4742,9 @@ body.notes-dragging-h {
 .notes-group {
   /* 同 .note-item：不许被 flex 压扁，否则整组内容被裁且列表不滚动 */
   flex: 0 0 auto;
+  /* 与 notes.css 里那条同一个值：内边距写在这里兜底，
+     免得打包出来的 CSS 顺序一变就把 notes.css 的那条压掉（分组内容会贴着边框） */
+  padding: 14px 18px 16px;
   border: 1px solid var(--border);
   border-radius: 8px;
   background: var(--bg-panel);
@@ -3708,6 +4771,32 @@ body.notes-dragging-h {
 }
 .notes-group .note-item {
   margin: 6px 8px;
+}
+
+/* 便签页拖动把手、状态下拉与状态按钮：纯文本/图标无框展示，不套全局 button/select 的白底圆角盒子 */
+.notes-group-drag,
+button.notes-group-drag,
+.notes-status-btn,
+button.notes-status-btn,
+.note-drag,
+button.note-drag,
+select.note-status,
+.note-item select.note-status {
+  background: transparent;
+  border: 0;
+  box-shadow: none;
+}
+
+.notes-group-drag:hover:not(:disabled),
+button.notes-group-drag:hover:not(:disabled),
+.notes-status-btn:hover:not(:disabled),
+button.notes-status-btn:hover:not(:disabled),
+.note-drag:hover:not(:disabled),
+button.note-drag:hover:not(:disabled),
+select.note-status:hover,
+.note-item select.note-status:hover {
+  background: transparent;
+  border-color: transparent;
 }
 
 /* 便签勾选区（新会话弹窗 / 启动页） */
@@ -3925,4 +5014,77 @@ body.notes-dragging-h {
   white-space: pre-wrap;
   overflow-wrap: anywhere;
   user-select: text;
+}
+
+/* 便签窗口（独立窗口里的整页编辑）：正文吃掉剩余高度，底部一行说明保存与关闭的差别 */
+.note-window {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+  height: 100vh;
+  box-sizing: border-box;
+  padding: 14px 16px;
+  background: var(--bg);
+  color: var(--text);
+}
+
+.note-window-body {
+  flex: 1;
+  min-height: 160px;
+  resize: none;
+}
+
+.note-window-foot {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+}
+
+/* .spacer 按容器各写一条：这里要让提示靠左、按钮贴右 */
+.note-window-foot .spacer,
+.note-window .row .spacer { flex: 1; }
+.note-window-pin { display: inline-flex; align-items: center; gap: 6px; flex: 0 0 auto; font-size: 12px; color: var(--text-dim); white-space: nowrap; }
+.note-window-pin input { margin: 0; }
+
+/* ---- 历史会话：卡片正文与三档筛选 ---- */
+
+/* 任务名最多三行，超出省略；独占一行，标签不再挤在名字后面 */
+.task-name {
+  display: -webkit-box;
+  overflow: hidden;
+  font-size: 13px;
+  font-weight: 650;
+  line-height: 1.4;
+  -webkit-box-orient: vertical;
+  -webkit-line-clamp: 3;
+}
+
+.chat-toggle {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  height: 24px;
+  padding: 0 8px;
+  font-size: 11.5px;
+  border-radius: 6px;
+  color: var(--text-dim);
+}
+
+.chat-toggle.on {
+  color: var(--accent-text);
+  border-color: var(--accent);
+  background: var(--accent);
+}
+
+.chat-tabs .chat-toggle:first-of-type {
+  margin-left: auto;
+}
+
+/* 折叠的思考：点一下展开全文 */
+.chat-line.folded {
+  cursor: pointer;
+}
+
+.chat-line.folded .chat-text {
+  color: var(--text-dim);
 }

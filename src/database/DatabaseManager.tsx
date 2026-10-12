@@ -2,6 +2,7 @@ import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import type { DbBrowseQuery, DbProfile, DbResult, DbTable, DbTableCatalog, DbTableDetail, DbUiRequest } from '@shared/database'
 import { DB_METADATA_TTL, canUseRowKeyType } from '@shared/database'
 import { formatLocalDate } from '../components/approval'
+import { ConfirmDialog } from '../components/ConfirmDialog'
 import { dbError, requestKey, showDatabaseRequest, stateLabels, useDatabase } from './store'
 import { formatRowsInsertSql, formatRowsJson } from './rowClipboard'
 import SqlEditor from './SqlEditor'
@@ -147,6 +148,8 @@ function TableData({ profile, table, detail, detailError }: { profile: DbProfile
   const [sort, setSort] = useState<DbBrowseQuery['sort']>(), [refresh, setRefresh] = useState(0)
   const [selection, setSelection] = useState<{ source: string; indexes: Set<number> }>()
   const [copying, setCopying] = useState(false), [copyFeedback, setCopyFeedback] = useState<{ error: boolean; text: string }>()
+  /** 删除选中行前的二次确认：库里真删数据，点错就找不回来 */
+  const [confirmDelete, setConfirmDelete] = useState(false)
   const copyEpoch = useRef(0), copyLock = useRef(false)
   const browseRequest = useRef<{ key: string; requestId: string }>()
   const handledDelete = useRef<string>(), deletionSource = useRef<string>()
@@ -223,6 +226,7 @@ function TableData({ profile, table, detail, detailError }: { profile: DbProfile
     } finally { copyLock.current = false; setCopying(false) }
   }
   const deleteRows = () => {
+    setConfirmDelete(false)
     if (busy || deleteReason || !source || !result || !selectedIndexes.length) return
     const sourceIdentity = { sessionId: source.sessionId, requestId: source.requestId }
     void deletion.run(() => {
@@ -242,8 +246,11 @@ function TableData({ profile, table, detail, detailError }: { profile: DbProfile
       <span className="hint" role="status">选中 {selectedIndexes.length} 行</span><span className="spacer" />
       <button disabled={busy || copying || !selectedIndexes.length} onClick={() => { void copyRows('json') }}>复制 JSON</button>
       <button disabled={busy || copying || !selectedIndexes.length || !metadata} title={!metadata ? '等待表结构加载后生成 INSERT SQL' : undefined} onClick={() => { void copyRows('insert') }}>复制 INSERT SQL</button>
-      <button disabled={busy || !!deleteReason || !selectedIndexes.length} title={deleteReason} onClick={deleteRows}>删除选中行</button>
+      <button disabled={busy || !!deleteReason || !selectedIndexes.length} title={deleteReason} onClick={() => setConfirmDelete(true)}>删除选中行</button>
     </div>
+    {confirmDelete && <ConfirmDialog title="删除选中行" confirmText="删除" onCancel={() => setConfirmDelete(false)} onConfirm={deleteRows}>
+      将按主键从 <b>{table.name}</b> 里删除选中的 {selectedIndexes.length} 行，数据库里的数据不可恢复。删除结果需要核验，页面会自动刷新一次。
+    </ConfirmDialog>}
     {copyFeedback && <p className={copyFeedback.error ? 'error db-row-feedback' : 'db-success db-row-feedback'} role={copyFeedback.error ? 'alert' : 'status'}>{copyFeedback.text}</p>}
     {deleteReason && !transientDeleteReasons.has(deleteReason) && <p className="hint db-row-feedback">{deleteReason}</p>}
     <RequestStatus execution={execution} />

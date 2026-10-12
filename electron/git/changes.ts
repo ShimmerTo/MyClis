@@ -1,7 +1,14 @@
 import { execFile } from 'child_process'
 import { closeSync, openSync, readSync, statSync, watch, type FSWatcher } from 'fs'
 import { join } from 'path'
-import { CH, type ChangeFile, type ChangeKind, type GitDiffResult } from '../../shared/types'
+import {
+  CH,
+  type ChangeFile,
+  type ChangeKind,
+  type GitActResult,
+  type GitChangeAction,
+  type GitDiffResult
+} from '../../shared/types'
 import { isImagePath, toDataUrl } from '../media'
 
 /**
@@ -72,6 +79,19 @@ function isNoise(relPath: string): boolean {
  */
 function normalizeEol(text: string): string {
   return text.replace(/\r\n/g, '\n').replace(/\r/g, '\n')
+}
+
+/**
+ * git 命令的错误串是「Command failed: git …\n<stderr>」，UI 只需要 stderr 里那句人话。
+ * 取不到就整条回退，别让用户看到一整段命令行。
+ */
+function gitMessage(e: unknown): string {
+  const raw = e instanceof Error ? e.message : String(e)
+  const lines = raw
+    .split('\n')
+    .map((line) => line.trim())
+    .filter((line) => line.length > 0 && !line.startsWith('Command failed'))
+  return lines[0] ?? raw
 }
 
 /** 只取 UI 需要的粗分类；`??` 之外的组合都归到 modified */
@@ -251,10 +271,50 @@ export class ChangesService {
     }
   }
 
+  /**
+   * 对清单里的文件做一次 git 操作；paths 是仓库根相对路径。
+   *
+   * 命令一律在仓库根下跑：工作目录可能只是仓库的子目录，而清单里的 path 相对仓库根，
+   * 用 workDir 当 cwd 时 pathspec 会匹配不到。路径放在 `--` 之后，带空格或以 `-` 开头都安全。
+   *
+   * 跑完必须自己重算并推送：`.git/index` 的写入被 isNoise 过滤，watcher 不会因此触发，
+   * 否则「暂存 / 取消暂存」点了树不动，要等到下次 commit 才刷新。
+   */
+  async act(workDir: string, action: GitChangeAction, paths: string[]): Promise<GitActResult> {
+    const targets = paths.filter((path) => path.trim().length > 0)
+    if (targets.length === 0) return { ok: false, error: '没有指定文件' }
+    const root = await this.root(workDir)
+    if (!root) return { ok: false, error: '当前目录不在 git 仓库里' }
+    try {
+      if (action === 'stage') await git(['add', '--', ...targets], root)
+      else if (action === 'unstage') await this.unstage(root, targets)
+      // 放弃更改 = 把工作区恢复到 index（不是 HEAD）：已暂存的半成品改动不该一起丢掉
+      else if (action === 'discard') await git(['checkout', '--', ...targets], root)
+      // 未跟踪文件不在 index 里，checkout 动不了它，只能 clean；-d 让它也能吃未跟踪目录
+      else await git(['clean', '-f', '-d', '--', ...targets], root)
+    } catch (e) {
+      return { ok: false, error: gitMessage(e) }
+    }
+    await this.refreshNow(workDir)
+    return { ok: true }
+  }
+
   /** 文件在磁盘上的绝对路径：清单里的 path 是仓库根相对 */
   async resolvePath(workDir: string, path: string): Promise<string> {
     const root = await this.root(workDir)
     return join(root ?? workDir, ...path.split('/'))
+  }
+
+  /**
+   * 取消暂存：`git reset -q HEAD -- <path>` 把 index 拉回 HEAD。
+   * 还没有任何提交时（刚 git init 就 add）reset 认不出 HEAD，退化成 `git rm -r --cached` 把条目从 index 摘掉 —— 效果一样：文件回到未跟踪。
+   */
+  private async unstage(root: string, paths: string[]): Promise<void> {
+    try {
+      await git(['reset', '-q', 'HEAD', '--', ...paths], root)
+    } catch {
+      await git(['rm', '-r', '--cached', '-q', '--', ...paths], root)
+    }
   }
 
   /**
@@ -325,6 +385,17 @@ export class ChangesService {
       entry.timer = undefined
       void this.refresh(entry)
     }, 350)
+  }
+
+  /** 主动操作后的即时重算：目录没被监听（面板开着就一定被监听，这里兜住例外）也照样推一次 */
+  private async refreshNow(workDir: string): Promise<void> {
+    const entry = this.entries.get(workDir)
+    if (entry) {
+      await this.refresh(entry)
+      return
+    }
+    const files = await this.compute(workDir)
+    this.send(CH.gitChanges, { workDir, files })
   }
 
   private async refresh(entry: Entry): Promise<void> {

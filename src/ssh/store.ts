@@ -7,6 +7,8 @@ interface SshUiState {
   terminalId?: string
   /** 待办清单弹窗：由右侧栏的待办入口打开，打开任何单项时自动收起 */
   queueOpen?: boolean
+  /** 请求打开「新建连接」编辑器：按钮在页面标题栏上，编辑器在连接列表里 */
+  newConnection?: boolean
 }
 export interface SshToast { id: number; kind: 'success' | 'error' | 'info'; message: string }
 interface StoreState {

@@ -1,10 +1,7 @@
-import { homedir } from 'os'
 import { join } from 'path'
 import { MODEL_TEST_PROMPT } from './types'
 import type { CliAdapter, DeliveryProfile } from './types'
 import { asRecord, num, stamp, str, toolLine, tryParse } from './transcript'
-
-const HOME = homedir()
 
 /** 权限与模型的全局参数；codex 要求它们出现在 `resume` 子命令之前。 */
 function codexFlags(model: string, permissionMode = 'default'): string[] {
@@ -47,7 +44,7 @@ export const codexAdapter: CliAdapter = {
   id: 'codex',
   label: 'Codex CLI',
   candidates: ['codex'],
-  knownExes: () => [join(HOME, '.codex', 'bin', 'codex.cmd')],
+  knownExes: (home) => [join(home, '.codex', 'bin', 'codex.cmd')],
   permissionOptions: [
     { id: 'default', label: '默认', description: '继承 Codex 用户配置' },
     { id: 'read-only', label: '只读', description: '只读沙箱，需要时请求批准' },
@@ -69,7 +66,18 @@ export const codexAdapter: CliAdapter = {
     'resume',
     sessionId
   ],
-  skillTargets: () => [{ kind: 'prompts', dir: join(HOME, '.codex', 'prompts') }],
+  skillTargets: (home) => [{ kind: 'prompts', dir: join(home, '.codex', 'prompts') }],
+  /**
+   * codex 的 hooks 不写在 config.toml，而是同目录的 hooks.json（结构与 Claude 系一致），
+   * 并且要 `[features] codex_hooks = true` 才生效 —— 两处都得写，缺一个都不触发。
+   * 官方说明 Windows 上 hooks 暂时关闭，装了也可能收不到事件，这里只负责写对格式。
+   */
+  hookConfig: (home) => ({ path: join(home, '.codex', 'hooks.json'), style: 'hooks-json' }),
+  hookFeature: (home) => ({ path: join(home, '.codex', 'config.toml'), section: 'features', key: 'codex_hooks' }),
+  // codex 没有 permission_prompt / idle_prompt 通知事件，只有 SessionStart/UserPromptSubmit/Stop/Pre/PostToolUse
+  hookNotification: false,
+  // PreToolUse 目前只实现了 deny：allow 属于「解析但不支持」，回了也不生效，故只上报不裁决
+  hookSupportsDecision: false,
   // exec 是非交互入口；工作目录可能在非 git 仓库下（测试跑在临时目录），要跳过仓库检查
   testArgs: (bin, model) => [
     bin,
@@ -85,7 +93,7 @@ export const codexAdapter: CliAdapter = {
     return undefined
   },
   delivery: codexDelivery,
-  sessionRoot: () => join(HOME, '.codex', 'sessions'),
+  sessionRoot: (home) => join(home, '.codex', 'sessions'),
   // sessions/YYYY/MM/DD/rollout-<ISO>-<uuid>.jsonl
   sessionScanDepth: 4,
   sessionFileMatch: (id) => new RegExp(`rollout-.*-${id}\\.jsonl$`, 'i'),

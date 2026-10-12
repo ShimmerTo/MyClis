@@ -9,7 +9,7 @@ const STALE_MS = 24 * 60 * 60 * 1000
 /**
  * 层1 投递用的临时文件：把任务正文写在工作目录内，命令行只带路径。
  * 必须落在工作目录内 —— 实测 qodercli 会拒绝读取工作区之外的文件。
- * 路径一律用正斜杠的相对路径，避开 PowerShell/CMD/Git Bash 对反斜杠的不同处理。
+ * 路径一律用正斜杠的相对路径，避开 PowerShell 与 WSL 里的 POSIX shell 对反斜杠的不同处理。
  */
 export interface PromptFile {
   /** 相对工作目录的路径，进命令行 */

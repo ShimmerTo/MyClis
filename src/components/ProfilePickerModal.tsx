@@ -54,6 +54,7 @@ export function ProfilePickerModal(props: Props): JSX.Element {
           clis={props.clis}
           selectedIds={draft}
           multiple={props.multiple}
+          checkbox={props.multiple}
           allowEmpty
           onChange={setDraft}
         />

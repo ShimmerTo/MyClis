@@ -1,6 +1,7 @@
 import { useCallback, useEffect, useState } from 'react'
 import type {
   AppConfig,
+  CliDetectRequest,
   CliStatus,
   DiscoveredSession,
   DiscoverReq,
@@ -28,12 +29,23 @@ export function adoptCliStatus(status: CliStatus): void {
     : [...existing, status])
 }
 
-let detecting: Promise<void> | null = null
-export function refreshCliStatuses(): Promise<void> {
-  if (!detecting) {
-    detecting = window.clichilds.cliDetect().then(adoptCliStatuses).finally(() => { detecting = null })
-  }
-  return detecting
+/**
+ * 探测按环境分桶：省略 req 走已保存的配置，设置页换终端/发行版时带未保存的选择探一次，
+ * 面板立刻跟随。进行中的请求只有环境相同才复用，否则会把上一个环境的结果当成这次的答案。
+ */
+let detecting: { key: string; promise: Promise<void> } | null = null
+export function refreshCliStatuses(req?: CliDetectRequest): Promise<void> {
+  const isForce = req?.force === true
+  const key = `${req?.terminal ?? ''}|${req?.wslDistro ?? ''}${isForce ? '|force' : ''}`
+  if (!isForce && detecting?.key === key) return detecting.promise
+  const promise = window.clichilds
+    .cliDetect(req)
+    .then(adoptCliStatuses)
+    .finally(() => {
+      if (detecting?.promise === promise) detecting = null
+    })
+  detecting = { key, promise }
+  return promise
 }
 /** 存活会话快照缓存：工作台刚挂载时先拿上次快照，不然首帧的空列表会把标签误判成「已退出」 */
 let sessionsCache: SessionSummary[] = []
@@ -68,9 +80,13 @@ export function useSettings() {
     const fn = (c: AppConfig): void => setCfg(c)
     cfgSubs.add(fn)
     cliSubs.add(setClis)
+    const offCli = window.clichilds.onCliStatusChanged((statuses) => {
+      adoptCliStatuses(statuses)
+    })
     return () => {
       cfgSubs.delete(fn)
       cliSubs.delete(setClis)
+      offCli()
     }
   }, [])
 
@@ -79,12 +95,12 @@ export function useSettings() {
   return { cfg, setCfg, clis, redetect, loadError }
 }
 
-/** 串行即时写盘，避免连续输入时较旧的 IPC 请求覆盖较新的配置。 */
+/** 串行即时写盘，避免连续输入时较旧的 IPC 请求覆盖较新的配置；写盘成功后自动广播最新配置通知各页面与导轨。 */
 let saveQueue: Promise<void> = Promise.resolve()
 export function saveConfig(cfg: AppConfig): Promise<void> {
   const write = saveQueue.catch(() => undefined).then(async () => {
-    await window.clichilds.configSet(cfg)
-    cfgCache = cfg
+    const saved = await window.clichilds.configSet(cfg)
+    adoptConfig(saved ?? cfg)
   })
   saveQueue = write
   return write
@@ -114,16 +130,19 @@ export interface StartMainOpts {
   /** 就绪后自动投递的初始提示词（如「用其他 CLI 继续」的交接说明） */
   initialPrompt?: string
   noteIds?: string[]
+  /** 子项目目录：不在其中执行，只把绝对路径写进主 CLI 的提示词 */
+  extraWorkDirs?: string[]
   /** 主动新建场景（工作台「+」）：跳过 StrictMode 合并，两个同参会话要各拉一个 pty */
   fresh?: boolean
 }
 
 export function startMainSession(opts: StartMainOpts): Promise<string> {
-  const { workDir, profileId, resumeSessionId, initialPrompt, noteIds, fresh = false } = opts
-  const key = `${profileId}|${workDir}|${resumeSessionId ?? ''}`
+  const { workDir, profileId, resumeSessionId, initialPrompt, noteIds, extraWorkDirs, fresh = false } = opts
+  // 子项目组合不同就是不同的启动请求，不能共用一次拉起
+  const key = `${profileId}|${workDir}|${resumeSessionId ?? ''}|${(extraWorkDirs ?? []).join(';')}`
   if (!fresh && pendingStart && pendingStart.key === key) return pendingStart.promise
   const promise = window.clichilds
-    .sessionStart({ workDir, profileId, resumeSessionId, initialPrompt, noteIds })
+    .sessionStart({ workDir, profileId, resumeSessionId, initialPrompt, noteIds, extraWorkDirs })
     .then((r) => {
       setTimeout(() => {
         if (pendingStart?.promise === promise) pendingStart = null
@@ -235,28 +254,39 @@ export function hasUnseenUpdate(state: UpdateState | null): boolean {
 }
 
 /**
- * 回填各 CLI 自己的会话。请求变了就重查，另有手动刷新；
- * 别挂到 1s 的会话推送循环上（要扫磁盘目录 + 读文件头）。
+ * 回填各 CLI 自己的会话。
+ *
+ * 每次进入都要扫一遍各 CLI 的会话目录再逐个读文件头，几十毫秒到几秒不等，
+ * 而且是在主进程里同步跑的 —— 每次回到主页（右侧栏 remount）都扫一次，会把整段界面按住。
+ * 所以整表按请求参数缓存：同一份请求在进程内只扫一次，之后直接复用，只有点刷新才重扫。
  */
+let discoveredCache: { key: string; sessions: DiscoveredSession[] } | null = null
+
 export function useDiscovered(req: DiscoverReq): {
   sessions: DiscoveredSession[]
   loading: boolean
   refresh: () => void
 } {
   const key = JSON.stringify(req)
-  const [sessions, setSessions] = useState<DiscoveredSession[]>([])
-  const [loading, setLoading] = useState(false)
+  const hit = discoveredCache?.key === key ? discoveredCache.sessions : null
+  const [sessions, setSessions] = useState<DiscoveredSession[]>(hit ?? [])
+  const [loading, setLoading] = useState(!hit)
   const load = useCallback(() => {
     setLoading(true)
     window.clichilds
       .sessionDiscover(JSON.parse(key) as DiscoverReq)
-      .then(setSessions)
+      .then((list) => {
+        discoveredCache = { key, sessions: list }
+        setSessions(list)
+      })
       .catch(() => setSessions([]))
       .finally(() => setLoading(false))
   }, [key])
   useEffect(() => {
+    // 命中缓存就直接铺上：既省掉一次 IPC 往返，列表也不会先空一下再冒出来
+    if (hit) return
     load()
-  }, [load])
+  }, [load, hit])
   return { sessions, loading, refresh: load }
 }
 

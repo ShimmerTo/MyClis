@@ -2,27 +2,26 @@ import { useEffect, useRef, useState } from 'react'
 import type { SshAuth, SshChallenge, SshConnectionInfo, SshProfile, SshProfileInput, SshSnapshot } from '../../packages/ssh/src/contracts'
 import { dirBase } from '../notes'
 import { isExpired, ModalFrame } from '../components/approval'
-import { pushSshToast, refreshSsh, saveSshAction, setSshUi, sshApi, useSshAction, type SshScopeInfo } from './store'
-import { GrantEditor } from './Grants'
+import { pushSshToast, refreshSsh, saveSshAction, setSshUi, sshApi, useSshAction, useSshStore, type SshScopeInfo } from './store'
+import { ConnectionPermissionsEditor } from './Grants'
 import { ActionFeedback, authKindLabel, Field, runtimeLabel, sshTarget } from './ui'
 
-function GearIcon(): JSX.Element {
-  return <svg viewBox="0 0 16 16" width="14" height="14" aria-hidden="true" fill="none" stroke="currentColor" strokeWidth="1.4" strokeLinecap="round" strokeLinejoin="round"><circle cx="8" cy="8" r="2.4" /><path d="M8 1.6v1.8M8 12.6v1.8M1.6 8h1.8M12.6 8h1.8M3.4 3.4l1.3 1.3M11.3 11.3l1.3 1.3M12.6 3.4l-1.3 1.3M4.7 11.3l-1.3 1.3" /></svg>
-}
-function UnlinkIcon(): JSX.Element {
-  return <svg viewBox="0 0 16 16" width="14" height="14" aria-hidden="true" fill="none" stroke="currentColor" strokeWidth="1.4" strokeLinecap="round" strokeLinejoin="round"><path d="M6.6 9.4L5.2 10.8a2.6 2.6 0 01-3.7-3.7l1.4-1.4" /><path d="M9.4 6.6l1.4-1.4a2.6 2.6 0 013.7 3.7l-1.4 1.4" /><path d="M4 3l8 10" /></svg>
-}
-
-/** 新建 / 编辑一台服务器的连接信息；保存只是写下来，不会去连，也不会给 AI 任何权限。 */
-export function SshConnectionEditor({ profile, revision, onClose }: { profile?: SshProfile; revision: number; onClose: () => void }): JSX.Element {
-  const [name, setName] = useState(profile?.name ?? '')
-  const [environment, setEnvironment] = useState(profile?.environment ?? '')
-  const [host, setHost] = useState(profile?.host ?? '')
-  const [port, setPort] = useState(String(profile?.port ?? 22))
-  const [username, setUsername] = useState(profile?.username ?? '')
-  const [kind, setKind] = useState<Extract<SshAuth['kind'], 'password' | 'key'>>(profile?.auth.kind === 'key' ? 'key' : 'password')
-  const [keyPath, setKeyPath] = useState(profile?.auth.kind === 'key' ? profile.auth.keyPath : '')
-  const [password, setPassword] = useState(profile?.auth.kind === 'password' ? profile.auth.password ?? '' : '')
+/** 新建 / 编辑 / 复制一台服务器的连接信息；保存只是写下来，不会去连，也不会给 AI 任何权限。 */
+export function SshConnectionEditor({ profile, duplicate, revision, onClose }: { profile?: SshProfile; duplicate?: SshProfile; revision: number; onClose: () => void }): JSX.Element {
+  const source = profile ?? duplicate
+  const ssh = useSshStore()
+  const existing = ssh.snapshot?.config.connections ?? []
+  const hostChoices = [...new Set(existing.map((item) => item.host).filter(Boolean))]
+  const portChoices = [...new Set(existing.map((item) => String(item.port)))]
+  const userChoices = [...new Set(existing.map((item) => item.username).filter(Boolean))]
+  const [name, setName] = useState(profile?.name ?? (duplicate ? `${duplicate.name}（副本）` : ''))
+  const [environment, setEnvironment] = useState(source?.environment ?? '')
+  const [host, setHost] = useState(source?.host ?? '')
+  const [port, setPort] = useState(String(source?.port ?? 22))
+  const [username, setUsername] = useState(source?.username ?? '')
+  const [kind, setKind] = useState<Extract<SshAuth['kind'], 'password' | 'key'>>(source?.auth.kind === 'key' ? 'key' : 'password')
+  const [keyPath, setKeyPath] = useState(source?.auth.kind === 'key' ? source.auth.keyPath : '')
+  const [password, setPassword] = useState(source?.auth.kind === 'password' ? source.auth.password ?? '' : '')
   const [expectedRevision] = useState(revision)
   const [validation, setValidation] = useState('')
   const action = useSshAction()
@@ -48,16 +47,16 @@ export function SshConnectionEditor({ profile, revision, onClose }: { profile?: 
       onClose()
     })
   }
-  return <ModalFrame title={profile ? '编辑连接' : '新建连接'} onClose={onClose}>
+  return <ModalFrame className="ssh-editor-modal" title={profile ? '编辑连接' : duplicate ? '复制为新连接' : '新建连接'} backdropClose onClose={onClose}>
     <form className="ssh-ui" onSubmit={(event) => { event.preventDefault(); submit() }}>
-      <p className="ssh-muted">手动填写服务器地址，不从 ~/.ssh/config 导入。</p>
+      <p className="ssh-muted">主机、端口、用户名可从已有连接里选，也可手动填写；不从 ~/.ssh/config 导入。</p>
       {profile && <p className="ssh-warning">改了主机、端口、用户名或登录方式，等于换了一台服务器：旧连接会断开，之前的审批和「不再询问」都会作废。</p>}
       <fieldset disabled={action.busy} className="ssh-form-grid">
         <Field label="名称"><input required maxLength={120} value={name} onChange={(event) => setName(event.target.value)} /></Field>
         <Field label="备注（可选）" hint="只是给自己看的标记，比如 测试 / 生产，不影响任何权限"><input maxLength={80} placeholder="测试 / 生产" value={environment} onChange={(event) => setEnvironment(event.target.value)} /></Field>
-        <Field label="主机地址"><input required maxLength={255} placeholder="192.168.1.10 或 server.example.com" value={host} onChange={(event) => setHost(event.target.value)} /></Field>
-        <Field label="端口"><input required type="number" min={1} max={65535} step={1} value={port} onChange={(event) => setPort(event.target.value)} /></Field>
-        <Field label="用户名"><input required maxLength={128} autoComplete="off" value={username} onChange={(event) => setUsername(event.target.value)} /></Field>
+        <Field label="主机地址"><input required maxLength={255} list="ssh-host-choices" placeholder="192.168.1.10 或 server.example.com" value={host} onChange={(event) => setHost(event.target.value)} /><datalist id="ssh-host-choices">{hostChoices.map((item) => <option key={item} value={item} />)}</datalist></Field>
+        <Field label="端口"><input required type="number" min={1} max={65535} step={1} list="ssh-port-choices" value={port} onChange={(event) => setPort(event.target.value)} /><datalist id="ssh-port-choices">{portChoices.map((item) => <option key={item} value={item} />)}</datalist></Field>
+        <Field label="用户名"><input required maxLength={128} autoComplete="off" list="ssh-user-choices" value={username} onChange={(event) => setUsername(event.target.value)} /><datalist id="ssh-user-choices">{userChoices.map((item) => <option key={item} value={item} />)}</datalist></Field>
         <Field label="登录方式"><select value={kind} onChange={(event) => setKind(event.target.value as typeof kind)}><option value="password">密码</option><option value="key">私钥文件</option></select></Field>
         {kind === 'key' && <div className="ssh-wide"><Field label="私钥文件" hint="这里只记路径，私钥内容和口令都不保存；口令在连接时临时输入。"><input readOnly required value={keyPath} /></Field><button type="button" onClick={() => { void action.run(async () => {
           const picked = await window.clichilds.sshPickIdentity()
@@ -146,112 +145,67 @@ function RuntimeRow({ runtime, snapshot, scopeName }: { runtime: SshConnectionIn
   </div>
 }
 
-/** 卡片里只列已关联的项目（状态 + 规则摘要）；勾项目、改权限都收进弹窗，避免整页铺开看不清。 */
-function ProjectGrants({ profile, snapshot, dirs, scopes }: { profile: SshProfile; snapshot: SshSnapshot; dirs: string[]; scopes: Map<string, SshScopeInfo | null> }): JSX.Element {
+/** 关联即授权：直接在卡片里勾选哪些项目的 AI 能用这台服务器，与 Database 一致；权限规则改到连接级一处设置。 */
+function ProjectLinks({ profile, snapshot, dirs, scopes }: { profile: SshProfile; snapshot: SshSnapshot; dirs: string[]; scopes: Map<string, SshScopeInfo | null> }): JSX.Element {
   const action = useSshAction()
-  const [picking, setPicking] = useState(false)
-  const [setting, setSetting] = useState<{ scopeId: string; title: string } | null>(null)
+  const [setting, setSetting] = useState(false)
   const [unlinking, setUnlinking] = useState<{ scopeId: string; name: string } | null>(null)
-  const dirOfScope = new Map<string, string>()
-  for (const [dir, info] of scopes) if (info) dirOfScope.set(info.scopeId, dir)
-  const rows = snapshot.config.scopes.flatMap((scope) => {
-    const grant = scope.grants.find((item) => item.connectionId === profile.id)
-    if (!grant) return []
-    const dir = dirOfScope.get(scope.scopeId)
-    const title = dir ?? scope.label
-    return [{ scope, grant, name: dirBase(title) }]
-  })
-  const settingScope = setting ? snapshot.config.scopes.find((scope) => scope.scopeId === setting.scopeId) : undefined
-  const settingGrant = settingScope?.grants.find((item) => item.connectionId === profile.id)
+  const scopeOfDir = (dir: string): SshScopeInfo | null | undefined => scopes.get(dir)
+  const accessOf = (scope: SshScopeInfo | null | undefined) => scope ? snapshot.config.scopes.find((item) => item.scopeId === scope.scopeId) : undefined
+  function link(scope: SshScopeInfo, label: string): void {
+    void action.run(async () => {
+      await saveSshAction({ type: 'setAccess', scopeId: scope.scopeId, scopeLabel: label, connectionId: profile.id, enabled: true }, snapshot.config.revision)
+    }, '已关联：这个项目的 AI 能用这台服务器；只读清单之外的命令按连接级策略处理。')
+  }
+  function unlink(scopeId: string): void {
+    void action.run(async () => {
+      await saveSshAction({ type: 'setAccess', scopeId, scopeLabel: '', connectionId: profile.id, enabled: false }, snapshot.config.revision)
+      setUnlinking(null)
+    }, '已取消关联并收回使用权。')
+  }
+  const linked = snapshot.config.scopes.filter((scope) => scope.connectionIds.includes(profile.id)).length
   return <div className="ssh-projects">
     <div className="ssh-project-line">
       <strong>关联项目</strong>
-      {rows.length
-        ? <span className="ssh-muted">{rows.length} 个</span>
-        : <span className="ssh-muted">还没关联；哪个项目的 AI 要用它，去勾选上</span>}
-      <button type="button" onClick={() => setPicking(true)}>管理关联</button>
+      <span className="ssh-muted">{linked ? `${linked} 个` : '还没关联；哪个项目的 AI 要用它，勾上即可'}</span>
+      <button type="button" onClick={() => setSetting(true)}>权限设置</button>
     </div>
-    {rows.map(({ scope, grant, name }) => <div key={scope.scopeId} className="ssh-project-card">
-      <span className="ssh-project-name" title={dirOfScope.get(scope.scopeId) ?? scope.label}>{name}</span>
-      {grant.enabled ? <>
-        {scope.defaultConnectionId === profile.id && <span className="ssh-tag">默认</span>}
-        <span className="ssh-project-tools">
-          <button type="button" className="ssh-icon-btn" title="权限设置" aria-label="权限设置" onClick={() => setSetting({ scopeId: scope.scopeId, title: dirOfScope.get(scope.scopeId) ?? scope.label })}><GearIcon /></button>
-          <button type="button" className="ssh-icon-btn ssh-icon-btn-danger" title="解除关联" aria-label="解除关联" disabled={action.busy} onClick={() => setUnlinking({ scopeId: scope.scopeId, name })}><UnlinkIcon /></button>
-        </span>
-      </> : <span className="ssh-muted">已关联但未开启（AI 用不了），去「管理关联」勾上开启</span>}
-    </div>)}
+    {!dirs.length && <p className="ssh-muted">还没有可选项目：在启动页添加工作目录后再来勾选。</p>}
+    <div className="ssh-project-checks">
+      {dirs.map((dir) => {
+        const scope = scopeOfDir(dir)
+        const access = accessOf(scope)
+        const checked = !!access?.connectionIds.includes(profile.id)
+        return <label key={dir} className="ssh-check" title={dir}>
+          <input type="checkbox" checked={checked} disabled={action.busy || !scope} onChange={(event) => {
+            if (!scope) return
+            if (event.target.checked) link(scope, scope.label)
+            else setUnlinking({ scopeId: scope.scopeId, name: dirBase(dir) })
+          }} />
+          <span>{dirBase(dir)}</span>
+          {checked && <span className={profile.commandPolicy === 'allow' ? 'ssh-tag ssh-warning' : 'ssh-tag'}>{profile.commandPolicy === 'allow' ? '不再询问（高风险）' : '每条都问'}{access?.defaultConnectionId === profile.id ? ' · 默认' : ''}</span>}
+          {!scope && <span className="ssh-muted">{scope === null ? '认不出这个目录，请确认项目还在' : '识别中…'}</span>}
+        </label>
+      })}
+    </div>
     <ActionFeedback {...action} />
-    {picking && <ProjectPickerModal profile={profile} snapshot={snapshot} dirs={dirs} scopes={scopes} onClose={() => setPicking(false)} />}
+    {setting && <ModalFrame title={`权限设置 · ${profile.name}`} className="ssh-grant-modal" backdropClose onClose={() => setSetting(false)}>
+      <div className="ssh-ui"><ConnectionPermissionsEditor key={`${profile.id}:${profile.grantRevision}:${profile.commandPolicy}`} snapshot={snapshot} profile={profile} /></div>
+    </ModalFrame>}
     {unlinking && <ModalFrame title="确认解除关联" onClose={() => setUnlinking(null)}>
       <div className="ssh-ui">
         <p>服务器：<strong>{profile.name}</strong> · {profile.username}@{profile.host}:{profile.port}</p>
         <p>项目：<strong>{unlinking.name}</strong></p>
-        <p className="ssh-warning">解除后：这个项目的 AI 立刻用不了这台服务器，使用权一并收回；还没执行的申请作废，已经在服务器上跑着的命令不会被撤回。之后可以重新关联。</p>
+        <p className="ssh-warning">解除后：这个项目的 AI 立刻用不了这台服务器；还没执行的申请作废，已经在服务器上跑着的命令不会被撤回。之后可以重新勾选恢复关联。</p>
         <ActionFeedback {...action} />
-        <div className="ssh-actions"><button type="button" onClick={() => setUnlinking(null)}>先不解除</button><button className="danger" type="button" disabled={action.busy} onClick={() => { void action.run(async () => {
-          await saveSshAction({ type: 'removeAccess', scopeId: unlinking.scopeId, connectionId: profile.id }, snapshot.config.revision)
-          setUnlinking(null)
-        }, '已取消关联并收回使用权。') }}>确认解除</button></div>
+        <div className="ssh-actions"><button type="button" onClick={() => setUnlinking(null)}>先不解除</button><button className="danger" type="button" disabled={action.busy} onClick={() => unlink(unlinking.scopeId)}>确认解除</button></div>
       </div>
-    </ModalFrame>}
-    {setting && settingGrant && <ModalFrame title={`权限设置 · ${profile.name} · ${dirBase(setting.title)}`} className="ssh-grant-modal" backdropClose onClose={() => setSetting(null)}>
-      <div className="ssh-ui"><GrantEditor key={`${settingGrant.connectionId}:${settingGrant.revision}`} snapshot={snapshot} grant={settingGrant} profile={profile} scopeId={setting.scopeId} scopeLabel={setting.title} /></div>
     </ModalFrame>}
   </div>
 }
 
-/** 全量项目勾选弹窗：勾上即授权；取消勾选与解除关联都要二次确认后才收回。 */
-function ProjectPickerModal({ profile, snapshot, dirs, scopes, onClose }: { profile: SshProfile; snapshot: SshSnapshot; dirs: string[]; scopes: Map<string, SshScopeInfo | null>; onClose: () => void }): JSX.Element {
-  const action = useSshAction()
-  const [unlinking, setUnlinking] = useState<{ scopeId: string; dir: string } | null>(null)
-  function link(scope: SshScopeInfo): void {
-    void action.run(async () => {
-      await saveSshAction({ type: 'setAccess', scopeId: scope.scopeId, scopeLabel: scope.label, connectionId: profile.id, enabled: true }, snapshot.config.revision)
-    }, '已关联：这个项目的 AI 能用这台服务器；只读清单之外的命令每条都要批。')
-  }
-  function unlink(scopeId: string): void {
-    void action.run(async () => {
-      await saveSshAction({ type: 'removeAccess', scopeId, connectionId: profile.id }, snapshot.config.revision)
-      setUnlinking(null)
-    }, '已取消关联并收回使用权。')
-  }
-  return <ModalFrame title={`管理关联 · ${profile.name}`} onClose={onClose}>
-    <div className="ssh-ui">
-      <p className="ssh-muted">勾上 = 让该项目的 AI 使用这台服务器；取消 = 收回并解除关联（会先让你确认）。改完直接关闭本窗口。</p>
-      {!dirs.length && <p>还没有可选项目：在启动页添加工作目录后再来勾选。</p>}
-      {dirs.map((dir) => {
-        const scope = scopes.get(dir)
-        const access = scope ? snapshot.config.scopes.find((item) => item.scopeId === scope.scopeId) : undefined
-        const grant = access?.grants.find((item) => item.connectionId === profile.id)
-        const checked = !!grant?.enabled
-        return <div key={dir} className="ssh-project-line">
-          <label className="ssh-check">
-            <input type="checkbox" checked={checked} disabled={action.busy || !scope} onChange={() => { if (!scope) return; if (checked) setUnlinking({ scopeId: scope.scopeId, dir }); else link(scope) }} />
-            <span title={dir}>{dirBase(dir)}</span>
-            {checked && <span className={grant?.commandPolicy === 'allow' ? 'ssh-tag ssh-warning' : 'ssh-tag'}>{grant?.commandPolicy === 'allow' ? '不再询问（高风险）' : '每条都问'}{access?.defaultConnectionId === profile.id ? ' · 默认' : ''}</span>}
-          </label>
-          {grant && !checked && <><span className="ssh-muted">已关联但未开启</span><button type="button" disabled={action.busy || !scope} onClick={() => { if (scope) setUnlinking({ scopeId: scope.scopeId, dir }) }}>解除关联</button></>}
-          {!scope && <span className="ssh-muted">{scope === null ? '认不出这个目录，请确认项目还在' : '识别中…'}</span>}
-        </div>
-      })}
-      <ActionFeedback {...action} />
-      <div className="ssh-actions"><button type="button" onClick={onClose}>关闭</button></div>
-      {unlinking && <ModalFrame title="确认解除关联" onClose={() => setUnlinking(null)}>
-        <div className="ssh-ui">
-          <p>服务器：<strong>{profile.name}</strong> · {profile.username}@{profile.host}:{profile.port}</p>
-          <p>项目：<strong>{dirBase(unlinking.dir)}</strong></p>
-          <p className="ssh-warning">解除后：这个项目的 AI 立刻用不了这台服务器，使用权一并收回；还没执行的申请作废，已经在服务器上跑着的命令不会被撤回。之后可以重新勾选恢复关联。</p>
-          <ActionFeedback {...action} />
-          <div className="ssh-actions"><button type="button" onClick={() => setUnlinking(null)}>先不解除</button><button className="danger" type="button" disabled={action.busy} onClick={() => unlink(unlinking.scopeId)}>确认解除</button></div>
-        </div>
-      </ModalFrame>}
-    </div>
-  </ModalFrame>
-}
-
-function ConnectionCard({ profile, snapshot, dirs, scopes, onEdit }: {
-  profile: SshProfile; snapshot: SshSnapshot; dirs: string[]; scopes: Map<string, SshScopeInfo | null>; onEdit: () => void
+function ConnectionCard({ profile, snapshot, dirs, scopes, onEdit, onCopy }: {
+  profile: SshProfile; snapshot: SshSnapshot; dirs: string[]; scopes: Map<string, SshScopeInfo | null>; onEdit: () => void; onCopy: () => void
 }): JSX.Element {
   const action = useSshAction()
   const [deleting, setDeleting] = useState(false)
@@ -259,35 +213,48 @@ function ConnectionCard({ profile, snapshot, dirs, scopes, onEdit }: {
   const runtimes = snapshot.connections.filter((runtime) => runtime.connectionId === profile.id)
   const humanRuntimes = runtimes.filter((runtime) => !runtime.scopeId)
   const connected = humanRuntimes.find((runtime) => runtime.state === 'connected')
-  const scopesWithGrant = snapshot.config.scopes.filter((scope) => scope.grants.some((grant) => grant.connectionId === profile.id))
+  const scopesWithGrant = snapshot.config.scopes.filter((scope) => scope.connectionIds.includes(profile.id))
   const terminals = snapshot.terminals.filter((terminal) => terminal.connectionId === profile.id)
   const pending = snapshot.requests.filter((request) => request.connectionId === profile.id && request.state === 'pending_approval')
   const active = snapshot.requests.filter((request) => request.connectionId === profile.id && ['ready', 'executing'].includes(request.state))
   const scopeName = (runtime: SshConnectionInfo): string => runtime.scopeId
     ? `项目 ${dirBase(scopesWithGrant.find((scope) => scope.scopeId === runtime.scopeId)?.label ?? runtime.scopeId)}`
     : '本机手动'
-  // 只跟踪本次手动「测试连接」发起的连接，转成 connected/failed 时在右上角提示成功或失败，并结束按钮上的转圈。
+  // 只跟踪本次手动「测试连接」或「打开终端」发起的连接，转成 connected/failed 时在右上角提示，并在需要时自动开终端。
   const watching = useRef<Set<string>>(new Set())
+  const wantTerminal = useRef(false)
   const seenState = useRef<Map<string, string>>(new Map())
+  const openTerminal = (runtimeId: string): void => {
+    void action.run(async () => {
+      const terminal = await sshApi().terminalOpen(runtimeId)
+      await refreshSsh()
+      setSshUi({ terminalId: terminal.id })
+    })
+  }
   const humanSig = humanRuntimes.map((runtime) => `${runtime.id}:${runtime.state}`).join('|')
   useEffect(() => {
     for (const runtime of humanRuntimes) {
       const previous = seenState.current.get(runtime.id)
       seenState.current.set(runtime.id, runtime.state)
       if (!watching.current.has(runtime.id) || previous === runtime.state) continue
-      if (runtime.state === 'connected') { pushSshToast('success', `${profile.name} 连接成功`); watching.current.delete(runtime.id); setTesting(false) }
-      else if (runtime.state === 'failed') { pushSshToast('error', `${profile.name} 连接失败：${runtime.error?.message ?? '连不上，请检查地址、端口和登录方式'}`); watching.current.delete(runtime.id); setTesting(false) }
-      else if (runtime.state === 'disconnected') { watching.current.delete(runtime.id); setTesting(false) }
+      if (runtime.state === 'connected') {
+        pushSshToast('success', `${profile.name} 连接成功`)
+        watching.current.delete(runtime.id); setTesting(false)
+        if (wantTerminal.current) { wantTerminal.current = false; openTerminal(runtime.id) }
+      }
+      else if (runtime.state === 'failed') { pushSshToast('error', `${profile.name} 连接失败：${runtime.error?.message ?? '连不上，请检查地址、端口和登录方式'}`); watching.current.delete(runtime.id); setTesting(false); wantTerminal.current = false }
+      else if (runtime.state === 'disconnected') { watching.current.delete(runtime.id); setTesting(false); wantTerminal.current = false }
     }
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [humanSig, profile.name])
   return <article className="unit-card ssh-connection-card">
     <div className="unit-card-head"><b>{profile.name}</b><span className="ssh-tag">{profile.environment || '无备注'}</span></div>
     <p className="ssh-identity">{profile.username}@{profile.host}:{profile.port} · {authKindLabel(profile.auth)}</p>
-    <ProjectGrants profile={profile} snapshot={snapshot} dirs={dirs} scopes={scopes} />
+    <ProjectLinks profile={profile} snapshot={snapshot} dirs={dirs} scopes={scopes} />
     {runtimes.map((runtime) => <RuntimeRow key={runtime.id} runtime={runtime} snapshot={snapshot} scopeName={scopeName(runtime)} />)}
     <div className="ssh-actions">
       <button type="button" onClick={onEdit}>编辑</button>
+      <button type="button" onClick={onCopy}>复制</button>
       <button className="primary" type="button" disabled={action.busy || testing} onClick={() => {
         setTesting(true)
         void action.run(async () => {
@@ -305,11 +272,18 @@ function ConnectionCard({ profile, snapshot, dirs, scopes, onEdit }: {
           } catch (cause: unknown) { setTesting(false); throw cause }
         })
       }}>{testing ? <><span className="ssh-spinner" aria-hidden="true" />连接中…</> : '测试连接'}</button>
-      <button type="button" disabled={action.busy || !connected} onClick={() => { if (connected) void action.run(async () => {
-        const terminal = await sshApi().terminalOpen(connected.id)
-        await refreshSsh()
-        setSshUi({ terminalId: terminal.id })
-      }) }}>打开终端</button>
+      <button type="button" disabled={action.busy} onClick={() => {
+        if (connected) { openTerminal(connected.id); return }
+        // 还没连上：先补一次连接，等它连上后由上面的跟踪逻辑自动开终端（要密码/指纹时先在卡片里补齐）。
+        wantTerminal.current = true
+        void action.run(async () => {
+          const info = await sshApi().connect({ connectionId: profile.id })
+          if (info.state === 'connected') { wantTerminal.current = false; pushSshToast('success', `${profile.name} 连接成功`); openTerminal(info.id) }
+          else if (info.state === 'failed') { wantTerminal.current = false; pushSshToast('error', `${profile.name} 连接失败：${info.error?.message ?? '连不上，请检查地址、端口和登录方式'}`) }
+          else { seenState.current.set(info.id, info.state); watching.current.add(info.id); pushSshToast('info', '请先在卡片里完成登录或确认服务器指纹，连上后会自动打开终端。') }
+          await refreshSsh()
+        })
+      }}>打开终端</button>
       <button type="button" disabled={action.busy} onClick={() => setDeleting(true)}>删除</button>
     </div>
     <ActionFeedback {...action} />
@@ -328,21 +302,25 @@ function ConnectionCard({ profile, snapshot, dirs, scopes, onEdit }: {
 
 /** 连接管理与人工终端入口：一台服务器一张卡片，各自成块；「项目的 AI 能不能用」在卡片的项目勾选里。 */
 export function SshConnections({ snapshot, dirs, scopes }: { snapshot: SshSnapshot; dirs: string[]; scopes: Map<string, SshScopeInfo | null> }): JSX.Element {
-  const [editing, setEditing] = useState<string>()
+  const { ui } = useSshStore()
+  const [editing, setEditing] = useState<{ id?: string; copy?: boolean }>()
   const [editorRevision, setEditorRevision] = useState(0)
-  const profile = snapshot.config.connections.find((item) => item.id === editing)
-  function openEditor(id?: string): void {
+  const target = snapshot.config.connections.find((item) => item.id === editing?.id)
+  function openEditor(id?: string, copy?: boolean): void {
     setEditorRevision(snapshot.config.revision)
-    setEditing(id ?? 'new')
+    setEditing(id ? { id, copy } : {})
   }
+  // 页面标题栏上那个「新建连接」：按钮在 AppShell 里，编辑器还是这里开
+  useEffect(() => {
+    if (!ui.newConnection) return
+    setSshUi({ newConnection: false })
+    openEditor()
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [ui.newConnection])
+  // 新建入口只在整页的标题栏上：状态栏弹窗里不放，连接都在整页里建
   return <>
-    <div className="ssh-head">
-      <span className="ssh-muted">{snapshot.config.connections.length} 台服务器 · 每台一张卡片</span>
-      <span className="spacer" />
-      <button className="primary" type="button" onClick={() => openEditor()}>新建连接</button>
-    </div>
     {!snapshot.config.connections.length && <p>还没有连接。新建一条只是记下来，不会去连服务器，也不会让 AI 能用。</p>}
-    <div className="ssh-connections">{snapshot.config.connections.map((item) => <ConnectionCard key={item.id} profile={item} snapshot={snapshot} dirs={dirs} scopes={scopes} onEdit={() => openEditor(item.id)} />)}</div>
-    {editing && (editing === 'new' || profile) && <SshConnectionEditor key={`${editing}:${editorRevision}`} profile={profile} revision={editorRevision} onClose={() => setEditing(undefined)} />}
+    <div className="ssh-connections">{snapshot.config.connections.map((item) => <ConnectionCard key={item.id} profile={item} snapshot={snapshot} dirs={dirs} scopes={scopes} onEdit={() => openEditor(item.id)} onCopy={() => openEditor(item.id, true)} />)}</div>
+    {editing && (!editing.id || target) && <SshConnectionEditor key={`${editing.id ?? 'new'}:${!!editing.copy}:${editorRevision}`} profile={editing.copy ? undefined : target} duplicate={editing.copy ? target : undefined} revision={editorRevision} onClose={() => setEditing(undefined)} />}
   </>
 }

@@ -3,9 +3,23 @@ import type { CSSProperties, MouseEvent as ReactMouseEvent } from 'react'
 import { DiffModeEnum, DiffView } from '@git-diff-view/react'
 import { generateDiffFile, getLang } from '@git-diff-view/file'
 import '@git-diff-view/react/styles/diff-view-pure.css'
-import type { ChangeFile, ChangeKind, GitDiffResult } from '@shared/types'
+import type { ChangeFile, ChangeKind, GitChangeAction, GitDiffResult } from '@shared/types'
 import { useDrawerHeight } from './useDrawerHeight'
 import { useNoteMenu } from './NoteContextMenu'
+import { ConfirmDialog } from './ConfirmDialog'
+
+/**
+ * 变更清单的三个分组。跟 VS Code 的口径一致：按 `git status` 的 XY 两列判，不看 kind。
+ * X 列 = index 相对 HEAD（已暂存），Y 列 = 工作区相对 index（未暂存的改动）。
+ */
+export type ChangeGroupKey = 'changes' | 'staged' | 'untracked'
+
+/** 一个分组：标题 + 该组的文件清单 */
+interface ChangeGroup {
+  key: ChangeGroupKey
+  label: string
+  files: ChangeFile[]
+}
 
 /** 变更清单面板的状态挂在工作台里：状态栏入口与抽屉共用一份 */
 export interface ChangesSession {
@@ -29,8 +43,41 @@ export interface ChangesSession {
   /** 折叠的目录路径集合 */
   collapsed: Set<string>
   toggleDir: (path: string) => void
+  /** 折叠的分组（更改 / 已暂存 / 未跟踪） */
+  collapsedGroups: Set<ChangeGroupKey>
+  toggleGroup: (key: ChangeGroupKey) => void
+  /** 暂存 / 取消暂存 / 放弃更改 / 删除未跟踪文件；失败原因落到 actError */
+  act: (action: GitChangeAction, paths: string[]) => Promise<void>
+  /** 上一次 git 操作失败的原因；空串表示没有 */
+  actError: string
   /** 在资源管理器里定位该文件 */
   reveal: (path: string) => void
+}
+
+/**
+ * 分组判定：`??` 是未跟踪，X 列非空即已暂存，Y 列非空即工作区还有改动。
+ * `MM` 这类两边都动了的文件会同时进「已暂存」和「更改」两组 —— 两组动作互不干扰：
+ * 取消暂存只动 index，放弃更改只动工作区，合起来才是完整的一对操作。
+ */
+function groupFiles(files: ChangeFile[]): ChangeGroup[] {
+  const changes: ChangeFile[] = []
+  const staged: ChangeFile[] = []
+  const untracked: ChangeFile[] = []
+  for (const file of files) {
+    if (file.x === '?' || file.y === '?') {
+      untracked.push(file)
+      continue
+    }
+    if (file.x !== ' ') staged.push(file)
+    if (file.y !== ' ') changes.push(file)
+  }
+  // 空组不占位：大多数时候工作区只有一组，多一个空标题纯占地方
+  const groups: ChangeGroup[] = [
+    { key: 'changes', label: '更改', files: changes },
+    { key: 'staged', label: '已暂存', files: staged },
+    { key: 'untracked', label: '未跟踪', files: untracked }
+  ]
+  return groups.filter((group) => group.files.length > 0)
 }
 
 const BADGE: Record<ChangeKind, string> = {
@@ -60,12 +107,33 @@ function errorText(e: unknown): string {
   )
 }
 
+/** 一个工作目录的变更栏 UI 状态：切标签（换目录）各自保留，回到这个目录时接着上次的看 */
+interface ChangesUiState {
+  open: boolean
+  maximized: boolean
+  selected: string
+}
+
+const changesUiByDir = new Map<string, ChangesUiState>()
+
+function rememberChangesUi(workDir: string, patch: Partial<ChangesUiState>): void {
+  const current = changesUiByDir.get(workDir) ?? { open: false, maximized: false, selected: '' }
+  changesUiByDir.set(workDir, { ...current, ...patch })
+}
+
 /**
  * 工作目录的 git 变更：主进程按 workDir 推清单（目录监听 + git status），
  * 这里只负责按当前工作目录过滤、选文件、取 diff。
- * 对比模式由调用方持有（存进配置，跨会话与重启都记得）。
+ * 对比模式由调用方持有（存进配置，跨会话与重启都记得）；
+ * 打开 / 最大化 / 选中按目录分桶 —— 它们是「这个目录看到哪了」，不该被别的标签顶掉。
+ * pollMs > 0 时自己定时重查：主进程只监听有终端在跑的目录，没终端的目录收不到推送。
  */
-export function useChanges(workDir: string, split: boolean, setSplit: (split: boolean) => void): ChangesSession {
+export function useChanges(
+  workDir: string,
+  split: boolean,
+  setSplit: (split: boolean) => void,
+  pollMs = 0
+): ChangesSession {
   const [files, setFiles] = useState<ChangeFile[]>([])
   const [open, setOpen] = useState(false)
   const [maximized, setMaximized] = useState(false)
@@ -74,14 +142,21 @@ export function useChanges(workDir: string, split: boolean, setSplit: (split: bo
   const [loading, setLoading] = useState(false)
   const [error, setError] = useState('')
   const [collapsed, setCollapsed] = useState<Set<string>>(new Set())
+  const [collapsedGroups, setCollapsedGroups] = useState<Set<ChangeGroupKey>>(new Set())
+  const [actError, setActError] = useState('')
 
   useEffect(() => {
     setFiles([])
-    setSelected('')
     setDiff(null)
     setError('')
-    setMaximized(false)
     setCollapsed(new Set())
+    setCollapsedGroups(new Set())
+    setActError('')
+    // 恢复这个目录自己的变更栏状态；没看过的目录默认收起
+    const saved = workDir ? changesUiByDir.get(workDir) : undefined
+    setOpen(saved?.open ?? false)
+    setMaximized(saved?.maximized ?? false)
+    setSelected(saved?.selected ?? '')
     if (!workDir) return
     let alive = true
     window.clichilds
@@ -97,18 +172,22 @@ export function useChanges(workDir: string, split: boolean, setSplit: (split: bo
     }
   }, [workDir])
 
-  // 选中的文件改回原样 / 被提交后就不在清单里了，清掉正文免得看到过期的 diff
   useEffect(() => {
-    if (selected && !files.some((file) => file.path === selected)) setDiff(null)
-  }, [files, selected])
+    if (!workDir || pollMs <= 0) return
+    const timer = window.setInterval(() => {
+      window.clichilds.gitChangesList(workDir).then(setFiles).catch(() => undefined)
+    }, pollMs)
+    return () => window.clearInterval(timer)
+  }, [workDir, pollMs])
 
+  // 选中的文件不在清单里（改回原样 / 被提交 / 换目录后旧选择失效）就不取正文，免得看到过期 diff
   useEffect(() => {
-    if (!selected) {
+    if (!selected || !files.some((file) => file.path === selected)) {
       setDiff(null)
       return
     }
-    const file = files.find((item) => item.path === selected)
     let alive = true
+    const file = files.find((item) => item.path === selected)
     setLoading(true)
     setError('')
     window.clichilds
@@ -125,9 +204,19 @@ export function useChanges(workDir: string, split: boolean, setSplit: (split: bo
     }
   }, [workDir, selected, files])
 
+  const setOpenPersist = (value: boolean): void => {
+    setOpen(value)
+    if (workDir) rememberChangesUi(workDir, { open: value })
+  }
+  const setMaximizedPersist = (value: boolean): void => {
+    setMaximized(value)
+    if (workDir) rememberChangesUi(workDir, { maximized: value })
+  }
+
   const select = (path: string): void => {
     setSelected(path)
     setOpen(true)
+    if (workDir) rememberChangesUi(workDir, { selected: path, open: true })
   }
 
   const toggleDir = (path: string): void => {
@@ -143,14 +232,37 @@ export function useChanges(workDir: string, split: boolean, setSplit: (split: bo
     void window.clichilds.gitReveal({ workDir, path }).catch(() => undefined)
   }
 
+  const toggleGroup = (key: ChangeGroupKey): void => {
+    setCollapsedGroups((old) => {
+      const next = new Set(old)
+      if (next.has(key)) next.delete(key)
+      else next.add(key)
+      return next
+    })
+  }
+
+  /**
+   * 一次 git 操作。清单不用这里手动改：主进程跑完命令会自己重算并推一份新的。
+   * 失败只记录原因（表头显示），不打断面板 —— 单条失败（比如冲突文件放弃不了）不该挡住其它文件。
+   */
+  const act = async (action: GitChangeAction, paths: string[]): Promise<void> => {
+    setActError('')
+    try {
+      const result = await window.clichilds.gitAct({ workDir, action, paths })
+      if (!result.ok) setActError(result.error ?? '操作失败')
+    } catch (e: unknown) {
+      setActError(errorText(e))
+    }
+  }
+
   return {
     workDir,
     files,
     count: files.length,
     open,
-    setOpen,
+    setOpen: setOpenPersist,
     maximized,
-    setMaximized,
+    setMaximized: setMaximizedPersist,
     selected,
     select,
     diff,
@@ -160,6 +272,10 @@ export function useChanges(workDir: string, split: boolean, setSplit: (split: bo
     setSplit,
     collapsed,
     toggleDir,
+    collapsedGroups,
+    toggleGroup,
+    act,
+    actError,
     reveal
   }
 }
@@ -181,8 +297,8 @@ export function ChangesTrigger({ session }: { session: ChangesSession }): JSX.El
 
 /* ---------------- 图标：统一细线 1px / 16px 网格，跟表头那组同风格 ---------------- */
 
-/** 状态栏变更入口：git 标志（菱形外框 + 主干与分支三个节点） */
-function IconChanges(): JSX.Element {
+/** 状态栏变更入口：git 标志（菱形外框 + 主干与分支三个节点）；目录卡片的改动入口复用同一个 */
+export function IconChanges(): JSX.Element {
   return (
     <svg
       viewBox="0 0 16 16"
@@ -258,6 +374,49 @@ function IconFolder(): JSX.Element {
   )
 }
 
+/** 暂存：加号 —— 把工作区改动放进 index */
+function IconStage(): JSX.Element {
+  return (
+    <svg viewBox="0 0 16 16" width="14" height="14" aria-hidden="true" focusable="false">
+      <path d="M3.5 8h9M8 3.5v9" fill="none" stroke="currentColor" strokeWidth="1.2" strokeLinecap="round" />
+    </svg>
+  )
+}
+
+/** 取消暂存：减号 —— 把改动从 index 退回工作区 */
+function IconUnstage(): JSX.Element {
+  return (
+    <svg viewBox="0 0 16 16" width="14" height="14" aria-hidden="true" focusable="false">
+      <path d="M3.5 8h9" fill="none" stroke="currentColor" strokeWidth="1.2" strokeLinecap="round" />
+    </svg>
+  )
+}
+
+/** 放弃更改：向左回绕的撤销箭头 */
+function IconDiscard(): JSX.Element {
+  return (
+    <svg viewBox="0 0 16 16" width="14" height="14" aria-hidden="true" focusable="false">
+      <g fill="none" stroke="currentColor" strokeWidth="1.1" strokeLinecap="round" strokeLinejoin="round">
+        <path d="M6.4 3.4 3.2 6.6l3.2 3.2" />
+        <path d="M3.2 6.6h5.3a3.4 3.4 0 0 1 0 6.8H4.8" />
+      </g>
+    </svg>
+  )
+}
+
+/** 删除未跟踪文件：垃圾桶 */
+function IconTrash(): JSX.Element {
+  return (
+    <svg viewBox="0 0 16 16" width="14" height="14" aria-hidden="true" focusable="false">
+      <g fill="none" stroke="currentColor" strokeWidth="1.1" strokeLinecap="round" strokeLinejoin="round">
+        <path d="M3.4 4.3h9.2" />
+        <path d="M6.4 4.3V2.9h3.2v1.4" />
+        <path d="M4.7 4.3l.6 8.8h5.4l.6-8.8" />
+      </g>
+    </svg>
+  )
+}
+
 interface TreeNode {
   name: string
   path: string
@@ -294,18 +453,23 @@ function sortedChildren(node: TreeNode): TreeNode[] {
 }
 
 /**
- * 一个变更文件行。单独抽成组件是为了让每行都有自己的右键菜单（hooks 不能写在 map 里）：
+ * 一个变更文件行。单独抽成组件是为了让每行都有自己的右键菜单与确认弹窗（hooks 不能写在 map 里）：
  * 「复制路径」与「加入便签」都要绝对路径，而清单里的 path 是仓库根相对，
  * 只能交给主进程解析（工作目录可能是仓库的子目录，渲染层拼不出正确的根）。
+ *
+ * 右侧图标按所在分组给：更改 = 放弃 + 暂存，已暂存 = 取消暂存，未跟踪 = 删除 + 暂存。
+ * 放弃与删除不可逆，先弹 ConfirmDialog；暂存 / 取消暂存只动 index，点了就直接做。
  */
 function ChangeFileRow({
   session,
+  group,
   file,
   name,
   pad,
   active
 }: {
   session: ChangesSession
+  group: ChangeGroupKey
   file: ChangeFile
   name: string
   pad: CSSProperties
@@ -315,6 +479,17 @@ function ChangeFileRow({
     workDir: session.workDir,
     target: { label: file.path, kind: 'file', relativePath: file.path }
   })
+  const [pending, setPending] = useState<GitChangeAction | null>(null)
+
+  const run = (action: GitChangeAction) => (e: ReactMouseEvent<HTMLButtonElement>): void => {
+    e.stopPropagation()
+    if (action === 'discard' || action === 'remove') {
+      setPending(action)
+      return
+    }
+    void session.act(action, [file.path])
+  }
+
   return (
     <div
       className={`chg-row file ${active ? 'on' : ''}`}
@@ -334,6 +509,35 @@ function ChangeFileRow({
       <span className={`chg-badge ${file.kind}`}>{BADGE[file.kind]}</span>
       <span className="chg-name">{name}</span>
       <span className="chg-actions">
+        {group === 'changes' ? (
+          <>
+            <button
+              className="chg-act danger"
+              title="放弃更改（工作区恢复到最近一次暂存/提交的内容）"
+              onClick={run('discard')}
+            >
+              <IconDiscard />
+            </button>
+            <button className="chg-act" title="暂存此文件" onClick={run('stage')}>
+              <IconStage />
+            </button>
+          </>
+        ) : null}
+        {group === 'staged' ? (
+          <button className="chg-act" title="取消暂存（改动退回工作区）" onClick={run('unstage')}>
+            <IconUnstage />
+          </button>
+        ) : null}
+        {group === 'untracked' ? (
+          <>
+            <button className="chg-act danger" title="删除此文件（从磁盘删掉，不可撤销）" onClick={run('remove')}>
+              <IconTrash />
+            </button>
+            <button className="chg-act" title="暂存此文件" onClick={run('stage')}>
+              <IconStage />
+            </button>
+          </>
+        ) : null}
         <button
           className="chg-act"
           title="整屏查看该文件的对比"
@@ -357,47 +561,78 @@ function ChangeFileRow({
         </button>
       </span>
       {menu.menu}
+      {pending ? (
+        <ConfirmDialog
+          title={pending === 'discard' ? '放弃更改' : '删除未跟踪文件'}
+          confirmText={pending === 'discard' ? '放弃更改' : '删除文件'}
+          onCancel={() => setPending(null)}
+          onConfirm={() => {
+            void session.act(pending, [file.path])
+            setPending(null)
+          }}
+        >
+          {pending === 'discard'
+            ? `将丢弃 ${file.path} 在工作区里的改动，恢复到最近一次暂存/提交的内容，此操作不可撤销。`
+            : `将从磁盘删除未跟踪文件 ${file.path}（git 里没有它的历史，删了找不回来），此操作不可撤销。`}
+        </ConfirmDialog>
+      ) : null}
     </div>
   )
 }
 
-/** 左侧目录树：文件行 hover 或选中时露出「最大化」「在资源管理器中打开」两个图标 */
-function ChangeTree({ session }: { session: ChangesSession }): JSX.Element {
-  const tree = useMemo(() => buildTree(session.files), [session.files])
-
-  const renderNode = (node: TreeNode, depth: number): JSX.Element[] =>
-    sortedChildren(node).flatMap((child) => {
-      const pad = { paddingLeft: `${8 + depth * 14}px` }
-      if (child.dir) {
-        const folded = session.collapsed.has(child.path)
-        return [
-          <button
-            key={`d:${child.path}`}
-            className="chg-row dir"
-            style={pad}
-            title={child.path}
-            onClick={() => session.toggleDir(child.path)}
-          >
-            <span className="chg-arrow">{folded ? '▸' : '▾'}</span>
-            <span className="chg-name">{child.name}</span>
-          </button>,
-          ...(folded ? [] : renderNode(child, depth + 1))
-        ]
-      }
-      const file = child.file
-      // 文件节点一定带 file（buildTree 在最后一段上赋的），没有就说明树被改坏了
-      if (!file) return []
+/** 组内的一棵子树：目录可折叠，文件行 hover 露出该组允许的操作 */
+function renderNodes(session: ChangesSession, group: ChangeGroupKey, node: TreeNode, depth: number): JSX.Element[] {
+  return sortedChildren(node).flatMap((child) => {
+    const pad = { paddingLeft: `${8 + depth * 14}px` }
+    if (child.dir) {
+      const folded = session.collapsed.has(child.path)
       return [
-        <ChangeFileRow
-          key={`f:${child.path}`}
-          session={session}
-          file={file}
-          name={child.name}
-          pad={pad}
-          active={file.path === session.selected}
-        />
+        <button
+          key={`d:${group}:${child.path}`}
+          className="chg-row dir"
+          style={pad}
+          title={child.path}
+          onClick={() => session.toggleDir(child.path)}
+        >
+          <span className="chg-arrow">{folded ? '▸' : '▾'}</span>
+          <span className="chg-name">{child.name}</span>
+        </button>,
+        ...(folded ? [] : renderNodes(session, group, child, depth + 1))
       ]
-    })
+    }
+    const file = child.file
+    // 文件节点一定带 file（buildTree 在最后一段上赋的），没有就说明树被改坏了
+    if (!file) return []
+    return [
+      <ChangeFileRow
+        // 同一路径可能同时属于「更改」与「已暂存」（MM），key 必须带上分组
+        key={`f:${group}:${child.path}`}
+        session={session}
+        group={group}
+        file={file}
+        name={child.name}
+        pad={pad}
+        active={file.path === session.selected}
+      />
+    ]
+  })
+}
+
+/**
+ * 左侧变更树：先按「更改 / 已暂存 / 未跟踪」分成三个可折叠的小节，节内仍是目录树。
+ * 分组与目录树都在 files 变化时才重算，hover 之类的交互不会触发。
+ */
+export function ChangeTree({ session }: { session: ChangesSession }): JSX.Element {
+  const groups = useMemo(
+    () =>
+      groupFiles(session.files).map((group) => ({
+        key: group.key,
+        label: group.label,
+        count: group.files.length,
+        tree: buildTree(group.files)
+      })),
+    [session.files]
+  )
 
   if (session.count === 0) {
     return (
@@ -409,7 +644,27 @@ function ChangeTree({ session }: { session: ChangesSession }): JSX.Element {
     )
   }
 
-  return <nav className="output-list chg-list">{renderNode(tree, 0)}</nav>
+  return (
+    <nav className="output-list chg-list">
+      {groups.map((group) => {
+        const folded = session.collapsedGroups.has(group.key)
+        return (
+          <section key={group.key} className="chg-group">
+            <button
+              className="chg-group-head"
+              title={`${group.label} ${group.count} 个文件，点击${folded ? '展开' : '折叠'}`}
+              onClick={() => session.toggleGroup(group.key)}
+            >
+              <span className="chg-arrow">{folded ? '▸' : '▾'}</span>
+              <span className="chg-group-name">{group.label}</span>
+              <span className="chg-group-count">{group.count}</span>
+            </button>
+            {folded ? null : renderNodes(session, group.key, group.tree, 0)}
+          </section>
+        )
+      })}
+    </nav>
+  )
 }
 
 /** 字节数按量级给人类可读值；读不到（文件已删除且 HEAD 里也没有）给 — */
@@ -474,7 +729,7 @@ function FileFacts({
 }
 
 /** 右侧对比区：旧/新正文交给组件自己算差异；图片与非文本文件走上面两条支路 */
-function DiffPane({ session, dark }: { session: ChangesSession; dark: boolean }): JSX.Element {
+export function DiffPane({ session, dark }: { session: ChangesSession; dark: boolean }): JSX.Element {
   const file = session.files.find((item) => item.path === session.selected)
   // 对比正文里选中一段也能直接进便签
   const menu = useNoteMenu({ workDir: session.workDir, selectionCopyLabel: '复制选中' })
@@ -571,6 +826,11 @@ export function ChangesDrawer({
           {session.count} 个文件
           {session.diff?.truncated ? ' · 正文过长已截断' : ''}
         </span>
+        {session.actError ? (
+          <span className="chg-act-error" title={session.actError}>
+            {session.actError}
+          </span>
+        ) : null}
         <span className="spacer" />
         <HeadControls session={session} />
         <button className="output-min" onClick={() => session.setOpen(false)} title="收起变更栏">
@@ -596,6 +856,11 @@ export function ChangesMaxDrawer({ session, dark }: { session: ChangesSession; d
         <span className="hint" title={session.selected}>
           {current ? `${session.count} 个文件 · ${current.path}` : `${session.count} 个文件`}
         </span>
+        {session.actError ? (
+          <span className="chg-act-error" title={session.actError}>
+            {session.actError}
+          </span>
+        ) : null}
         <span className="spacer" />
         <HeadControls session={session} />
         <button className="output-min" onClick={() => session.setMaximized(false)} title="还原到下方变更栏">

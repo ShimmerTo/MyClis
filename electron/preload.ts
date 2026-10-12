@@ -5,21 +5,26 @@ import type {
   ChangeFile,
   ClichildsApi,
   ClipboardPayload,
+  CliDetectRequest,
   CliId,
   CliStatus,
   DiscoverReq,
+  GitActResult,
+  GitChangeAction,
   GitDiffResult,
   HistoryRecord,
   Note,
   NoteAssetResult,
   NoteKind,
+  NoteRemarkLink,
   NoteStatus,
   OutputBundle,
   SessionSummary,
   TermMenuAction,
   TerminalKind,
   TranscriptReq,
-  UpdateState
+  UpdateState,
+  WslStatus
 } from '../shared/types'
 
 function subscribe<T>(channel: string, cb: (p: T) => void): () => void {
@@ -71,11 +76,14 @@ const api: ClichildsApi = {
   configSet: (cfg: AppConfig) => ipcRenderer.invoke(CH.configSet, cfg),
   dataDirectoryGet: () => ipcRenderer.invoke(CH.dataDirectoryGet),
   dataDirectoryMigrate: (payload) => ipcRenderer.invoke(CH.dataDirectoryMigrate, payload),
-  cliDetect: () => ipcRenderer.invoke(CH.cliDetect),
+  cliDetect: (req?: CliDetectRequest) => ipcRenderer.invoke(CH.cliDetect, req),
   cliManage: (req) => ipcRenderer.invoke(CH.cliManage, req),
+  cliNodeInstall: (req) => ipcRenderer.invoke(CH.cliNodeInstall, req),
   notesReorder: (req) => ipcRenderer.invoke(CH.notesReorder, req),
   cliModelTest: (req: { cli: CliId; model: string }) => ipcRenderer.invoke(CH.cliModelTest, req),
   dirPick: (opts?: { create?: boolean }) => ipcRenderer.invoke(CH.dirPick, opts),
+  dirOpen: (dir: string) => ipcRenderer.invoke(CH.dirOpen, dir),
+  dirTimes: (dirs: string[]) => ipcRenderer.invoke(CH.dirTimes, { dirs }),
   pasteFiles: (): Promise<string[]> => ipcRenderer.invoke(CH.pasteFiles),
   bridgeInfo: () => ipcRenderer.invoke(CH.bridgeInfo),
   skillsSync: () => ipcRenderer.invoke(CH.skillsSync),
@@ -90,6 +98,7 @@ const api: ClichildsApi = {
   sessionList: () => ipcRenderer.invoke(CH.sessionList),
   historyList: () => ipcRenderer.invoke(CH.historyList),
   historyDelete: (sessionId: string) => ipcRenderer.invoke(CH.historyDelete, sessionId),
+  sessionRename: (payload: { sessionId: string; name: string }) => ipcRenderer.invoke(CH.sessionRename, payload),
   sessionDiscover: (req: DiscoverReq) => ipcRenderer.invoke(CH.sessionDiscover, req),
   transcriptRead: (req: TranscriptReq) => ipcRenderer.invoke(CH.transcriptRead, req),
   termWrite: (id: string, data: string) => ipcRenderer.send(CH.termWrite, { id, data }),
@@ -102,6 +111,8 @@ const api: ClichildsApi = {
   termAttach: (id: string) => ipcRenderer.invoke(CH.termAttach, id),
   termDetach: (id: string) => ipcRenderer.send(CH.termDetach, { id }),
   onSessionsChanged: (cb) => subscribe<SessionSummary[]>(CH.sessionsChanged, cb),
+  onCliStatusChanged: (cb) => subscribe<CliStatus[]>(CH.cliStatusChanged, cb),
+  onSessionFocus: (cb) => subscribe<{ sessionId: string; workDir: string; cli: CliId; profileId: string }>(CH.sessionFocus, cb),
   onHistoryChanged: (cb) => subscribe<HistoryRecord[]>(CH.historyChanged, cb),
   showTermMenu: (payload: { id: string; hasSelection: boolean }) =>
     ipcRenderer.send(CH.termMenu, payload),
@@ -109,8 +120,13 @@ const api: ClichildsApi = {
   onTermData: (cb) => subscribe<{ id: string; data: string }>(CH.termData, cb),
   onTermExit: (cb) => subscribe<{ id: string }>(CH.termExit, cb),
   notesList: (): Promise<Note[]> => ipcRenderer.invoke(CH.notesList),
-  notesAdd: (payload: { workDir: string; kind: NoteKind; content: string; title?: string }): Promise<Note> =>
-    ipcRenderer.invoke(CH.notesAdd, payload),
+  notesAdd: (payload: {
+    workDir: string
+    kind: NoteKind
+    content: string
+    title?: string
+    remark?: NoteRemarkLink
+  }): Promise<Note> => ipcRenderer.invoke(CH.notesAdd, payload),
   notesUpdate: (payload: { id: string; title?: string; content?: string; status?: NoteStatus }): Promise<void> =>
     ipcRenderer.invoke(CH.notesUpdate, payload),
   notesRemove: (id: string): Promise<void> => ipcRenderer.invoke(CH.notesRemove, id),
@@ -118,6 +134,10 @@ const api: ClichildsApi = {
   onNotesChanged: (cb) => subscribe<Note[]>(CH.notesChanged, cb),
   notesSelection: (payload) => ipcRenderer.send(CH.notesSelection, payload),
   onNotesCaptureState: (cb) => subscribe<boolean>(CH.notesCaptureState, cb),
+  onNoteWindowDraft: (cb) => subscribe<{ text: string }>(CH.noteWindowDraft, cb),
+  openNoteWindow: (payload) => ipcRenderer.invoke(CH.noteWindowOpen, payload),
+  takeNoteDraft: (): Promise<{ text: string }> => ipcRenderer.invoke(CH.noteDraftTake),
+  noteWindowPin: (payload: { pinned: boolean }): Promise<boolean> => ipcRenderer.invoke(CH.noteWindowPin, payload),
   notesAsset: (payload: { noteId: string }): Promise<NoteAssetResult> =>
     ipcRenderer.invoke(CH.notesAsset, payload),
   notesSaveImage: (): Promise<string | null> => ipcRenderer.invoke(CH.notesSaveImage),
@@ -156,14 +176,25 @@ const api: ClichildsApi = {
     ipcRenderer.invoke(CH.gitDiff, req),
   gitReveal: (req: { workDir: string; path: string }): Promise<void> =>
     ipcRenderer.invoke(CH.gitReveal, req),
+  gitAct: (req: { workDir: string; action: GitChangeAction; paths: string[] }): Promise<GitActResult> =>
+    ipcRenderer.invoke(CH.gitChangeAct, req),
   onGitChanges: (cb) => subscribe<{ workDir: string; files: ChangeFile[] }>(CH.gitChanges, cb),
   termOpenShell: (workDir: string, kind?: TerminalKind) =>
     ipcRenderer.invoke(CH.termOpenShell, { workDir, kind }),
   termOpenExternal: (id: string) => ipcRenderer.invoke(CH.termOpenExternal, { id }),
+  wslStatus: (force?: boolean): Promise<WslStatus> => ipcRenderer.invoke(CH.wslStatus, force === true),
   setTitleBarTheme: (payload: { color: string; symbolColor: string }) =>
     ipcRenderer.send(CH.titleBarTheme, payload),
   handoffWrite: (payload: { name: string; text: string }) =>
-    ipcRenderer.invoke(CH.handoffWrite, payload)
+    ipcRenderer.invoke(CH.handoffWrite, payload),
+  windowMinimize: () => ipcRenderer.invoke(CH.windowMinimize),
+  windowMaximize: () => ipcRenderer.invoke(CH.windowMaximize),
+  windowClose: () => ipcRenderer.invoke(CH.windowClose),
+  windowIsMaximized: () => ipcRenderer.invoke(CH.windowIsMaximized),
+  onWindowMaximizedChange: (cb) => subscribe<boolean>(CH.windowMaximizedChange, cb),
+  computerScreenshot: (options) => ipcRenderer.invoke(CH.computerScreenshot, options),
+  computerResetEmergency: () => ipcRenderer.invoke(CH.computerResetEmergency),
+  computerGetEmergency: () => ipcRenderer.invoke(CH.computerGetEmergency)
 }
 
 contextBridge.exposeInMainWorld('clichilds', api)

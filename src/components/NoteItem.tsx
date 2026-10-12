@@ -93,21 +93,36 @@ function IconCopy(): JSX.Element {
   )
 }
 
-/** 发送到 CLI 执行：终端框 + 运行三角（与状态栏子 CLI 图标同风格） */
-function IconRun(): JSX.Element {
+/** 以独立窗口打开：小方框 + 指出去的箭头 */
+function IconPopout(): JSX.Element {
   return (
     <svg viewBox="0 0 16 16" width="13" height="13" aria-hidden="true" focusable="false">
-      <rect
-        x="1.7"
-        y="2.8"
-        width="12.6"
-        height="10.4"
-        rx="1.6"
+      <path
+        d="M9.4 2.6h4v4M13.4 2.6 8.2 7.8"
         fill="none"
         stroke="currentColor"
         strokeWidth="1.2"
+        strokeLinecap="round"
+        strokeLinejoin="round"
       />
-      <path d="M6 6 8.7 8 6 10z" fill="none" stroke="currentColor" strokeWidth="1.2" strokeLinejoin="round" />
+      <path
+        d="M12.6 9.6v3.2a1.2 1.2 0 0 1-1.2 1.2H3.6a1.2 1.2 0 0 1-1.2-1.2V6.6a1.2 1.2 0 0 1 1.2-1.2h3.2"
+        fill="none"
+        stroke="currentColor"
+        strokeWidth="1.2"
+        strokeLinecap="round"
+        strokeLinejoin="round"
+      />
+    </svg>
+  )
+}
+
+/** 发送到 CLI 执行：与便签页顶部那组「执行」共用同一个三角，两处只有一份图形 */
+export function IconRun(): JSX.Element {
+  return (
+    <svg viewBox="0 0 16 16" width="14" height="14" aria-hidden="true" focusable="false"
+      fill="none" stroke="currentColor" strokeWidth="1.2">
+      <path d="M5 3.2l7 4.8-7 4.8z" />
     </svg>
   )
 }
@@ -152,19 +167,35 @@ export function NoteItem({ note, leading, trailing, onSave, onRemove, onExecute,
     setContent(note.content)
   }, [note.title, note.content, editing])
 
-  // 文件/网址类便签的正文就是路径，改了等于换一个目标，只能删了重加
-  const editableBody = note.kind === 'text'
+  // 文件/网址类便签的正文就是路径，改了等于换一个目标，只能删了重加；备注与文本一样是可编辑正文
+  const editableBody = note.kind === 'text' || note.kind === 'remark'
 
   // 点正文进编辑态时光标直接落到内容框；点编辑图标或新建仍从标题开始
   const titleRef = useRef<HTMLInputElement>(null)
   const bodyRef = useRef<HTMLTextAreaElement>(null)
   const focusBody = useRef(false)
+  // 点正文进编辑时把光标放到内容末尾：先追加换行，再等 content 落定后定位（受控 textarea 不能只改 DOM）
+  const caretToEnd = useRef(false)
   useEffect(() => {
     if (!editing) return
-    if (focusBody.current) bodyRef.current?.focus()
-    else titleRef.current?.focus()
+    if (focusBody.current) {
+      caretToEnd.current = true
+      setContent((c) => (c && !c.endsWith('\n') ? `${c}\n` : c))
+      bodyRef.current?.focus()
+    } else {
+      titleRef.current?.focus()
+    }
     focusBody.current = false
   }, [editing])
+  useEffect(() => {
+    if (!caretToEnd.current) return
+    const el = bodyRef.current
+    if (!el) return
+    el.focus()
+    const end = el.value.length
+    el.setSelectionRange(end, end)
+    caretToEnd.current = false
+  }, [editing, content])
 
   const saving = useRef(false)
   const [busy, setBusy] = useState(false)
@@ -258,7 +289,7 @@ export function NoteItem({ note, leading, trailing, onSave, onRemove, onExecute,
             </>
           ) : (
             <>
-              {onExecute ? (
+              {onExecute && note.kind !== 'remark' ? (
                 <button
                   type="button"
                   className="note-act"
@@ -270,6 +301,18 @@ export function NoteItem({ note, leading, trailing, onSave, onRemove, onExecute,
               ) : null}
               <button type="button" className="note-act" onClick={copyContent} title="复制这条便签的内容">
                 <IconCopy />
+              </button>
+              <button
+                type="button"
+                className="note-act"
+                onClick={() => {
+                  // 独立便签窗口只吃正文：带过去当草稿，保存就是一条新便签
+                  void window.clichilds.openNoteWindow({ text: note.content })
+                    .catch((error: unknown) => toast(ipcErrorText(error)))
+                }}
+                title="以独立窗口打开这条便签的内容"
+              >
+                <IconPopout />
               </button>
               <button
                 type="button"
@@ -329,7 +372,7 @@ export function NoteItem({ note, leading, trailing, onSave, onRemove, onExecute,
           )}
         </div>
       ) : open ? (
-        note.kind === 'text' ? (
+        note.kind === 'text' || note.kind === 'remark' ? (
           <pre className="note-body" role="button" tabIndex={0} title="点击编辑正文"
             onClick={() => {
               if (!window.getSelection()?.isCollapsed) return
@@ -347,6 +390,8 @@ export function NoteItem({ note, leading, trailing, onSave, onRemove, onExecute,
         )
       ) : null}
 
+      {note.kind === 'remark' && (open || editing) ? <NoteRemarkLink note={note} /> : null}
+
       {confirmRemove ? (
         <ConfirmDialog
           title="删除便签"
@@ -359,6 +404,39 @@ export function NoteItem({ note, leading, trailing, onSave, onRemove, onExecute,
         >
           将删除「{noteTitle(note)}」这条便签，不可撤销。
         </ConfirmDialog>
+      ) : null}
+    </div>
+  )
+}
+
+/**
+ * 备注便签关联的产出文档：一行展示产物名，点开用系统程序打开（网址走浏览器），
+ * 文件类再给一个「在资源管理器中定位」。路径都由主进程按便签 id 取，渲染层不自拼。
+ */
+function NoteRemarkLink({ note }: { note: Note }): JSX.Element | null {
+  if (note.kind !== 'remark' || !note.remark) return null
+  const target = note.remark
+  const isUrl = target.media === 'url' || /^https?:\/\//i.test(target.path)
+  const open = (reveal: boolean): void => {
+    if (isUrl) {
+      void window.clichilds.externalOpen(target.path).catch((error: unknown) => toast(ipcErrorText(error)))
+      return
+    }
+    void window.clichilds
+      .notesOpenFile({ noteId: note.id, reveal })
+      .catch((error: unknown) => toast(ipcErrorText(error)))
+  }
+  return (
+    <div className="note-remark-link">
+      <span className="note-remark-tag">{isUrl ? '关联网址' : '关联产出'}</span>
+      <button type="button" className="note-remark-target" title={target.path} onClick={() => open(false)}>
+        {target.label}
+      </button>
+      <span className="spacer" />
+      {!isUrl ? (
+        <button type="button" onClick={() => open(true)} title="在资源管理器中定位该文件">
+          定位文件
+        </button>
       ) : null}
     </div>
   )

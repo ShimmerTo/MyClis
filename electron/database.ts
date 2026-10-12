@@ -12,7 +12,7 @@ import { createDatabaseRunner } from './database-runner'
 import { resolveSshScope } from './ssh'
 import { errorInfo, fail } from '../packages/database/src/errors'
 
-export function registerDatabase(getWin: () => BrowserWindow | null, ssh: SshService, getWorkDirs: () => string[], onSkillChange: () => Promise<void>) {
+export function registerDatabase(getWin: () => BrowserWindow | null, ssh: SshService, getWorkDirs: () => string[]) {
   const service = createDatabaseService({
     dataDir: getDataDirectory(), run: createDatabaseRunner(ssh), secrets: {
       encrypt: value => { if (!safeStorage.isEncryptionAvailable()) fail('SECRET_UNAVAILABLE'); return safeStorage.encryptString(value).toString('base64') },
@@ -64,9 +64,7 @@ export function registerDatabase(getWin: () => BrowserWindow | null, ssh: SshSer
       const sshId = update.action.profile.sshConnectionId
       if (!snapshot.config.connections.some(p => p.id === sshId)) fail('NOT_FOUND')
     }
-    const snapshot = await service.updateConfig(update)
-    if (update.action.type === 'setSkillEnabled') await onSkillChange()
-    return snapshot
+    return await service.updateConfig(update)
   })
   handle(CH.databaseTest, (id: string) => service.testConnection(id))
   handle(CH.databaseTables, (input: Parameters<DbControlApi['listTables']>[0]) => service.listTables(input))
@@ -89,7 +87,6 @@ export function registerDatabase(getWin: () => BrowserWindow | null, ssh: SshSer
   }
   return {
     service,
-    async skillEnabled(): Promise<boolean> { const snapshot = await service.getSnapshot(); return snapshot.config.skillEnabled && !snapshot.error },
     createMainEnv(sessionId: string, workDir: string, label: string) {
       const scope = resolveSshScope(workDir)
       const { token } = service.createSession({ sessionId, scopeId: scope.scopeId, scopeLabel: scope.label, label })

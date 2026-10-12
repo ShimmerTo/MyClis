@@ -1,4 +1,4 @@
-import { openSync, closeSync, readSync, statSync } from 'fs'
+import { open, stat } from 'node:fs/promises'
 import type { TokenUsage } from '../../shared/types'
 import type { CliAdapter, UsageSample } from '../cli/types'
 import { locateSessionFile } from '../sessions/sessionFiles'
@@ -15,30 +15,47 @@ export class UsageWatcher {
   private locatingAt = 0
   private model?: string
 
+  /** 一轮跟随没跑完就别再叠一轮：定位与读尾都是异步的，重叠会把 offset 与 carry 搅乱 */
+  private ticking = false
+
   constructor(
     private adapter: CliAdapter,
     private nativeSessionId: string,
+    /** 该会话 CLI 的家目录：发行版里的 transcript 不在 Windows 家目录下 */
+    private home: string,
     private onUsage: (usage: TokenUsage, model?: string) => void
   ) {
-    this.timer = setInterval(() => this.tick(), 750)
-    this.tick()
+    // 跟随每 750ms 一轮，且挂载在可能有多个会话的进程里：同步 IO 会把主进程按住，
+    // 所以整条链路（定位、stat、读尾）都走异步，一轮没落完地就不开下一轮
+    this.timer = setInterval(() => void this.tick().catch(() => undefined), 750)
+    void this.tick().catch(() => undefined)
   }
 
   stop(): void {
     clearInterval(this.timer)
   }
 
-  private tick(): void {
+  private async tick(): Promise<void> {
+    if (this.ticking) return
+    this.ticking = true
+    try {
+      await this.tickOnce()
+    } finally {
+      this.ticking = false
+    }
+  }
+
+  private async tickOnce(): Promise<void> {
     if (!this.adapter.parseUsage) return
     if (!this.file) {
       if (Date.now() - this.locatingAt < 1800) return
       this.locatingAt = Date.now()
-      this.file = locateSessionFile(this.adapter, this.nativeSessionId)?.file ?? ''
+      this.file = (await locateSessionFile(this.adapter, this.nativeSessionId, this.home))?.file ?? ''
       if (!this.file) return
     }
     let size = 0
     try {
-      size = statSync(this.file).size
+      size = (await stat(this.file)).size
     } catch {
       this.file = ''
       return
@@ -52,16 +69,17 @@ export class UsageWatcher {
     if (size === this.offset) return
     const take = Math.min(size - this.offset, 1024 * 1024)
     const buf = Buffer.alloc(take)
-    let fd = -1
     try {
-      fd = openSync(this.file, 'r')
-      const read = readSync(fd, buf, 0, take, this.offset)
-      this.offset += read
-      this.consume(buf.subarray(0, read))
+      const handle = await open(this.file, 'r')
+      try {
+        const { bytesRead } = await handle.read(buf, 0, take, this.offset)
+        this.offset += bytesRead
+        this.consume(buf.subarray(0, bytesRead))
+      } finally {
+        await handle.close()
+      }
     } catch {
       // 下一轮继续；usage 展示不能影响 PTY。
-    } finally {
-      if (fd >= 0) closeSync(fd)
     }
   }
 

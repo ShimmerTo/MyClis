@@ -3,7 +3,7 @@ import type { PointerEvent as ReactPointerEvent } from 'react'
 import { createPortal } from 'react-dom'
 import type { Note } from '@shared/types'
 import { useNotes, useSettings } from '../store'
-import { buildNotesCopyText, dirBase, ipcErrorText, notesForDir, notesShowDone, rememberNotesShowDone } from '../notes'
+import { buildNotesCopyText, dirBase, ipcErrorText, notesForDir, useNotesShowDone } from '../notes'
 import { useNoteIntake } from '../noteIntake'
 import { focusTerminal } from '../terminalPool'
 import { ConfirmDialog } from './ConfirmDialog'
@@ -86,18 +86,12 @@ function rememberRect(rect: PanelRect): void {
   }
 }
 
+/** 状态栏便签入口的图标：与左侧菜单「便签」同一形状（折角纸页），缩到 16 网格细线 */
 function NoteIcon(): JSX.Element {
   return (
-    <svg viewBox="0 0 16 16" width="13" height="13" aria-hidden="true" focusable="false">
-      <path
-        d="M3.5 2.5h6.6l2.4 2.4v8.6H3.5z"
-        fill="none"
-        stroke="currentColor"
-        strokeWidth="1.2"
-        strokeLinejoin="round"
-      />
-      <path d="M10 2.6v2.6h2.5" fill="none" stroke="currentColor" strokeWidth="1.2" strokeLinejoin="round" />
-      <path d="M5.6 8.4h4.8M5.6 10.8h3.4" fill="none" stroke="currentColor" strokeWidth="1.2" strokeLinecap="round" />
+    <svg viewBox="0 0 16 16" width="13" height="13" fill="none" stroke="currentColor" strokeWidth="1.1" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true" focusable="false">
+      <path d="M10.7 2.2H3.9a1.4 1.4 0 0 0-1.4 1.4v9.4a1.4 1.4 0 0 0 1.4 1.4h7.3l3.4-3.4V3.6a1.4 1.4 0 0 0-1.4-1.4z" />
+      <path d="M10.6 14.2v-2.8a1.4 1.4 0 0 1 1.4-1.4h2.6" />
     </svg>
   )
 }
@@ -173,7 +167,7 @@ function NotesPanel({
   const [confirmClear, setConfirmClear] = useState(false)
   const [freshId, setFreshId] = useState('')
   const [rect, setRect] = useState<PanelRect>(panelRect)
-  const [showDone, setShowDone] = useState(notesShowDone)
+  const [showDone, setShowDone] = useNotesShowDone()
   const panel = useRef<HTMLDivElement>(null)
   const intake = useNoteIntake(workDir)
   const { cfg } = useSettings()
@@ -306,10 +300,7 @@ function NotesPanel({
           <input
             type="checkbox"
             checked={showDone}
-            onChange={(e) => {
-              setShowDone(e.target.checked)
-              rememberNotesShowDone(e.target.checked)
-            }}
+            onChange={(e) => setShowDone(e.target.checked)}
           />
           显示已完成
         </label>

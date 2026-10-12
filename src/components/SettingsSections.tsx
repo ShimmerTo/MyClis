@@ -3,6 +3,15 @@ import { createPortal } from 'react-dom'
 import type { ReactNode } from 'react'
 import type { CliConfig, CliId, CliModelLists, CliStatus } from '@shared/types'
 import { autoAlias, permissionLabelOf } from '@shared/profile'
+import { ConfirmDialog } from './ConfirmDialog'
+import { IconChanges } from './ChangesDrawer'
+import { toast } from './ToastHost'
+import { DirSshModal, DirDbModal } from './DirAccessModal'
+import { dirKey, sameDir } from '../notes'
+import { updateRailOpenDirs } from '../railState'
+import { useSshScope, useSshStore } from '../ssh/store'
+import { useDatabase } from '../database/store'
+import type { View } from './AppShell'
 
 export function Section(props: {
   title: string
@@ -62,6 +71,8 @@ export function CliConfigListEditor(props: {
   const firstCli = installed[0]
   const [tests, setTests] = useState<Record<string, TestState>>({})
   const [toast, setToast] = useState<TestToast | null>(null)
+  /** 待确认删除的档案：档案被主 CLI / 各命令引用着，删了会影响下次启动 */
+  const [pendingRemove, setPendingRemove] = useState<CliConfig | null>(null)
   const toastTimer = useRef<number | undefined>(undefined)
 
   useEffect(() => () => window.clearTimeout(toastTimer.current), [])
@@ -107,11 +118,14 @@ export function CliConfigListEditor(props: {
   const listIds = [...new Set(items.map((item) => item.cli))].filter(
     (id) => (cliModels[id] ?? []).length > 0
   )
+  const pendingLabel = pendingRemove
+    ? `${pendingRemove.alias?.trim() || clis.find((cli) => cli.id === pendingRemove.cli)?.label || pendingRemove.cli}${pendingRemove.model ? ` · ${pendingRemove.model}` : ''}`
+    : ''
 
   return (
     <Section
       title="CLI 设置"
-      hint="可添加多个 CLI、模型与权限组合；别名留空 = CLI名-模型名-权限名；▶ = 用该行的模型实跑一次测试"
+      hint="别名留空 = CLI名-模型名-权限名；▶ = 用该行的模型实跑一次测试"
       action={
         <button
           className="add"
@@ -210,7 +224,6 @@ export function CliConfigListEditor(props: {
               }}
             />
             <label className="permission-cell">
-              <span className="cell-label">运行权限</span>
               <select
                 className={permission?.dangerous ? 'danger-select' : ''}
                 value={permission?.id ?? 'default'}
@@ -224,9 +237,6 @@ export function CliConfigListEditor(props: {
                 ))}
               </select>
             </label>
-            <span className="permission-hint" title={permission?.description}>
-              {permission?.description}
-            </span>
             <span className="cli-row-actions">
               <button
                 className={`cli-test ${test?.running ? 'running' : test?.ok ? 'ok' : ''}`}
@@ -239,8 +249,8 @@ export function CliConfigListEditor(props: {
               </button>
               <button
                 className="danger"
-                onClick={() => props.onChange(items.filter((entry) => entry.id !== item.id))}
-                title="删除"
+                onClick={() => setPendingRemove(item)}
+                title="删除这个 CLI 档案"
               >
                 ✕
               </button>
@@ -255,6 +265,19 @@ export function CliConfigListEditor(props: {
           ))}
         </datalist>
       ))}
+      {pendingRemove ? (
+        <ConfirmDialog
+          title="删除 CLI 档案"
+          confirmText="删除"
+          onCancel={() => setPendingRemove(null)}
+          onConfirm={() => {
+            props.onChange(items.filter((entry) => entry.id !== pendingRemove.id))
+            setPendingRemove(null)
+          }}
+        >
+          将删除档案 <b>{pendingLabel}</b>。启动页与命令里用到它的地方会回落到其它档案；已产生的历史会话不受影响。
+        </ConfirmDialog>
+      ) : null}
     </Section>
   )
 }
@@ -289,7 +312,7 @@ export function CliModelsEditor(props: {
   return (
     <Section
       title="可用模型"
-      hint="手工维护，每行一个；CLI 设置里的模型输入用它做候选，仍可直接手输"
+      hint="每行一个，CLI 设置里的模型输入用它做候选；某类清空后会回到内置默认清单"
     >
       <div className="cli-grid">
         {clis.map((cli) => (
@@ -317,16 +340,230 @@ export function CliModelsEditor(props: {
   )
 }
 
+/** 目录卡片上的改动数重查间隔：git status 不便宜，目录多时不该比这更频繁 */
+const DIR_CHANGES_POLL_MS = 30_000
+/** 停手多久才去查改动数：输入过程中每敲一个字符都跑一次 git status 太浪费 */
+const DIR_CHANGES_DEBOUNCE_MS = 400
+
+/** 卡片标题只显示最后一段，完整路径放在副标题里 */
+function dirName(p: string): string {
+  return p.replace(/[\\/]+$/, '').split(/[\\/]/).pop() || ''
+}
+
+function IconFolderOpen(): JSX.Element {
+  return (
+    <svg width="14" height="14" viewBox="0 0 16 16" fill="none" stroke="currentColor" strokeWidth="1.3" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">
+      <path d="M1.5 13.5h13a1 1 0 0 0 1-1V5.5a1 1 0 0 0-1-1h-6.2l-1.6-1.6A1 1 0 0 0 6 2.5H2.5a1 1 0 0 0-1 1v9a1 1 0 0 0 1 1Z" />
+    </svg>
+  )
+}
+
+function IconTerminal(): JSX.Element {
+  return (
+    <svg width="14" height="14" viewBox="0 0 16 16" fill="none" stroke="currentColor" strokeWidth="1.3" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">
+      <rect x="1.5" y="2.5" width="13" height="11" rx="1.5" />
+      <path d="m4.5 6 2.5 2-2.5 2M9 10h3" />
+    </svg>
+  )
+}
+
+function IconSshMini(): JSX.Element {
+  return (
+    <svg viewBox="0 0 16 16" width="13" height="13" fill="none" stroke="currentColor" strokeWidth="1.2" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">
+      <rect x="1.5" y="2.8" width="13" height="4.5" rx="1.2" />
+      <rect x="1.5" y="9.5" width="13" height="4.5" rx="1.2" />
+      <path d="M4.3 5h.01M4.3 11.7h.01" />
+    </svg>
+  )
+}
+
+function IconDbMini(): JSX.Element {
+  return (
+    <svg viewBox="0 0 16 16" width="13" height="13" fill="none" stroke="currentColor" strokeWidth="1.2" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">
+      <ellipse cx="8" cy="3.5" rx="5.5" ry="2" />
+      <path d="M2.5 3.5v9a5.5 2 0 0 0 11 0v-9" />
+      <path d="M2.5 8a5.5 2 0 0 0 11 0" />
+    </svg>
+  )
+}
+
+function WorkDirCard(props: {
+  dir: string
+  index: number
+  editing: boolean
+  count: number
+  onStartEdit: () => void
+  onDoneEdit: () => void
+  onPick: () => void
+  onChangeText: (text: string) => void
+  onRemove: () => void
+  onOpenChanges?: (dir: string) => void
+  onOpenDir: (dir: string) => void
+  onOpenTerminal?: (dir: string) => void
+  onOpenSsh: (dir: string) => void
+  onOpenDb: (dir: string) => void
+}): JSX.Element {
+  const { scope: sshScope } = useSshScope(props.dir.trim())
+  const sshStore = useSshStore()
+  const sshAccess = sshStore.snapshot?.config.scopes.find((item) => item.scopeId === sshScope?.scopeId)
+  const sshCount = sshAccess?.connectionIds.length ?? 0
+
+  const dbStore = useDatabase()
+  const [dbScope, setDbScope] = useState<{ scopeId: string; label: string } | null>(null)
+  useEffect(() => {
+    let alive = true
+    if (!props.dir.trim()) {
+      setDbScope(null)
+      return
+    }
+    void window.clichilds
+      .databaseResolveScope(props.dir.trim())
+      .then((res) => {
+        if (alive) setDbScope(res)
+      })
+      .catch(() => {
+        if (alive) setDbScope(null)
+      })
+    return () => {
+      alive = false
+    }
+  }, [props.dir])
+  const dbAccess = dbStore.snapshot?.config.scopes.find((item) => item.scopeId === dbScope?.scopeId)
+  const dbCount = dbAccess?.connectionIds.length ?? 0
+
+  return (
+    <div className={`dir-card${props.editing ? ' editing' : ''}`}>
+      {props.editing ? (
+        <div className="dir-card-edit-row">
+          <input
+            className="dir"
+            value={props.dir}
+            autoFocus
+            placeholder="如 D:\work\my-project"
+            onChange={(e) => props.onChangeText(e.target.value)}
+          />
+          <div className="dir-card-actions">
+            <button type="button" onClick={props.onPick}>浏览</button>
+            <button type="button" className="danger" onClick={props.onRemove} title="从清单里移除这个目录">
+              ✕
+            </button>
+            <span className="spacer" />
+            <button type="button" className="primary" onClick={props.onDoneEdit}>完成</button>
+          </div>
+        </div>
+      ) : (
+        <div className="dir-card-body">
+          <div className="dir-card-info" onClick={props.onStartEdit} title="点击修改路径">
+            <span className="dir-card-name">{dirName(props.dir) || '未命名目录'}</span>
+            <span className="dir-card-path">{props.dir || '点击填写目录路径'}</span>
+          </div>
+
+          <div className="dir-card-tools">
+            {/* 1. 固定显示 Git 图标 */}
+            <button
+              type="button"
+              className={`dir-tool-btn dir-git-btn${props.count > 0 ? ' has-changes' : ''}`}
+              title={props.count > 0 ? `${props.count} 个文件有改动，点击查看变更内容` : '当前暂无未提交改动，点击打开变更面板'}
+              aria-label={props.count > 0 ? `${props.count} 个文件有改动，查看变更` : '查看变更面板'}
+              onClick={() => props.onOpenChanges?.(props.dir.trim())}
+            >
+              <IconChanges />
+              {props.count > 0 && <span className="dir-git-count">{props.count}</span>}
+            </button>
+
+            {/* 2. 打开目录按钮 */}
+            <button
+              type="button"
+              className="dir-tool-btn"
+              title="在系统资源管理器中打开该目录"
+              aria-label="在系统资源管理器中打开该目录"
+              onClick={() => props.onOpenDir(props.dir.trim())}
+            >
+              <IconFolderOpen />
+            </button>
+
+            {/* 3. 打开终端按钮 */}
+            <button
+              type="button"
+              className="dir-tool-btn"
+              title="在此目录下打开 PowerShell 终端"
+              aria-label="在此目录下打开 PowerShell 终端"
+              onClick={() => props.onOpenTerminal?.(props.dir.trim())}
+            >
+              <IconTerminal />
+            </button>
+
+            {/* 4. 关联 SSH 按钮 */}
+            <button
+              type="button"
+              className={`dir-tool-btn dir-link-btn${sshCount > 0 ? ' is-linked' : ''}`}
+              title={`关联 SSH 服务器（已关联 ${sshCount} 台，点击选择）`}
+              aria-label="关联 SSH 服务器"
+              onClick={() => props.onOpenSsh(props.dir.trim())}
+            >
+              <IconSshMini />
+              <span>SSH{sshCount > 0 ? ` · ${sshCount}` : ''}</span>
+            </button>
+
+            {/* 4. 关联 DB 按钮 */}
+            <button
+              type="button"
+              className={`dir-tool-btn dir-link-btn${dbCount > 0 ? ' is-linked' : ''}`}
+              title={`关联 Database 数据库（已关联 ${dbCount} 个，点击选择）`}
+              aria-label="关联 Database 数据库"
+              onClick={() => props.onOpenDb(props.dir.trim())}
+            >
+              <IconDbMini />
+              <span>DB{dbCount > 0 ? ` · ${dbCount}` : ''}</span>
+            </button>
+
+            {/* 编辑与删除按钮 */}
+            <button
+              type="button"
+              className="dir-tool-btn dir-edit-btn"
+              title="修改路径"
+              onClick={props.onStartEdit}
+            >
+              编辑
+            </button>
+            <button
+              type="button"
+              className="dir-tool-btn dir-remove-btn danger"
+              title="从清单里移除这个目录"
+              onClick={props.onRemove}
+            >
+              ✕
+            </button>
+          </div>
+        </div>
+      )}
+    </div>
+  )
+}
+
 /**
- * 工作目录列表编辑器。
- * 刚点「添加目录」时那一行是空的，而配置校验不接受空目录，
- * 所以空行只存在于本地草稿，提交给配置的永远是去空后的列表。
+ * 工作目录编辑器：一张通栏卡片一个目录。
+ * 块内固定显示 Git 图标（改动数与入口）、打开目录按钮、关联 SSH 按钮与关联 DB 按钮。
  */
 export function WorkDirsEditor(props: {
   dirs: string[]
   onChange: (dirs: string[]) => void
+  /** 点 Git 图标：在本页打开该目录的 git 变更页 */
+  onOpenChanges?: (dir: string) => void
+  onNav?: (view: View) => void
+  onOpenTerminal?: (dir: string) => void
 }): JSX.Element {
   const [rows, setRows] = useState<string[]>(props.dirs)
+  /** 正在编辑的卡片下标；null = 全部收起为只读卡片 */
+  const [editing, setEditing] = useState<number | null>(null)
+  /** 各目录的改动文件数；查不到的按 0 处理（不是 git 仓库也算 0） */
+  const [counts, setCounts] = useState<Record<string, number>>({})
+  /** 待确认移除的目录：移除后这个目录下的便签分组、会话筛选都会跟着变 */
+  const [pendingRemove, setPendingRemove] = useState<string | null>(null)
+  const [sshTarget, setSshTarget] = useState<string | null>(null)
+  const [dbTarget, setDbTarget] = useState<string | null>(null)
+
+  const watched = rows.map((d) => d.trim()).filter(Boolean).join('\n')
   useEffect(() => {
     setRows((current) => {
       const mine = current.map((d) => d.trim()).filter(Boolean)
@@ -335,46 +572,140 @@ export function WorkDirsEditor(props: {
       return same ? current : props.dirs
     })
   }, [props.dirs])
+
+  useEffect(() => {
+    if (!watched) {
+      setCounts({})
+      return
+    }
+    const list = watched.split('\n')
+    let alive = true
+    let poll: number | undefined
+    const run = (): void => {
+      void Promise.all(
+        list.map((dir) =>
+          window.clichilds
+            .gitChangesList(dir)
+            .then((files) => [dir, files.length] as const)
+            .catch(() => [dir, 0] as const)
+        )
+      ).then((pairs) => {
+        if (alive) setCounts(Object.fromEntries(pairs))
+      })
+    }
+    const kick = window.setTimeout(() => {
+      if (!alive) return
+      run()
+      poll = window.setInterval(run, DIR_CHANGES_POLL_MS)
+    }, DIR_CHANGES_DEBOUNCE_MS)
+    return () => {
+      alive = false
+      window.clearTimeout(kick)
+      if (poll !== undefined) window.clearInterval(poll)
+    }
+  }, [watched])
+
   const commit = (next: string[]): void => {
     setRows(next)
     props.onChange(next.map((d) => d.trim()).filter(Boolean))
   }
+  const pickInto = async (i: number): Promise<void> => {
+    const picked = await window.clichilds.dirPick()
+    if (!picked) return
+    const next = [...rows]
+    next[i] = picked
+    commit(next)
+  }
+
+  const handleOpenDir = (dir: string): void => {
+    if (!dir) {
+      toast('目录路径为空')
+      return
+    }
+    void window.clichilds.dirOpen(dir).catch((err: unknown) => {
+      toast(err instanceof Error ? err.message : '打开目录失败')
+    })
+  }
+
   return (
     <Section
       title="工作目录"
-      hint="可留空，启动时再选择"
-      action={<button className="add" onClick={() => commit([...rows, ''])}>+ 添加目录</button>}
+      hint="主终端与子任务使用的工作目录清单；每个目录可查看 Git 变更、打开目录、关联 SSH 服务器与数据库连接"
+      action={
+        <button
+          className="add"
+          onClick={async () => {
+            const picked = await window.clichilds.dirPick()
+            if (!picked) return
+            if (rows.some((r) => sameDir(r, picked))) {
+              toast('该工作目录已在列表中')
+              return
+            }
+            updateRailOpenDirs((old) => new Set([...old, dirKey(picked)]))
+            commit([...rows, picked])
+          }}
+        >
+          + 添加目录
+        </button>
+      }
     >
-      {rows.map((d, i) => (
-        <div className="row" key={i}>
-          <span className="idx">{i + 1}</span>
-          <input
-            className="dir"
-            value={d}
-            placeholder="如 D:\work\my-project"
-            onChange={(e) => {
-              const next = [...rows]
-              next[i] = e.target.value
-              commit(next)
-            }}
-          />
-          <button
-            onClick={async () => {
-              const picked = await window.clichilds.dirPick()
-              if (picked) {
+      {rows.length === 0 && <div className="empty">还没有工作目录 —— 点右上角「添加目录」挑一个。</div>}
+      <div className="dir-list">
+        {rows.map((d, i) => {
+          const count = counts[d.trim()] ?? 0
+          return (
+            <WorkDirCard
+              key={`${d}-${i}`}
+              dir={d}
+              index={i}
+              editing={editing === i}
+              count={count}
+              onStartEdit={() => setEditing(i)}
+              onDoneEdit={() => setEditing(null)}
+              onPick={() => void pickInto(i)}
+              onChangeText={(text) => {
                 const next = [...rows]
-                next[i] = picked
+                next[i] = text
                 commit(next)
-              }
-            }}
-          >
-            浏览
-          </button>
-          <button className="danger" onClick={() => commit(rows.filter((_, j) => j !== i))}>
-            ✕
-          </button>
-        </div>
-      ))}
+              }}
+              onRemove={() => setPendingRemove(d)}
+              onOpenChanges={props.onOpenChanges}
+              onOpenDir={handleOpenDir}
+              onOpenTerminal={props.onOpenTerminal}
+              onOpenSsh={(dir) => setSshTarget(dir)}
+              onOpenDb={(dir) => setDbTarget(dir)}
+            />
+          )
+        })}
+      </div>
+      {pendingRemove ? (
+        <ConfirmDialog
+          title="移除工作目录"
+          confirmText="移除"
+          onCancel={() => setPendingRemove(null)}
+          onConfirm={() => {
+            commit(rows.filter((row) => row !== pendingRemove))
+            setEditing(null)
+            setPendingRemove(null)
+          }}
+        >
+          将把 <b>{pendingRemove || '（未填写的目录）'}</b> 从工作目录清单里移除，启动页不能再选它（磁盘上的文件不受影响）。
+        </ConfirmDialog>
+      ) : null}
+      {sshTarget && (
+        <DirSshModal
+          workDir={sshTarget}
+          onClose={() => setSshTarget(null)}
+          onNavigateToSsh={() => props.onNav?.('ssh')}
+        />
+      )}
+      {dbTarget && (
+        <DirDbModal
+          workDir={dbTarget}
+          onClose={() => setDbTarget(null)}
+          onNavigateToDb={() => props.onNav?.('database')}
+        />
+      )}
     </Section>
   )
 }

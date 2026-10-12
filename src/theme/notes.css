@@ -1,24 +1,33 @@
-select.note-status {
+select.note-status,
+.note-item select.note-status {
   flex: 0 0 auto;
-  height: 20px;
-  padding: 0 3px;
+  height: 22px;
+  padding: 0 4px;
   border: 0;
   box-shadow: none;
   background: transparent;
   color: var(--text-dim);
-  font-size: 10px;
-  line-height: 15px;
+  font-size: 12px;
+  line-height: 20px;
   cursor: pointer;
 }
-select.note-status:hover { background: var(--bg-hover); }
-select.note-status:focus { border: 0; box-shadow: none; }
-select.note-status:focus-visible { outline: 1px solid var(--accent); }
-select.note-status:disabled { opacity: .5; cursor: default; }
-.note-status option { background: var(--bg-panel); color: var(--text); }
+select.note-status:hover,
+.note-item select.note-status:hover { background: transparent; color: var(--text); }
+select.note-status:focus,
+.note-item select.note-status:focus { border: 0; box-shadow: none; }
+/* 切状态时不画焦点框：下拉开了又合、边框跟着亮一下，这一行是高频操作受不了闪烁 */
+select.note-status:focus-visible,
+.note-item select.note-status:focus-visible { outline: none; }
+select.note-status:disabled,
+.note-item select.note-status:disabled { opacity: .5; cursor: default; }
+.note-status option { background: var(--bg-panel); color: var(--text); font-size: 12px; padding: 4px 8px; }
 .note-status.doing { color: var(--note-doing); }
 .note-status.testing, .note-item.status-testing .note-title, .note-item.status-testing .note-body { color: var(--warn); }
 .note-status.done { color: var(--note-done); }
 .notes-group-head .spacer, .notes-toolbar .spacer { flex: 1; }
+/* 行尾这一组（条数 + 状态筛选 + 四个图标）抱成一团再贴右：
+   表头挤到换行时，散着的元素会掉到第二行的行首，整组有了 margin-left:auto 才永远贴着右边 */
+.notes-group-tail { display: inline-flex; align-items: center; gap: 8px; flex: 0 0 auto; margin-left: auto; }
 .notes-group { padding: 14px 18px 16px; border-radius: 12px; box-shadow: var(--shadow); }
 .notes-group-head { flex-wrap: wrap; padding: 0 0 10px; margin-bottom: 6px; background: transparent; }
 .notes-group-head h2 { font-size: 14px; font-weight: 650; }
@@ -27,15 +36,128 @@ select.note-status:disabled { opacity: .5; cursor: default; }
 .note-body[role='button']:focus-visible { outline: 1px solid var(--accent); }
 .notes-group-actions { display: inline-flex; align-items: center; gap: 5px; flex-shrink: 0; margin-left: auto; }
 .notes-group-path { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
-.notes-group.dragging { border-color: var(--accent); outline: 1px solid var(--accent); }
-.notes-group:focus-visible { outline: 1px solid var(--accent); }
+.notes-group.dragging { outline: 1px solid var(--accent); }
+.notes-group:focus-visible { outline: none; }
+/* 目录分组的拖动排序：把手叠一行同位。
+   高度不写死——行内还有状态筛选、图标组这些兄弟（状态按钮带边框时实际高度就比对得过的 22px 高一档），
+   写死 22px 时，只要这一行里有更高的成员，把手整体就偏出目录名那条中线；
+   交给 flex 拉伸，字形永远落在行的正中。
+   底色/边框（含悬停）一律摘掉：global button 那条 `button:hover:not(:disabled)` 定位比类选择器高，
+   不在这里用同样带伪类的写法压住，鼠标按上去就会冒出一个灰块。 */
+.notes-group-drag,
+button.notes-group-drag {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 14px;
+  flex-shrink: 0;
+  padding: 0;
+  align-self: stretch;
+  height: auto;
+  border: 0;
+  box-shadow: none;
+  background: transparent;
+  color: var(--text-dim);
+  cursor: grab;
+}
+.notes-group-drag:hover:not(:disabled),
+button.notes-group-drag:hover:not(:disabled) {
+  background: transparent;
+  border-color: transparent;
+  color: var(--text);
+}
+/* 拖完顺序把手还留着焦点，全局焦点框会让整张卡（或条目）跟着描一圈强调色；排序的反馈交给下面的落位线 */
+.notes-group-drag:focus-visible,
+button.notes-group-drag:focus-visible {
+  outline: none;
+  box-shadow: none;
+  border-color: transparent;
+}
+.notes-group.dir-drop { box-shadow: 0 -2px var(--accent); }
 .notes-group-empty { padding: 10px; }
+/* 分组右上角的状态筛选按钮：点开是浮层复选框，曾是一排 chip，位置与交互都换了、筛选口径不变 */
+.notes-status-btn,
+button.notes-status-btn {
+  display: inline-flex;
+  align-items: center;
+  gap: 3px;
+  flex: 0 0 auto;
+  /* 同拖动把手：高度随行拉伸（不再写死 22px），底色与边框一律撤掉 ——
+     它只是行尾那枚「状态 3/4 ▾」的文字开关，不该自带一层盒子 */
+  align-self: stretch;
+  height: auto;
+  padding: 0 6px;
+  border: 0;
+  box-shadow: none;
+  border-radius: 0;
+  background: transparent;
+  color: var(--text-dim);
+  font-size: 11px;
+  white-space: nowrap;
+}
+.notes-status-btn:hover:not(:disabled),
+button.notes-status-btn:hover:not(:disabled) {
+  background: transparent;
+  border-color: transparent;
+  color: var(--text);
+}
+.notes-status-btn:focus-visible,
+button.notes-status-btn:focus-visible {
+  outline: none;
+  box-shadow: none;
+}
+/* 展开与否用颜色表达：边框撤了以后，高亮只能落在文字与箭头上 */
+.notes-status-btn[aria-expanded='true'] { color: var(--accent); }
+.notes-status-caret { font-size: 9px; line-height: 1; }
+.notes-status-menu { min-width: 132px; gap: 1px; }
+.notes-status-row {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  padding: 5px 9px;
+  border-radius: 4px;
+  font-size: 12px;
+  cursor: pointer;
+}
+.notes-status-row:hover { background: var(--bg-hover); }
+.notes-status-row input { flex: 0 0 auto; width: 13px; height: 13px; margin: 0; accent-color: var(--accent); cursor: pointer; }
+.notes-status-row.doing.on span { color: var(--note-doing); }
+.notes-status-row.testing.on span { color: var(--warn); }
+.notes-status-row.done.on span { color: var(--note-done); }
 .note-sort-row { display: flex; align-items: flex-start; flex: 0 0 auto; min-width: 0; }
 .note-sort-row > .note-item { flex: 1; min-width: 0; }
 .note-sort-row.drop-target { box-shadow: 0 -2px var(--accent); }
 .note-head input.note-select { flex: 0 0 auto; margin: 0; cursor: pointer; }
 .note-head input.note-select:disabled { cursor: default; }
-.note-drag { display: inline-flex; align-items: center; justify-content: center; width: 16px; height: 22px; border: 0; background: transparent; padding: 0; cursor: grab; color: var(--text-dim); flex-shrink: 0; }
+.note-drag,
+button.note-drag {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 16px;
+  height: 22px;
+  border: 0;
+  box-shadow: none;
+  background: transparent;
+  padding: 0;
+  cursor: grab;
+  color: var(--text-dim);
+  flex-shrink: 0;
+}
+/* 同分组把手：全局 `button:hover:not(:disabled)` 会给它糊一层底色与边框 */
+.note-drag:hover:not(:disabled),
+button.note-drag:hover:not(:disabled) {
+  background: transparent;
+  border-color: transparent;
+  color: var(--text);
+}
+/* 同 .notes-group-drag：拖动把手聚焦不描焦点框 */
+.note-drag:focus-visible,
+button.note-drag:focus-visible {
+  outline: none;
+  box-shadow: none;
+  border-color: transparent;
+}
 .note-execution { border: 0; background: transparent; color: var(--accent); font-size: 10px; max-width: 200px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; padding: 0 3px; }
 .notes-toast { top: 46px; bottom: auto; right: 16px; left: auto; transform: none; }
 .cli-management { display: flex; flex-wrap: wrap; gap: 6px; align-items: center; margin-top: 8px; font-size: 11px; }
@@ -43,7 +165,6 @@ select.note-status:disabled { opacity: .5; cursor: default; }
 button.cli-action { display: inline-flex; align-items: center; justify-content: center; min-width: 28px; height: 20px; padding: 0 3px; font-size: 11px; }
 .cli-action-spinner { display: inline-block; width: 12px; height: 12px; border: 1.5px solid currentColor; border-right-color: transparent; border-radius: 50%; animation: cli-action-spin .7s linear infinite; }
 @keyframes cli-action-spin { to { transform: rotate(360deg); } }
-.task-card.note-selected { outline: 1px solid var(--accent); }
 img.brand-mark { background: #17181a; object-fit: contain; }
 .url-preview { display: flex; flex-direction: column; height: 100%; min-height: 280px; width: 100%; }
 .url-preview iframe { flex: 1; width: 100%; min-height: 240px; border: 0; background: white; }

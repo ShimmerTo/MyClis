@@ -1,6 +1,7 @@
 import type { ChatEntry, TranscriptPage, TranscriptReq } from '../../shared/types'
+import { cachedFsHomes } from '../cli/env'
 import { getAdapter } from '../cli/registry'
-import { locateSessionFile, readChunk, safeIsDir } from './sessionFiles'
+import { locateSessionFile, readChunk } from './sessionFiles'
 
 /** 只读尾部：codex 的 rollout 有几十 MB，整读会卡住主进程 */
 const TAIL = 1_500_000
@@ -9,19 +10,26 @@ const MAX_CHARS = 8000
 /** 单行超过这个大小的一定是工具输出之类的巨型载荷，直接跳过 */
 const MAX_LINE = 200_000
 
-/** 读某条原生会话的对话正文（主 CLI 与子 CLI 走同一条路） */
-export function readTranscript(req: TranscriptReq): TranscriptPage {
+/**
+ * 读某条原生会话的对话正文（主 CLI 与子 CLI 走同一条路）。
+ * 异步：定位要递归枚举会话目录（Windows 家目录 + 每个发行版的 UNC 家目录），
+ * 同步写法等于把主进程按住一两秒 —— 点历史详情时整扇窗口是卡住的。
+ */
+export async function readTranscript(req: TranscriptReq): Promise<TranscriptPage> {
   const adapter = getAdapter(req.cli)
   if (!adapter) return { entries: [], truncated: false, totalBytes: 0, reason: 'dir-missing' }
-  if (!safeIsDir(adapter.sessionRoot())) {
-    return { entries: [], truncated: false, totalBytes: 0, reason: 'dir-missing' }
+  // 会话可能在 Windows 也可能在某个发行版的家目录里，逐个已解析出的家目录找
+  const homes = cachedFsHomes()
+  let found: Awaited<ReturnType<typeof locateSessionFile>>
+  for (const home of homes) {
+    found = await locateSessionFile(adapter, req.nativeSessionId, home)
+    if (found) break
   }
-  const found = locateSessionFile(adapter, req.nativeSessionId)
   if (!found) {
-    return { entries: [], truncated: false, totalBytes: 0, reason: 'file-missing', file: adapter.sessionRoot() }
+    return { entries: [], truncated: false, totalBytes: 0, reason: 'file-missing', file: adapter.sessionRoot(homes[0]) }
   }
   const offset = Math.max(0, found.bytes - TAIL)
-  const chunk = readChunk(found.file, offset, TAIL)
+  const chunk = await readChunk(found.file, offset, TAIL)
   const entries: ChatEntry[] = []
   for (const line of chunk.lines) {
     if (line.length > MAX_LINE || line.length < 2) continue

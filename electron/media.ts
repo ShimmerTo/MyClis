@@ -7,8 +7,24 @@ import { extname } from 'path'
  */
 export const IMAGES = new Set(['.png', '.jpg', '.jpeg', '.webp', '.gif'])
 
+/**
+ * 输出区能内联播放的视频容器：只列 Chromium 自带解码器能解的那些。
+ * 别把 .avi / .rmvb / .flv 之类的列进来 —— 它们会被当成可播放却放不出画面。
+ */
+export const VIDEOS = new Set(['.mp4', '.m4v', '.mov', '.webm', '.ogv', '.mkv'])
+
 export function isImagePath(file: string): boolean {
   return IMAGES.has(extname(file).toLowerCase())
+}
+
+/** 视频的 Content-Type：容器决定，编码不对由播放器自己报错 */
+export function videoMime(file: string): string {
+  const ext = extname(file).toLowerCase()
+  if (ext === '.webm') return 'video/webm'
+  if (ext === '.ogv') return 'video/ogg'
+  if (ext === '.mkv') return 'video/x-matroska'
+  if (ext === '.mov') return 'video/quicktime'
+  return 'video/mp4'
 }
 
 function mimeOf(file: string): string {

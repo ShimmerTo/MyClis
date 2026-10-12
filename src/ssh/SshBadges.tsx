@@ -89,23 +89,3 @@ export function SshCardBadges({ sessionId, scopeId }: { sessionId?: string; scop
     </span>
   )
 }
-
-/**
- * 右侧栏兜底的 SSH 待办入口：认证请求与终端只带项目 scopeId，
- * 认不到会话（没关联项目，或该项目的会话已经不在列表里）时就汇到这里，避免没有出口。
- * 服务报错和操作提示也走这个入口，删掉右上角常驻按钮后它们是唯一的落点。
- */
-export function SshRailTodo({ attributedScopeIds }: { attributedScopeIds: Set<string> }): JSX.Element | null {
-  const { snapshot, loadError, notices } = useSshStore()
-  const orphans =
-    (snapshot?.challenges.filter((item) => !item.scopeId || !attributedScopeIds.has(item.scopeId)).length ?? 0) +
-    (snapshot?.terminals.filter((item) => !item.scopeId || !attributedScopeIds.has(item.scopeId)).length ?? 0)
-  const problems = notices.length + (loadError ? 1 : 0) + (snapshot?.error ? 1 : 0)
-  if (!orphans && !problems) return null
-  const title = orphans && problems ? `SSH：${orphans} 件待办，另有 ${problems} 条问题` : orphans ? `SSH：${orphans} 件待办挂不到会话，点击处理` : `SSH 有 ${problems} 条问题，点击查看`
-  return (
-    <button type="button" className="ssh-rail-todo" title={title} onClick={() => setSshUi({ queueOpen: true })}>
-      SSH 待办 {orphans || problems}
-    </button>
-  )
-}

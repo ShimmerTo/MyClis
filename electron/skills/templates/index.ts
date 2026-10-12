@@ -1,5 +1,5 @@
-import { MAX_CHILD_RETRIES } from '../../../shared/types'
-import type { BuiltinCommandKind, CommandConfig, TriggerKind } from '../../../shared/types'
+import { MAX_CHILD_RETRIES, MAX_SESSION_NAME } from '../../../shared/types'
+import type { BuiltinCommandKind, CommandConfig, SkillDialect, TriggerKind } from '../../../shared/types'
 import { DEFAULT_PROMPTS } from '../../../shared/skillPrompts'
 
 /** 一个本次会被拉起的执行 CLI；id 就是 targets 里要填的 profileId。 */
@@ -12,8 +12,10 @@ export interface SkillCtx {
   bridgeUrl: string
   commands: CommandConfig[]
   /** 各角色本次会被拉起的 CLI 清单，由实时配置解析，不能落到用户可编辑的正文里 */
-  assignments: Record<BuiltinCommandKind, SkillAssignment[]>
+  assignments: Record<Exclude<BuiltinCommandKind, 'rename'>, SkillAssignment[]>
   customAssignments?: Record<string, SkillAssignment[]>
+  /** 命令正文写给哪个 shell 用：Windows 是 curl.exe + powershell 代码块，WSL 是 curl + bash */
+  dialect: SkillDialect
 }
 
 export interface SkillFile {
@@ -44,11 +46,21 @@ const MASTER_DOC: Record<SkillKey, string> = {
 const DESCRIPTIONS: Record<BuiltinCommandKind, string> = {
   design: '方案设计与校验：先澄清关键边界，生成方案文档，再按当前会话配置分发 CLI 校验。',
   write: '代码编写：按模块生成开发任务文档，再按当前会话配置分发 CLI 实施。',
-  review: '代码检查：生成检查文档，再按当前会话配置分发 CLI 审查。'
+  review: '代码检查：生成检查文档，再按当前会话配置分发 CLI 审查。',
+  rename: '会话改名：把当前会话在任务栏与历史列表里的名称改成参数给出的、或据本次任务总结的名称。'
 }
 
 function render(tpl: string): string {
   return tpl.replace(/\{query\}/g, '$ARGUMENTS').replace(/\{resultDir\}/g, RESULT_DIR)
+}
+
+/**
+ * 提交 JSON 正文的那一段。
+ * WSL 里发请求的是 Windows 的 curl.exe，它读不了 `/mnt/c/…`，所以改由 shell 把文件重定向进 stdin；
+ * Windows 侧照旧直接 @文件（curl.exe 认得盘符路径）。
+ */
+function postBody(ctx: SkillCtx, file: string): string {
+  return ctx.dialect.body === 'stdin' ? `--data-binary @- < ${file}` : `--data-binary "@${file}"`
 }
 
 /**
@@ -101,6 +113,8 @@ function docSteps(kind: SkillKey, list: SkillAssignment[]): string[] {
 
 function triggerBlock(kind: SkillKey, ctx: SkillCtx, list: SkillAssignment[], commandId?: string): string {
   const what = WHAT[kind]
+  const fence = `\`\`\`${ctx.dialect.fence}`
+  const curl = ctx.dialect.http
   return [
     '# clichilds 固定执行流程',
     ...(kind === 'custom' ? [
@@ -114,7 +128,7 @@ function triggerBlock(kind: SkillKey, ctx: SkillCtx, list: SkillAssignment[], co
     ...list.map((item, i) => `${i + 1}. ${item.label} → profileId=${item.id}`),
     '',
     ...docSteps(kind, list),
-    `2. 用文件写入工具创建 \`<本会话目录>/trigger-${kind}.json\`，不要用 shell 字符串手工拼接 JSON。Windows 路径在 JSON 里优先用正斜杠。内容必须是：`,
+    `2. 用文件写入工具创建 \`<本会话目录>/trigger-${kind}.json\`，不要用 shell 字符串手工拼接 JSON。${ctx.dialect.pathStyle === 'windows' ? 'Windows 路径在 JSON 里优先用正斜杠。' : '路径一律写发行版内的 POSIX 形态（/mnt/<盘>/…），不要出现反斜杠或盘符。'}内容必须是：`,
     '',
     '```json',
     JSON.stringify(
@@ -142,16 +156,16 @@ function triggerBlock(kind: SkillKey, ctx: SkillCtx, list: SkillAssignment[], co
     `   调起哪些终端由应用固定，你改不了；你能决定的是拉起清单里的哪几个、每个终端收到什么任务、看哪几份文档、产出什么。`,
     `3. 请求本机 bridge：`,
     '',
-    '```powershell',
-    `curl.exe -sS -X POST ${ctx.bridgeUrl}/trigger/${kind} -H "Content-Type: application/json" --data-binary "@<本会话目录>/trigger-${kind}.json"`,
+    fence,
+    `${curl} -sS -X POST ${ctx.bridgeUrl}/trigger/${kind} -H "Content-Type: application/json" ${postBody(ctx, `<本会话目录>/trigger-${kind}.json`)}`,
     '```',
     '',
     `4. 响应里的 \`runId\` 是本次下发的编号，后面的等待、重试都要用它；\`tasks\` 是每个子任务的状态（\`profileId\`、\`state\`、\`resultFile\`、\`retries\`、\`canRetry\`、\`error\`）。响应只说明终端已经拉起来了，任务还没做完 —— 接下来必须由你盯着，直到每个子任务都产出结果文件或判定失败，期间不要结束本轮回复，也不要只把终端数报给用户就停下。`,
     '',
     `5. 循环观察。/wait 无变化时按设置中的主 CLI 轮询间隔挂起（默认 1 分钟，范围 1–30 分钟）；完成、失败或待审批会立即返回，不要用 sleep 自己轮询。调用工具的超时需长于等待间隔；前台上限不足时，仅在后台任务允许更长运行时改用后台并等待完成通知，否则明确报告工具时限不足，不要反复中断重发：`,
     '',
-    '```powershell',
-    `curl.exe -sS ${ctx.bridgeUrl}/wait/<runId>`,
+    fence,
+    `${curl} -sS ${ctx.bridgeUrl}/wait/<runId>`,
     '```',
     '',
     `   只按响应里的 \`nextAction\` 决定下一步，不要自己发明判断：`,
@@ -159,8 +173,8 @@ function triggerBlock(kind: SkillKey, ctx: SkillCtx, list: SkillAssignment[], co
     '   - `approve`：子 CLI 正在等待审批。按照本次启动注入的「子 CLI 控制协议」读取 approval.prompt/options，仅在用户已授权的任务范围内选择，否则询问用户；选择后继续 /wait，不得自动重开或默认批准。',
     `   - \`retry\`：有子任务失败了，\`error\` 里写明原因（拉起失败 / 任务没投递进输入框 / 进程提前退出 / 超过设定时间没出结果）。调用 \`/retry\` 让应用按完全相同的任务参数重开这些终端，再回到 \`/wait\` 继续等。同一个子任务最多重试 ${MAX_CHILD_RETRIES} 次，超过上限的请求会被应用拒绝：`,
     '',
-    '```powershell',
-    `curl.exe -sS ${ctx.bridgeUrl}/retry/<runId>`,
+    fence,
+    `${curl} -sS ${ctx.bridgeUrl}/retry/<runId>`,
     '```',
     '',
     `   - \`analyze\`：全部子任务都已产出结果文件。逐个读取 \`tasks\` 里每个 \`resultFile\` 的正文，把各 CLI 的结论汇总、对照、去重后给出本次结论（有分歧要写明分歧点与证据）。各子 CLI 的结果文件已由应用自动发到输出区（带「子」标记、名字是「任务名+结果类型+序号」），**不要再把它们逐个 /present 一遍，否则会重复且丢名字**；只需按「输出展示协议」用 \`/present\` 发布你自己写的那一份汇总结论文档，最后向用户汇报结论与各结果文件路径。到这一步才可以结束回复。`,
@@ -169,12 +183,42 @@ function triggerBlock(kind: SkillKey, ctx: SkillCtx, list: SkillAssignment[], co
     '',
     `6. 任何时候拿到 \`ok=false\`（例如应用已重启、这个 runId 已不存在）都立即停止并向用户报告，不要反复调用同一个 runId。中途被用户打断、之后要接着看状态时用：`,
     '',
-    '```powershell',
-    `curl.exe -sS ${ctx.bridgeUrl}/status/<runId>`,
+    fence,
+    `${curl} -sS ${ctx.bridgeUrl}/status/<runId>`,
     '```',
     '',
     `   结果文件都落在 \`${RESULT_DIR}\`；重试会生成新的结果文件，旧的一次次保留，不要覆盖或删除它们。`,
     `   主会话已恢复而旧 runId 失效时，不要反复查询或重试旧 run。按本次启动注入的子 CLI 控制协议查询 /children/<当前会话 id>，要继续原子对话时 targets 增加 resumeTermId（列表中的 termId）并写入新的 task 与任务文档，取得新的 runId。${kind === 'custom' ? '恢复目标仍必须在本自定义命令的分配清单中，原 CLI 设置必须仍存在且类型相同。' : '恢复历史子对话不要求它还在当前类型的默认分配清单中，但原 CLI 设置必须仍存在且类型相同。'}`
+  ].join('\n')
+}
+
+/**
+ * 改名的固定流程。bridge 地址每次启动随机、命令正文又是用户可编辑的静态文件，
+ * 所以地址与 curl 由应用同步命令时渲染进来，而每个会话各不相同的会话 id 仍取自启动注入。
+ */
+function renameBlock(ctx: SkillCtx): string {
+  const fence = `\`\`\`${ctx.dialect.fence}`
+  const curl = ctx.dialect.http
+  return [
+    '# clichilds 固定改名流程',
+    '',
+    '以下 <本会话目录> 必须替换为本次启动注入给出的目录；<本会话 id> 必须原样照抄本次启动注入的「本会话 id」，一个字都不要改。',
+    '',
+    '1. 用文件写入工具创建 `<本会话目录>/rename.json`，不要用 shell 字符串手工拼接 JSON。内容必须是：',
+    '',
+    '```json',
+    JSON.stringify({ name: `<新的会话名称：单行文本，1-${MAX_SESSION_NAME} 字>` }, null, 2),
+    '```',
+    '',
+    '2. 请求本机 bridge：',
+    '',
+    fence,
+    `${curl} -sS -X POST ${ctx.bridgeUrl}/rename/<本会话 id> -H "Content-Type: application/json" ${postBody(ctx, '<本会话目录>/rename.json')}`,
+    '```',
+    '',
+    '3. 响应里的 `ok=true` 表示改名已经生效，向用户复述一次新名称就结束；`ok=false` 或超时报错时，按 `error` 里的原因向用户说明并停止——不要反复重试，不要改填别的会话 id，也不要试图改子 CLI 会话的名称。',
+    '',
+    '   这个名称只写进本应用的会话名称（任务栏与历史列表里那一行），CLI 自己的原生会话标题不受影响。'
   ].join('\n')
 }
 
@@ -183,7 +227,8 @@ export function buildSkillFiles(ctx: SkillCtx): SkillFile[] {
     const kind = command.builtinKind
     const raw = kind && !command.prompt.trim() ? DEFAULT_PROMPTS[kind] : command.prompt
     let fixed = ''
-    if (kind && ctx.assignments[kind].length > 0) {
+    if (kind === 'rename') fixed = renameBlock(ctx)
+    else if (kind && ctx.assignments[kind].length > 0) {
       fixed = triggerBlock(kind, ctx, ctx.assignments[kind])
     } else if (!kind && command.allowChildClis === true) {
       const custom = ctx.customAssignments ?? {}

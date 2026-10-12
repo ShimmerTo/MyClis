@@ -1,11 +1,9 @@
 import { readFileSync } from 'fs'
-import { homedir } from 'os'
 import { join } from 'path'
+import { cachedFsHomes } from './env'
 import { MODEL_TEST_PROMPT } from './types'
 import type { CliAdapter, DeliveryProfile } from './types'
 import { asRecord, contentText, num, scanHead, stamp, str, toolLine } from './transcript'
-
-const HOME = homedir()
 
 let modelNames: Map<string, string> | null = null
 let modelNamesAt = 0
@@ -13,19 +11,22 @@ let modelNamesAt = 0
 /**
  * transcript 里的模型是内部 id（dfmodel、qfmodel…），Qoder 自己的文案表里就有展示名。
  * 读不到就退回原始 id —— 宁可显示得丑，也不能拿配置里的旧模型名冒充当前模型。
+ * 文案表在哪个家目录就读哪个：Windows 与已解析出的 WSL 发行版都翻一遍。
  */
 function modelLabel(id: string): string {
   const now = Date.now()
   if (!modelNames || now - modelNamesAt > 10 * 60_000) {
     modelNamesAt = now
     modelNames = new Map()
-    try {
-      const raw = readFileSync(join(HOME, '.qoder', '.auth', 'dynamic-texts.json'), 'utf-8')
-      for (const match of raw.matchAll(/"modelSelector\.item\.([a-z0-9_-]+)":\s*"([^"]*)"/gi)) {
-        if (!modelNames.has(match[1])) modelNames.set(match[1], match[2])
+    for (const home of cachedFsHomes()) {
+      try {
+        const raw = readFileSync(join(home, '.qoder', '.auth', 'dynamic-texts.json'), 'utf-8')
+        for (const match of raw.matchAll(/"modelSelector\.item\.([a-z0-9_-]+)":\s*"([^"]*)"/gi)) {
+          if (!modelNames.has(match[1])) modelNames.set(match[1], match[2])
+        }
+      } catch {
+        // 这个家目录没有文案表，接着试下一个
       }
-    } catch {
-      // 文案表缺失时保持空表
     }
   }
   return modelNames.get(id) ?? id
@@ -63,9 +64,9 @@ export const qoderAdapter: CliAdapter = {
   label: 'Qoder CLI',
   // PATH 上的 `qoder` 是 IDE 启动器，真正的 agent CLI 是 qodercli
   candidates: ['qodercli'],
-  knownExes: () => [
-    join(HOME, '.qoder', 'bin', 'qodercli', 'qodercli.exe'),
-    join(HOME, '.qoder', 'entry', 'qoder.cmd')
+  knownExes: (home) => [
+    join(home, '.qoder', 'bin', 'qodercli', 'qodercli.exe'),
+    join(home, '.qoder', 'entry', 'qoder.cmd')
   ],
   permissionOptions: [
     { id: 'default', label: '默认', description: '使用 Qoder 默认批准策略' },
@@ -87,11 +88,17 @@ export const qoderAdapter: CliAdapter = {
     ...qoderFlags(model, permissionMode),
     ...qoderPrompt(extraPrompt)
   ],
-  skillTargets: () => [{ kind: 'skills', dir: join(HOME, '.qoder', 'skills') }],
+  skillTargets: (home) => [{ kind: 'skills', dir: join(home, '.qoder', 'skills') }],
+  // 与 codebuddy 同构的 hook 事件（二进制里可见 PreToolUse / UserPromptSubmit / Stop 等）
+  hookConfig: (home) => ({ path: join(home, '.qoder', 'settings.json'), style: 'settings' }),
+  // 与 codebuddy 同构的提问工具
+  hookQuestionTools: ['AskUserQuestion'],
+  // 本机 Qoder 1.1.60 的 --help 在 Commands 区列出 update；探测式每次升级前仍对着实际二进制核一遍
+  nativeUpdate: { args: ['update'], probe: /^\s+update(?:\s+\[options\])?\s+Update to the latest version\s*$/mi },
   testArgs: (bin, model) => [bin, '-p', ...(model ? ['--model', model] : []), MODEL_TEST_PROMPT],
   // 启动期只有 <id>/subagents 等旁支，主 transcript 就是 <id>.jsonl，深度 2 足够
   sessionScanDepth: 2,
-  sessionRoot: () => join(HOME, '.qoder', 'projects'),
+  sessionRoot: (home) => join(home, '.qoder', 'projects'),
   sessionFileMatch: (id) => new RegExp(`^${id}\\.jsonl$`, 'i'),
   // 记录形态与 Claude 系一致：type=user|assistant|system，正文在 message.content 的块数组里
   parseTranscript: (line, out) => {

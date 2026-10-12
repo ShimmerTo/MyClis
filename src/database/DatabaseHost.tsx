@@ -1,6 +1,8 @@
 import { useEffect, useRef, useState } from 'react'
 import type { DbResult } from '@shared/database'
 import { ApprovalHost, ModalFrame, type ApprovalViewModel } from '../components/approval'
+import { ErrorBoundary } from '../components/ErrorBoundary'
+import { DatabasePageContent } from './DatabasePage'
 import { dbError, refreshDatabase, requestKey, showDatabaseRequest, stateLabels, useDatabase } from './store'
 import './database.css'
 
@@ -14,6 +16,17 @@ function Outcome({ sessionId, requestId }: { sessionId: string; requestId: strin
     return () => { alive = false }
   }, [sessionId, requestId])
   return <>{error && <p className="error">{error}</p>}{result && <><p>{result.rows.length} 行 · 影响 {result.affectedRows} 行 · {result.durationMs} ms{result.truncated ? ' · 结果已截断' : ''}</p><pre className="db-result">{JSON.stringify({ columns: result.columns, rows: result.rows }, null, 2)}</pre></>}</>
+}
+
+/** 状态栏 Database 入口的图标：与左侧菜单「Database」同一形状（数据库圆柱），缩到 16 网格细线 */
+function IconDb(): JSX.Element {
+  return (
+    <svg viewBox="0 0 16 16" width="13" height="13" fill="none" stroke="currentColor" strokeWidth="1.1" strokeLinecap="round" aria-hidden="true" focusable="false">
+      <ellipse cx="8" cy="3.4" rx="6" ry="2" />
+      <path d="M2 3.4v9.2a6 2 0 0 0 12 0V3.4" />
+      <path d="M2 8a6 2 0 0 0 12 0" />
+    </svg>
+  )
 }
 
 export function DatabaseStatusTrigger({ workDir }: { workDir: string }): JSX.Element {
@@ -36,23 +49,16 @@ export function DatabaseStatusTrigger({ workDir }: { workDir: string }): JSX.Ele
   const ids = snapshot?.config.scopes.find(scope => scope.scopeId === current?.scopeId)?.connectionIds ?? []
   const connections = snapshot?.config.connections.filter(profile => ids.includes(profile.id)) ?? []
   const status = problem ? '读取失败' : loading ? '加载中…' : `已关联 ${connections.length} 个数据库`
-  const title = [workDir, status, ...connections.map(profile => `${profile.name} · ${profile.kind} · ${profile.database || profile.filename}`), snapshot && !snapshot.config.skillEnabled ? '/myclis-db 已关闭' : ''].filter(Boolean).join('\n')
+  const title = [workDir, status, ...connections.map(profile => `${profile.name} · ${profile.kind} · ${profile.database || profile.filename}`)].filter(Boolean).join('\n')
   return <>
     <button type="button" className="output-trigger status-pill db-status-trigger" title={title} aria-label={`Database：${status}`} onClick={() => setOpen(true)}>
-      DB <span className="status-count">{problem ? '!' : loading ? '…' : connections.length}</span>
+      <IconDb />
+      <span className="status-count">{problem ? '!' : loading ? '…' : connections.length}</span>
     </button>
-    {open && <ModalFrame title="关联的数据库" className="db-connections-modal" backdropClose onClose={() => setOpen(false)}>
-      <p className="path">{workDir}</p>
-      {problem ? <p role="alert" className="error">{problem}</p> : loading ? <p className="hint">加载中…</p> : <>
-        {!connections.length && <p className="hint">当前目录尚未关联数据库，可在 Database 页面勾选关联项目。</p>}
-        {snapshot && !snapshot.config.skillEnabled && <p className="hint">/myclis-db 已关闭，关联保留，但主 CLI 暂不可使用。</p>}
-        <div className="db-grid">
-          {connections.map(profile => <article key={profile.id} className="unit-card db-card">
-            <div className="unit-card-head"><b>{profile.name}</b><span className="hint">{profile.kind}</span></div>
-            <p className="path">{profile.kind === 'sqlite' ? profile.filename : `${profile.host}:${profile.port} / ${profile.database}`}</p>
-          </article>)}
-        </div>
-      </>}
+    {open && <ModalFrame title="Database" className="db-manager-modal" backdropClose onClose={() => setOpen(false)}>
+      <ErrorBoundary label="Database 面板">
+        <DatabasePageContent workDir={workDir} />
+      </ErrorBoundary>
     </ModalFrame>}
   </>
 }

@@ -68,7 +68,7 @@ export function UpdateCard({ config, onChange }: Props): JSX.Element {
   return (
     <Section
       title="版本与更新"
-      hint="检测 GitHub 上的新版，可选择下载后下次启动自动安装"
+      hint="检测 GitHub 上的新版"
       action={
         <button type="button" disabled={busy !== null || !state?.packaged} aria-busy={busy === 'check'} onClick={() => void run('check')}>
           {busy === 'check' ? '检查中…' : '检查更新'}
@@ -102,7 +102,7 @@ export function UpdateCard({ config, onChange }: Props): JSX.Element {
         </label>
       </div>
       <div className="callout">
-        检测到新版本后自动把安装包下载到数据目录；下次启动会直接拉起安装程序（静默安装）并关闭应用，不再弹确认。关闭时只在设置入口显示红点，需要手动点「下载更新」。升级不会改动会话历史、便签和已配置的 CLI。
+        开启后下次启动会静默安装并关闭应用，不再弹确认。
       </div>
       {latest && (
         <div className="update-latest">

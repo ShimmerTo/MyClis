@@ -2,7 +2,7 @@
 import type { SshHostApi } from './ssh'
 import type { DatabaseHostApi } from './database'
 
-export type CliId = 'codex' | 'qoder' | 'codebuddy' | 'pi'
+export type CliId = 'codex' | 'qoder' | 'codebuddy' | 'pi' | 'agy'
 
 /** 终端角色：主会话 / 子任务终端 / 用户手动开的纯 shell */
 export type TerminalRole = 'main' | 'child' | 'shell'
@@ -21,14 +21,19 @@ export interface CliPermissionOption {
   dangerous?: boolean
 }
 
-export type TerminalKind = 'powershell' | 'cmd' | 'gitbash'
+export type TerminalKind = 'powershell' | 'wsl'
 
-/** 三种系统终端（唯一定义处）：设置页下拉、引导页、执行页顶部「终端」菜单共用 */
+/** 两种系统终端（唯一定义处）：设置页下拉、引导页、执行页顶部「终端」菜单共用 */
 export const TERMINALS: { id: TerminalKind; label: string }[] = [
   { id: 'powershell', label: 'PowerShell' },
-  { id: 'cmd', label: 'CMD' },
-  { id: 'gitbash', label: 'Git Bash' }
+  { id: 'wsl', label: 'WSL' }
 ]
+
+/** WSL 可用性与发行版清单；distros 为空就是机器上没有能用的发行版 */
+export interface WslStatus {
+  available: boolean
+  distros: string[]
+}
 
 export type ThemeKind = 'paper' | 'light' | 'dark'
 
@@ -39,10 +44,26 @@ export const THEMES: { id: ThemeKind; label: string }[] = [
   { id: 'dark', label: '深色' }
 ]
 
-/** 校验 CLI 窗口展示形式：竖排堆叠 / 平铺 */
-export type ReviewerLayout = 'vertical' | 'tile'
-/** 平铺时宽度策略：固定宽度 / 所有窗口均分 */
-export type TileWidthMode = 'fixed' | 'equal'
+/** 子 CLI 窗口展示形式：纵向堆叠 / 横向并排 / 窗格（网格） */
+export type ReviewerLayout = 'vertical' | 'horizontal' | 'pane'
+/** 三种展示形式（唯一定义处）：设置页与执行页右上角的切换共用 */
+export const REVIEWER_LAYOUTS: { id: ReviewerLayout; label: string }[] = [
+  { id: 'vertical', label: '纵向' },
+  { id: 'horizontal', label: '横向' },
+  { id: 'pane', label: '窗格' }
+]
+/** 每格尺寸策略：fixed = 固定尺寸（作为上限）；equal = 均分可用空间 */
+export type ReviewerSizeMode = 'fixed' | 'equal'
+
+/** 纵向 / 窗格每格高度的取值区间（px） */
+export const REVIEWER_HEIGHT_MIN = 160
+export const REVIEWER_HEIGHT_MAX = 2000
+/** 横向每格宽度的取值区间（px）：比高度下限高，太窄的终端既读不了也放不下一行命令 */
+export const REVIEWER_WIDTH_MIN = 240
+export const REVIEWER_WIDTH_MAX = 1600
+/** 窗格每行格数的取值区间 */
+export const PANE_COLUMNS_MIN = 1
+export const PANE_COLUMNS_MAX = 6
 /** 执行页的会话切换方式：tabs = 顶部常驻页卡；hover = 鼠标移到顶部弹悬浮卡片（旧版） */
 export type WorkbenchMode = 'tabs' | 'hover'
 
@@ -54,9 +75,16 @@ export type StatusBarMode = 'hidden' | 'always' | 'hover'
 
 export interface UiConfig {
   reviewerLayout: ReviewerLayout
-  tileWidthMode: TileWidthMode
-  /** tileWidthMode=fixed 时每格宽度（px） */
-  tileWidth: number
+  /** 横向：每格宽度策略 */
+  horizontalWidthMode: ReviewerSizeMode
+  /** horizontalWidthMode=fixed 时每格宽度（px） */
+  horizontalWidth: number
+  /** 纵向：每格高度策略 */
+  verticalHeightMode: ReviewerSizeMode
+  /** verticalHeightMode=fixed 时每格高度（px） */
+  verticalHeight: number
+  /** 窗格：每行格数（最多两排，装不下自动加列；高度与宽度一律均分） */
+  paneColumns: number
   /** 终端打开模式：页卡（默认）/ 隐藏式卡片 */
   workbenchMode: WorkbenchMode
   /** 输出抽屉高度（px）：用户拖过就按他的来，窗口变小时由渲染层按上下限夹紧 */
@@ -67,6 +95,11 @@ export interface UiConfig {
   diffMode: DiffMode
   /** 终端状态栏显示方案 */
   statusBarMode: StatusBarMode
+  /**
+   * CLI 发布产出时自动展开底部输出抽屉并定位到新产出的文档；
+   * 关掉只更新状态栏的产出计数，不打断当前视线。
+   */
+  autoOpenOutput: boolean
 }
 
 /** 系统通知开关 */
@@ -126,6 +159,7 @@ export type NotePanelMode = 'pinned' | 'blur'
 export interface NotesConfig {
   /** 浮窗行为 */
   panelMode: NotePanelMode
+  /** 全局划词（UIA 浮窗）已下线，恒为 false；字段保留只为兼容旧配置 */
   selectionCaptureEnabled: boolean
 }
 
@@ -153,7 +187,10 @@ export const CHILD_TIMEOUT_MAX_MINUTES = 720
 /** 每个子任务允许的重试次数：失败后最多再拉起这么多次（1 次首拉 + 2 次重试） */
 export const MAX_CHILD_RETRIES = 2
 
-/** 旧配置迁移专用；新配置统一使用 CommandConfig[]。 */
+/**
+ * 旧配置迁移专用；新配置统一使用 CommandConfig[]。
+ * 只有这三类是旧版 skillPrompts 里存过正文的，之后的内置命令不在其中。
+ */
 export interface SkillPrompts {
   design: string
   write: string
@@ -180,7 +217,13 @@ export interface CliConfig {
 /** 启动页的角色分配；三类子任务都可以不选择。 */
 export interface LaunchConfig {
   mainCliId: string
-  /** 启动页最后一次选中的工作目录；已不在 workDirs 里时读配置时清空，启动页回落到第一个 */
+  /**
+   * 启动页选中的项目（按选择顺序）：第一项是主项目，也是主终端的执行目录（= workDir）；
+   * 其余是子项目，只把绝对路径写进提示词并在任务栏并列展示，不作为执行目录。
+   * 一项都没选时为空，此时不允许启动。
+   */
+  workDirs: string[]
+  /** 主项目目录（= workDirs[0]）；已不在 workDirs 里时读配置时清空 */
   workDir: string
   designCliIds: string[]
   /** 可多选；按模块拆分，一个编写 CLI 一份开发文档 */
@@ -188,10 +231,48 @@ export interface LaunchConfig {
   codeReviewCliIds: string[]
 }
 
+/**
+ * 托管 hooks：关掉时必须把写进 CLI 配置的那几段摘干净。
+ * autoApprove 是**每个 CLI 各一个**的工具审批开关：开了等于 PreToolUse 一律放行。
+ * 存了 true 不代表一定放行得了 —— codex / pi 认不到裁决，那一栏在界面上是禁用态。
+ */
+export interface AgentHooksConfig {
+  /** 隐藏开关：默认常开，停报或卸载时的唯一出口，界面不再暴露 */
+  enabled: boolean
+  autoApprove: Record<CliId, boolean>
+}
+
+/** AI 电脑控制设置 */
+export interface ComputerConfig {
+  /** 是否启用 AI 电脑控制总开关 */
+  enabled: boolean
+  /** 鼠标移到屏幕四角（特别是 (0,0)）时是否触发紧急熔断（Fail-Safe） */
+  failSafeCorner: boolean
+  /** 全局急停快捷键描述 */
+  emergencyHotkey: string
+  /** 每次模拟动作之间的安全延时间隔（毫秒） */
+  actionDelayMs: number
+  /** 文本输入时是否优先使用 Windows 剪贴板快速粘贴 */
+  useClipboardForText: boolean
+  /** 是否在点击前自动查找并置顶激活目标窗口 */
+  autoForegroundWindow: boolean
+}
+
+export const DEFAULT_COMPUTER_CONFIG: ComputerConfig = {
+  enabled: true,
+  failSafeCorner: true,
+  emergencyHotkey: 'Ctrl+Alt+Q',
+  actionDelayMs: 50,
+  useClipboardForText: true,
+  autoForegroundWindow: true
+}
+
 export interface AppConfig {
   /** 至少 1 个（保存时校验） */
   workDirs: string[]
   terminal: TerminalKind
+  /** WSL 发行版名，留空 = 用系统默认发行版；只在 terminal 为 wsl 时生效 */
+  wslDistro: string
   /** 可复用的 CLI 档案，可配置多个同类 CLI/模型/权限组合 */
   cliConfigs: CliConfig[]
   /** 各 CLI 类型的可用模型清单（设置页手工维护，供 CLI 档案的模型输入做候选） */
@@ -210,16 +291,24 @@ export interface AppConfig {
   notes: NotesConfig
   /** 系统通知开关 */
   notifications: NotificationConfig
+  /** 有 CLI 会话在跑时阻止系统睡眠（不动显示器）；关掉就随系统电源策略走 */
+  preventSleep: boolean
+  /** 写进 CLI 自己配置里的托管 hooks（Orca 同款状态上报） */
+  agentHooks: AgentHooksConfig
   /** 自动更新设置 */
   update: UpdateConfig
   /** 点窗口关闭按钮时：true = 隐藏到托盘继续跑；false = 直接退出应用 */
   closeToTray: boolean
+  /** AI 电脑控制设置 */
+  computer: ComputerConfig
 }
 
 /** CLI 安装检测结果 */
 export interface CliStatus {
   id: CliId
   label: string
+  /** 这份结果来自哪个运行环境：`Windows` 或 `WSL · <发行版>`。切换终端时面板跟随的就是它 */
+  envLabel?: string
   installed: boolean
   path?: string
   version?: string
@@ -231,6 +320,70 @@ export interface CliStatus {
   diagnostics?: string[]
   /** 该 CLI 能不能跑一次非交互最小测试；false = 设置页不显示测试按钮 */
   canTestModel: boolean
+  /** 认不认 PreToolUse 的 allow 裁决（codex / pi 为 false，设置页那一栏禁用） */
+  hookDecision?: boolean
+  /** 当前检测环境里这套 hook 能不能装到它身上（agy 只声明了 wsl 环境） */
+  hookEnvAvailable?: boolean
+  /**
+   * 发行版内 Node.js 工具链状态，只有 WSL 检测结果会填：
+   * `ok` = 有 Linux 版 node/npm；`missing` = 根本没装；`shim` = 只命中 Windows 侧垫片（bash 里跑不起来）；
+   * `unknown` = 进不去发行版、探测没跑成。渲染层据此决定「安装」按钮是否要先带出装 Node.js 这一步。
+   */
+  nodeState?: 'ok' | 'missing' | 'shim' | 'unknown'
+  /** 环境是否不可达（如 WSL 未启动、冷启动超时或进不去发行版）；true 时不是 CLI 没装，而是连不上运行环境 */
+  envUnavailable?: boolean
+}
+
+/** WSL 发行版内 Node.js 的安装结果；cli 是「装完 Node 顺手续装」时带回的该 CLI 状态 */
+export interface WslNodeInstallResult {
+  /** 实际装上的 Node.js 版本号，形如 v22.14.0 */
+  version: string
+  /** 发行版内 node 的可执行路径 */
+  path: string
+  cli?: CliStatus
+}
+
+/**
+ * CLI 检测的请求参数：省略就按已保存的配置判定当前环境。
+ * 设置页换终端/发行版时先带未保存的选择探一次，面板才不用等保存才跟随。
+ */
+export interface CliDetectRequest {
+  terminal?: TerminalKind
+  wslDistro?: string
+  /** 是否强制重新探测（绕过磁盘和内存缓存，现场重新执行探测脚本） */
+  force?: boolean
+}
+
+/**
+ * 写进 CLI 的命令正文与注入提示要用到的 shell 方言：
+ * Windows 侧是 PowerShell + curl.exe，WSL 发行版里是 bash + curl。
+ * 桥地址两边都是 127.0.0.1，区别只在能不能真的打到（由主进程实测）。
+ */
+export interface SkillDialect {
+  /** 发请求用的命令名 */
+  http: 'curl.exe' | 'curl'
+  /** 命令示例代码块的语言标记 */
+  fence: 'powershell' | 'bash'
+  /** 正文里绝对路径该写成什么形态 */
+  pathStyle: 'windows' | 'posix'
+  /**
+   * 提交 JSON 正文的写法：
+   * file = `--data-binary "@路径"`；stdin = `--data-binary @- < 路径`。
+   * WSL 里只有 Windows 的 curl.exe 认得宿主的 127.0.0.1（发行版自己的回环不是宿主），
+   * 而 curl.exe 是 Windows 程序、读不了 `/mnt/c/…` 这种 POSIX 路径 —— 交给 shell 重定向进 stdin，
+   * 路径形态就还是发行版自己的，两边都不用猜。
+   */
+  body: 'file' | 'stdin'
+}
+
+export const WIN_DIALECT: SkillDialect = { http: 'curl.exe', fence: 'powershell', pathStyle: 'windows', body: 'file' }
+export const WSL_DIALECT: SkillDialect = { http: 'curl', fence: 'bash', pathStyle: 'posix', body: 'file' }
+/** 发行版里有 curl.exe 且它真能打到宿主 bridge：命令走它，正文走 stdin */
+export const WSL_HOST_DIALECT: SkillDialect = { http: 'curl.exe', fence: 'bash', pathStyle: 'posix', body: 'stdin' }
+
+/** 注入正文按终端选择出方言：写进发行版配置里的命令不能带 curl.exe 和反斜杠路径 */
+export function dialectForShell(terminal: TerminalKind): SkillDialect {
+  return terminal === 'wsl' ? WSL_DIALECT : WIN_DIALECT
 }
 
 /** 用某个模型跑一次非交互最小测试的结果 */
@@ -246,7 +399,7 @@ export interface CliTestResult {
 
 export type TriggerKind = 'design' | 'write' | 'review' | 'custom'
 
-export type TerminalPhase = 'booting' | 'ready' | 'delivering' | 'running' | 'done' | 'error'
+export type TerminalPhase = 'booting' | 'ready' | 'delivering' | 'running' | 'done' | 'ended' | 'error'
 
 export interface TerminalRuntimeState {
   phase: TerminalPhase
@@ -255,6 +408,23 @@ export interface TerminalRuntimeState {
   deliveryAttempt?: number
   submissionUncertain?: boolean
   approval?: ChildApproval
+  /** CLI 自己的 hook 报上来的本次任务文本（比 transcript 轮询快，投递走文件时不为空路径） */
+  hookPrompt?: string
+  /**
+   * CLI 自己的 hook 报上来的「工具正在执行」（PreToolUse 入栈、PostToolUse 出栈）；
+   * 界面把它画成工具图标转圈。并行工具时露出栈尾（最近开始的那个）。
+   */
+  hookTool?: { tool: string; detail: string; since: number }
+  /**
+   * CLI 自己的 hook 报上来的「停在等你操作」：工具名与参数摘要。
+   * permission = 权限确认（permission_prompt 通知）；question = 提问工具（AskUserQuestion 这类），
+   * CLI 停在选项上等你点，不弹权限框 —— 两者都是「卡在你这边」，显示上要分开说。
+   */
+  hookApproval?: { kind: 'permission' | 'question'; tool: string; detail: string; since: number }
+  /** 最近一次 hook 心跳时间（SessionStart / Stop / SessionEnd 都算） */
+  hookAt?: number
+  /** 收到 SessionEnd hook 事件的时间戳；收到其他任何 hook 事件或新输出时清空 */
+  sessionEndedAt?: number
 }
 
 export interface TokenUsage {
@@ -399,7 +569,14 @@ export interface TerminalInfo {
   cli: TerminalProgram
   model?: string
   workDir: string
+  /**
+   * 同时归属的其它工作目录（子项目）。主终端只在 workDir 里跑，
+   * 这些目录只用来在任务栏并列展示同一个会话。
+   */
+  extraWorkDirs?: string[]
   shell: TerminalKind
+  /** 终端跑在哪个 WSL 发行版（留空 = 系统默认）；只有 shell 为 wsl 时有意义 */
+  wslDistro?: string
   /** 该 CLI 自己的 session id（不是应用的 pty id）；codex 可能要到首条任务后才补上 */
   nativeSessionId?: string
   /** 子终端所属的主终端 id */
@@ -420,6 +597,8 @@ export interface SessionSummary extends TerminalInfo {
   initialQuery?: string
   /** CLI 自己给这条会话起的标题（从 transcript 头部读回，生成较晚或不生成的 CLI 为空） */
   title?: string
+  /** 手动改过的会话名称（/myclis-rename）；有值时压过 title 与首问显示 */
+  manualName?: string
   runtime: TerminalRuntimeState
   usage?: TokenUsage
 }
@@ -457,6 +636,7 @@ export interface HistoryChild {
   startedAt: number
   endedAt?: number
   initialQuery?: string
+  title?: string
   usage?: TokenUsage
 }
 
@@ -473,12 +653,17 @@ export interface HistoryRecord {
   model?: string
   permissionMode?: string
   workDir: string
+  /** 同时归属的其它工作目录（子项目）；与主会话同一个会话，任务栏下两个目录都列它 */
+  extraWorkDirs?: string[]
   shell: TerminalKind
   startedAt: number
   endedAt?: number
   /** 本条是从哪条历史 resume 出来的 */
   resumedFrom?: string
   initialQuery?: string
+  title?: string
+  /** 手动改过的会话名称（/myclis-rename）；跟着这条对话走，resume 与重启都保留 */
+  manualName?: string
   usage?: TokenUsage
   children: HistoryChild[]
   /** 读时算出的派生值：workDir 还在不在（不落盘） */
@@ -496,6 +681,8 @@ export interface DiscoveredSession {
   initialQuery?: string
   /** 命中的 transcript 绝对路径 */
   file: string
+  /** 会话跑在哪个环境（决定能否用当前终端 resume）；留空按 PowerShell 处理 */
+  shell?: TerminalKind
   /** 本应用启动过（nativeSessionId 命中 history.json） */
   mine: boolean
   dirMissing: boolean
@@ -525,10 +712,24 @@ export interface DiscoverReq {
 /** 终端右键菜单动作（由主进程原生菜单回填给渲染进程执行） */
 export type TermMenuAction = 'copy' | 'paste' | 'selectAll' | 'clear' | 'zoomIn' | 'zoomOut' | 'addNote' | 'saveNote'
 
-export type BuiltinCommandKind = 'design' | 'write' | 'review'
+/** 内置命令角色：前三类会派发子 CLI，rename 只跟本机 bridge 要一次改名 */
+export type BuiltinCommandKind = 'design' | 'write' | 'review' | 'rename'
+
+/** 会话名称的字符上限：卡片最多三行，再长只会把列表挤乱 */
+export const MAX_SESSION_NAME = 80
+
+/**
+ * 会话名称归一：折成单行、压掉多余空白、掐掉超长尾部。
+ * 名称来自 CLI 提交的 JSON，多行或整段正文都塞得进来，落盘与展示前必须先过这里。
+ */
+export function normalizeSessionName(value: unknown): string {
+  if (typeof value !== 'string') return ''
+  const line = value.replace(/\s+/g, ' ').trim()
+  return line.length > MAX_SESSION_NAME ? line.slice(0, MAX_SESSION_NAME) : line
+}
 
 export interface CommandConfig {
-  /** 稳定 id；内置命令固定为 builtin-design/write/review */
+  /** 稳定 id；内置命令固定为 builtin- 前缀 */
   id: string
   /** 不带前导斜杠 */
   name: string
@@ -540,10 +741,11 @@ export interface CommandConfig {
   childCliIds?: string[]
 }
 
-export type BuiltinInjectionKind = 'present'
+/** 内置注入：present = 输出展示协议；taskname = 依据任务文件给会话起任务名 */
+export type BuiltinInjectionKind = 'present' | 'taskname'
 
 export interface InjectionConfig {
-  /** 稳定 id；内置注入固定为 builtin-present */
+  /** 稳定 id；内置注入固定为 builtin- 前缀 */
   id: string
   name: string
   /** 设置页展示的说明；正文由应用固定生成，不落用户配置 */
@@ -552,7 +754,8 @@ export interface InjectionConfig {
   builtinKind?: BuiltinInjectionKind
 }
 
-export type OutputMedia = 'markdown' | 'image' | 'url'
+/** 产出类型：Markdown 文档、图片、视频、http(s) 网址 */
+export type OutputMedia = 'markdown' | 'image' | 'video' | 'url'
 
 export interface PresentFileInput {
   path: string
@@ -598,14 +801,25 @@ export interface OutputBundle {
 
 /**
  * 便签类型。三种类型决定 content 的含义与预览方式：
- * text = 正文；file = 文件绝对路径（按扩展名预览内容）；url = 网址。
+ * text = 正文；file = 文件绝对路径（按扩展名预览内容）；url = 网址；
+ * remark = 产出备注（输出抽屉里对某个产出文档写的备注，关联字段见 Note.remark）。
  */
-export type NoteKind = 'text' | 'file' | 'url'
+export type NoteKind = 'text' | 'file' | 'url' | 'remark'
 
 /** 便签处理状态；todo 未处理（默认）、doing 进行中、testing 待测试、done 已完成（列表中默认隐藏） */
 export type NoteStatus = 'todo' | 'doing' | 'testing' | 'done'
 
 export const NOTE_STATUSES: NoteStatus[] = ['todo', 'doing', 'testing', 'done']
+
+/** kind='remark' 时关联的产出文档（输出抽屉里的产物）；跨会话按路径关联 */
+export interface NoteRemarkLink {
+  /** 产物的绝对路径（文件类产物）或网址 */
+  path: string
+  /** 产物展示名（一般是文件名或网址） */
+  label: string
+  /** 产物类型，决定便签里关联文档怎么打开 */
+  media: OutputMedia
+}
 
 /** 一条便签；跨重启保留在存储目录（默认 userData/clichilds）下的 notes.json */
 export interface Note {
@@ -613,12 +827,14 @@ export interface Note {
   /** 工作目录或 DEFAULT_NOTES_DIR；管理页按归属分组，与执行目录无关 */
   workDir: string
   kind: NoteKind
-  /** kind='text' 是正文；'file' 是文件绝对路径；'url' 是网址 */
+  /** kind='text'/'remark' 是正文；'file' 是文件绝对路径；'url' 是网址 */
   content: string
   /** 展示名：text 默认取正文前 20 字，file 默认取文件名 */
   title: string
   status: NoteStatus
   order?: number
+  /** kind='remark'：这份备注关联的产出文档 */
+  remark?: NoteRemarkLink
   execution?: { workspaceSessionId: string; cli: CliId; profileId: string }
   /** 加入时间（epoch ms） */
   createdAt: number
@@ -670,6 +886,18 @@ export interface ChangeFile {
   x: string
   y: string
   kind: ChangeKind
+}
+
+/**
+ * 变更清单里能对单个文件做的动作。
+ * stage / unstage 只是动 index，可逆；discard 丢工作区改动、remove 删未跟踪文件，都不可逆。
+ */
+export type GitChangeAction = 'stage' | 'unstage' | 'discard' | 'remove'
+
+/** 一次变更操作的结果；失败时 ok=false 并带一条能直接给用户看的原因 */
+export interface GitActResult {
+  ok: boolean
+  error?: string
 }
 
 /** 单个文件改动前后的全文；binary 时正文为空，truncated 表示只给了前一段 */
@@ -739,20 +967,30 @@ export const CH = {
   dataDirectoryGet: 'data-directory:get',
   dataDirectoryMigrate: 'data-directory:migrate',
   cliDetect: 'cli:detect',
+  cliStatusChanged: 'cli:status-changed',
   cliManage: 'cli:manage',
+  /** { cli? } -> WslNodeInstallResult；在当前 WSL 发行版内装 Linux 版 Node.js，带 cli 时装完续装该 CLI */
+  cliNodeInstall: 'cli:node-install',
   notesReorder: 'notes:reorder',
   /** { cli, model } -> CliTestResult；真实调用一次模型，model 为空 = 测 CLI 默认模型 */
   cliModelTest: 'cli:model-test',
   dirPick: 'dir:pick',
+  dirOpen: 'dir:open',
+  /** { dirs: string[] } -> Record<目录原串, 创建时间ms>：目录在磁盘上的创建时间，取不到为 0（导轨默认排序用） */
+  dirTimes: 'dirs:times',
   pasteFiles: 'paste-files',
   bridgeInfo: 'bridge:info',
   skillsSync: 'skills:sync',
   sessionStart: 'session:start', // { workDir, profileId, resumeSessionId? } -> { sessionId }
   sessionList: 'session:list', // -> SessionSummary[]（存活的 pty 会话）
   sessionsChanged: 'session:changed', // main -> renderer SessionSummary[]
+  /** main -> renderer：便签窗口这类独立窗口拉起的会话，推给主窗口打开它 */
+  sessionFocus: 'session:focus',
   historyList: 'history:list', // -> HistoryRecord[]（跨重启的历史）
   historyChanged: 'history:changed', // main -> renderer HistoryRecord[]
   historyDelete: 'history:delete', // { sessionId }
+  /** { sessionId, name } -> { sessionId, name }；界面里手工改会话名称（与 /myclis-rename 同一落库出口） */
+  sessionRename: 'session:rename',
   sessionDiscover: 'session:discover', // DiscoverReq -> DiscoveredSession[]
   transcriptRead: 'transcript:read', // TranscriptReq -> TranscriptPage
   termWrite: 'term:write', // { id, data }
@@ -776,6 +1014,14 @@ export const CH = {
   notesChanged: 'notes:changed', // main -> renderer Note[]
   notesSelection: 'notes:selection',
   notesCaptureState: 'notes:capture-state',
+  /** 收集到的正文推进已打开的便签窗口（追加）；main -> renderer { text } */
+  noteWindowDraft: 'note:window-draft',
+  /** 打开便签窗口（可不带正文 = 空的新草稿）；renderer -> main */
+  noteWindowOpen: 'note:window-open',
+  /** 便签窗口加载完把攒着的草稿取走；renderer -> main */
+  noteDraftTake: 'note:draft-take',
+  /** 便签窗口「固定在前台」开关；renderer -> main，返回生效后的状态 */
+  noteWindowPin: 'note:window-pin',
   /** 解析一条便签要展示的内容（主进程按 noteId 取路径，渲染层不传路径） */
   notesAsset: 'notes:asset',
   /** 剪贴板图片落盘到便签资产目录，返回绝对路径；没有图片返回 null */
@@ -813,14 +1059,34 @@ export const CH = {
   gitDiff: 'git:diff',
   /** 在系统文件管理器里定位某个变更文件（已删除则打开所在目录） */
   gitReveal: 'git:reveal',
-  /** 在当前工作台的子终端区开一个纯 shell 终端（应用内，不弹系统窗口） */
+  /** 对清单里的文件做一次 git 操作（暂存 / 取消暂存 / 放弃更改 / 删除未跟踪文件） */
+  gitChangeAct: 'git:change:act',
+  /** 开一个纯 shell 终端并作为独立页卡返回（应用内，不弹系统窗口） */
   termOpenShell: 'term:open-shell',
   /** 用系统原生终端窗口打开同一份东西：同目录、同 Shell，CLI 会话还带上同一行启动命令 */
   termOpenExternal: 'term:open-external',
+  /** 探测 WSL 是否可用以及装了哪些发行版（设置页用它决定 WSL 选项怎么显示） */
+  wslStatus: 'wsl:status',
   /** 渲染层把当前皮肤的标题栏配色推给主进程，给窗口按钮叠加层上色 */
   titleBarTheme: 'ui:titlebar',
   /** 把「用其他 CLI 继续」的会话记录写成 txt 落到临时目录，返回绝对路径 */
-  handoffWrite: 'handoff:write'
+  handoffWrite: 'handoff:write',
+  /** 最小化主窗口 */
+  windowMinimize: 'window:minimize',
+  /** 最大化或还原主窗口 */
+  windowMaximize: 'window:maximize',
+  /** 关闭主窗口（按设置隐藏到托盘或退出） */
+  windowClose: 'window:close',
+  /** 查询主窗口当前是否已最大化 */
+  windowIsMaximized: 'window:is-maximized',
+  /** 主窗口最大化或还原状态变化推送 */
+  windowMaximizedChange: 'window:maximized-change',
+  /** 电脑操控：测试截屏 */
+  computerScreenshot: 'computer:screenshot',
+  /** 电脑操控：重置急停熔断状态 */
+  computerResetEmergency: 'computer:reset-emergency',
+  /** 电脑操控：查询当前急停熔断状态 */
+  computerGetEmergency: 'computer:get-emergency'
 } as const
 
 /** preload 暴露给渲染进程的 API 面（唯一声明处） */
@@ -829,18 +1095,25 @@ export interface ClichildsApi extends SshHostApi, DatabaseHostApi {
   configSet(cfg: AppConfig): Promise<AppConfig>
   dataDirectoryGet(): Promise<string>
   dataDirectoryMigrate(payload: { dir: string }): Promise<void>
-  cliDetect(): Promise<CliStatus[]>
+  cliDetect(req?: CliDetectRequest): Promise<CliStatus[]>
+  onCliStatusChanged(cb: (statuses: CliStatus[]) => void): () => void
   cliManage(req: { cli: CliId; action: 'install' | 'upgrade' }): Promise<CliStatus>
+  cliNodeInstall(req: { cli?: CliId }): Promise<WslNodeInstallResult>
   notesReorder(req: { workDir: string; ids: string[] }): Promise<void>
   /** 用某个模型跑一次非交互最小测试（真实调用模型，可能耗时较久） */
   cliModelTest(req: { cli: CliId; model: string }): Promise<CliTestResult>
   dirPick(opts?: { create?: boolean }): Promise<string | null>
+  dirOpen(dir: string): Promise<void>
+  /** 各目录在磁盘上的创建时间（ms）：取不到（网络盘 / 目录不存在）为 0 */
+  dirTimes(dirs: string[]): Promise<Record<string, number>>
   /** 终端粘贴：先取剪贴板文件路径，否则将截图落盘临时目录；无文件和图片时返回空数组 */
   pasteFiles(): Promise<string[]>
   bridgeInfo(): Promise<BridgeInfo>
   skillsSync(): Promise<void>
   sessionStart(payload: {
     workDir: string
+    /** 子项目目录：不在这里执行，只写进提示词并在任务栏并列展示 */
+    extraWorkDirs?: string[]
     profileId: string
     /** 要恢复的 CLI 原生 session id；省略 = 新会话 */
     resumeSessionId?: string
@@ -852,6 +1125,8 @@ export interface ClichildsApi extends SshHostApi, DatabaseHostApi {
   sessionList(): Promise<SessionSummary[]>
   historyList(): Promise<HistoryRecord[]>
   historyDelete(sessionId: string): Promise<void>
+  /** 改会话名称；名称为空或会话不存在会报错，返回的是应用归一后的名称 */
+  sessionRename(payload: { sessionId: string; name: string }): Promise<{ sessionId: string; name: string }>
   sessionDiscover(req: DiscoverReq): Promise<DiscoveredSession[]>
   transcriptRead(req: TranscriptReq): Promise<TranscriptPage>
   termWrite(id: string, data: string): void
@@ -864,6 +1139,8 @@ export interface ClichildsApi extends SshHostApi, DatabaseHostApi {
   termAttach(id: string): Promise<string>
   termDetach(id: string): void
   onSessionsChanged(cb: (list: SessionSummary[]) => void): () => void
+  /** 便签窗口等独立窗口启动的会话：主进程推给主窗口，让它打开那个终端 */
+  onSessionFocus(cb: (p: { sessionId: string; workDir: string; cli: CliId; profileId: string }) => void): () => void
   onHistoryChanged(cb: (list: HistoryRecord[]) => void): () => void
   showTermMenu(payload: { id: string; hasSelection: boolean }): void
   onTermMenuAction(cb: (p: { id: string; action: TermMenuAction; workDir?: string }) => void): () => void
@@ -872,7 +1149,14 @@ export interface ClichildsApi extends SshHostApi, DatabaseHostApi {
   /** 整表读便签；主进程每次变更后也会整表推给渲染层 */
   notesList(): Promise<Note[]>
   /** 新增一条便签；kind='file' 时主进程会校验路径存在且是文件（目录/不存在直接报错） */
-  notesAdd(payload: { workDir: string; kind: NoteKind; content: string; title?: string }): Promise<Note>
+  notesAdd(payload: {
+    workDir: string
+    kind: NoteKind
+    content: string
+    title?: string
+    /** kind='remark'：关联的产出文档 */
+    remark?: NoteRemarkLink
+  }): Promise<Note>
   notesUpdate(payload: { id: string; title?: string; content?: string; status?: NoteStatus }): Promise<void>
   notesRemove(id: string): Promise<void>
   /** 不带 workDir = 清全部（管理页），带上 = 只清该工作目录（浮窗） */
@@ -880,6 +1164,14 @@ export interface ClichildsApi extends SshHostApi, DatabaseHostApi {
   onNotesChanged(cb: (list: Note[]) => void): () => void
   notesSelection(payload: NoteSelectionInput): void
   onNotesCaptureState(cb: (enabled: boolean) => void): () => void
+  /** 收集到的正文追加进已打开的便签窗口 */
+  onNoteWindowDraft(cb: (p: { text: string }) => void): () => void
+  /** 打开便签窗口；不带正文就是一条空的新草稿 */
+  openNoteWindow(payload?: { text?: string }): Promise<void>
+  /** 便签窗口加载完成后取走攒着的草稿（取走即清空） */
+  takeNoteDraft(): Promise<{ text: string }>
+  /** 便签窗口「固定在前台」开关；返回生效后的状态 */
+  noteWindowPin(payload: { pinned: boolean }): Promise<boolean>
   /** 解析一条便签要展示的内容；主进程按 noteId 取路径，渲染层不传路径 */
   notesAsset(payload: { noteId: string }): Promise<NoteAssetResult>
   /** 剪贴板图片落盘到便签资产目录，返回绝对路径；没有图片返回 null */
@@ -895,10 +1187,12 @@ export interface ClichildsApi extends SshHostApi, DatabaseHostApi {
   /** 拖入文件取本地路径；非本地文件（网页里拖来的）返回空串 */
   getPathForFile(file: File): string
   outputList(sessionId: string): Promise<OutputBundle[]>
+  /** 视频不回传字节：只给主进程自定义的播放地址（clichilds-output://artifact/<id>） */
   outputRead(req: { sessionId: string; artifactId: string }): Promise<{
     media: OutputMedia
     text?: string
     dataUrl?: string
+    url?: string
   }>
   /** Markdown 内嵌图片：以该 md 为基准解析相对路径，越界或非图片直接拒绝 */
   outputAsset(req: { sessionId: string; artifactId: string; src: string }): Promise<{ dataUrl: string }>
@@ -925,14 +1219,44 @@ export interface ClichildsApi extends SshHostApi, DatabaseHostApi {
   gitDiff(req: { workDir: string; path: string; origPath?: string }): Promise<GitDiffResult>
   /** 在资源管理器里选中该文件；文件已删除时退化成打开它所在的目录 */
   gitReveal(req: { workDir: string; path: string }): Promise<void>
+  /**
+   * 对清单里的文件做一次 git 操作；paths 是仓库根相对路径，一次可以带多个。
+   * 失败不抛异常，返回 ok=false + 原因（渲染层直接显示）。
+   */
+  gitAct(req: { workDir: string; action: GitChangeAction; paths: string[] }): Promise<GitActResult>
   /** 变更清单变化（主进程的目录监听触发后推送） */
   onGitChanges(cb: (p: { workDir: string; files: ChangeFile[] }) => void): () => void
   /** 新开一个系统终端窗口并定位到该目录（kind 省略 = 配置里的默认 Shell；不执行命令） */
-  termOpenShell(workDir: string, kind?: TerminalKind): Promise<void>
-  /** 用原生 cmd / PowerShell / Git Bash 窗口打开一份一模一样的终端；终端已结束时报错 */
+  termOpenShell(workDir: string, kind?: TerminalKind): Promise<string>
+  /** 用原生 PowerShell / WSL 窗口打开一份一模一样的终端；终端已结束时报错 */
   termOpenExternal(id: string): Promise<void>
+  /** 探测 WSL：不可用或没有发行版时渲染层不给 WSL 选项；force=true 重新跑一次 wsl.exe（会顺带拉起 WSL） */
+  wslStatus(force?: boolean): Promise<WslStatus>
   /** 更新窗口标题栏（原生最小化/最大化/关闭按钮区域）配色，跟随当前皮肤 */
   setTitleBarTheme(payload: { color: string; symbolColor: string }): void
   /** 交接记录落盘：写到系统临时目录的 clichilds-handoff/ 下，返回 txt 绝对路径 */
   handoffWrite(payload: { name: string; text: string }): Promise<{ path: string }>
+  /** 最小化主窗口 */
+  windowMinimize(): Promise<void>
+  /** 最大化或还原主窗口 */
+  windowMaximize(): Promise<void>
+  /** 关闭主窗口（按设置隐藏到托盘或退出） */
+  windowClose(): Promise<void>
+  /** 查询主窗口当前是否已最大化 */
+  windowIsMaximized(): Promise<boolean>
+  /** 监听主窗口最大化状态变化 */
+  onWindowMaximizedChange(cb: (maximized: boolean) => void): () => void
+  /** 电脑操控：测试截屏 */
+  computerScreenshot(options?: { displayId?: string; sessionId?: string; workDir?: string }): Promise<{
+    ok: boolean
+    path: string
+    relativePath?: string
+    width: number
+    height: number
+    scaleFactor: number
+  }>
+  /** 电脑操控：重置急停熔断状态 */
+  computerResetEmergency(): Promise<void>
+  /** 电脑操控：查询当前急停熔断状态 */
+  computerGetEmergency(): Promise<boolean>
 }

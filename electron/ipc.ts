@@ -1,50 +1,83 @@
 import { app, BrowserWindow, clipboard, dialog, ipcMain, Menu, Notification, shell } from 'electron'
 import { randomUUID } from 'crypto'
-import { existsSync, mkdirSync, readdirSync, rmSync, statSync, writeFileSync } from 'fs'
+import { existsSync, mkdirSync, readdirSync, readFileSync, rmSync, statSync, writeFileSync } from 'fs'
+import { stat } from 'fs/promises'
 import { execFile } from 'child_process'
 import { tmpdir } from 'os'
 import { join, dirname, resolve, isAbsolute } from 'path'
-import { CH, DEFAULT_NOTES_DIR, TITLEBAR_OVERLAY_HEIGHT } from '../shared/types'
+import { CH, DEFAULT_NOTES_DIR, normalizeSessionName, TITLEBAR_OVERLAY_HEIGHT, WIN_DIALECT, WSL_DIALECT, WSL_HOST_DIALECT } from '../shared/types'
 import type {
   AppConfig,
+  CliDetectRequest,
   CliId,
+  CliStatus,
   DiscoverReq,
+  GitActResult,
+  GitChangeAction,
   NoteAssetResult,
   NoteKind,
+  NoteRemarkLink,
   NoteStatus,
+  SessionSummary,
+  SkillDialect,
   TermMenuAction,
   TerminalKind,
-  TranscriptReq
+  TerminalPhase,
+  TranscriptReq,
+  WslStatus
 } from '../shared/types'
 import { permissionLabelOf, profileLabel } from '../shared/profile'
-import { buildChildControlInjection, buildPresentInjection } from '../shared/skillPrompts'
+import { buildChildControlInjection, buildPresentInjection, buildTaskNameInjection } from '../shared/skillPrompts'
 import { loadConfig, saveConfig } from './config/store'
 import { cancelDataDirectoryMigration, dataDirectoryErrorMessage, getDataDirectory, prepareDataDirectoryMigration } from './config/dataDirectory'
 import { DEFAULT_CONFIG, validateAppConfig } from './config/schema'
 import { UpdateManager } from './update/manager'
-import { detectAll, getCliBin } from './cli/detect'
-import { manageCli } from './cli/management'
+import { detectAll, getCliBin, invalidateCliResolved } from './cli/detect'
+import { applyLatest, attachLatest, installWslNode, manageCli } from './cli/management'
 import { testCliModel } from './cli/models'
 import { buildLaunch } from './cli/launch'
+import { allEnvs, bridgeClientOf, cachedFsHomes, envForShell, envKey, envLabelOf, hookEnvs, invalidateWslEnv, probeBridgeFromWsl, windowsEnv, type CliEnv } from './cli/env'
 import { getAdapter } from './cli/registry'
 import { TerminalManager } from './pty/terminals'
+import { clearHookScripts, installManagedHooks, piExtensionPath, uninstallManagedHooks, writeEndpoint } from './hooks/managed'
+import { decideApproval, parseHookReport } from './hooks/report'
 import { openNativeTerminal } from './pty/external'
+import { wslStatus } from './pty/shells'
+import { releaseWake, setAwake } from './wake'
+import { LATEST_TTL, readCache, readLatest, writeCache, writeLatest } from './cli/cache'
 
-import { toShellLine } from './util'
+import { toShellLine, warnOnce } from './util'
 import { startBridge, bridgePort } from './bridge/server'
 import type { BridgeHandlers } from './bridge/server'
+import {
+  disposeHud,
+  executeAction,
+  getWindowsList,
+  isEmergencyTripped,
+  reportStatus,
+  resetEmergencyTrip,
+  takeScreenshot
+} from './computer'
+import type {
+  ComputerActionRequest,
+  ComputerScreenshotOptions,
+  ComputerStatusReport
+} from './computer'
 import { ReviewRunner } from './review/runner'
 import { generateSkillFiles } from './skills/generator'
 import { injectSkills } from './skills/injector'
+import { clearCliRules, writeCliRules } from './skills/rules'
 import { ChangesService } from './git/changes'
 import { HistoryStore } from './sessions/history'
 import { discoverSessions } from './sessions/discover'
 import { readTranscript } from './sessions/transcripts'
 import { OutputStore } from './outputs/store'
+import { installOutputsProtocol } from './outputs/protocol'
 import { PROMPT_LEAD, removePromptFile, writePromptFile } from './prompts/promptFile'
 import { ensureSessionWorkspace, workspaceRelativePath } from './sessions/workspace'
 import { NotesStore } from './notes/store'
 import { registerNoteCapture } from './notes/capture'
+import { disposeNoteWindow, openNoteWindow, setNoteWindowPinned, takeNoteDraft } from './notes/window'
 import { cleanupUnusedAssets, clipboardFilePaths, installNotesProtocol, readClipboardForNote, readNoteAsset, saveClipboardImage } from './notes/assets'
 import { registerSsh } from './ssh'
 import { registerDatabase } from './database'
@@ -84,39 +117,184 @@ function bridgeUrl(): string {
 }
 
 /**
- * 把当前配置渲染成 skills，注入配置里出现过的每个 CLI。
+ * 托管 hooks 在每个环境上的实际落地情况（envKey → 说明）。
+ * 装不成必须让用户看见 —— 面板上标「已上报」而底下根本收不到事件，比不装更糟。
  */
-function syncSkills(cfg: AppConfig, sshEnabled: boolean, databaseEnabled: boolean, extra: Iterable<CliId> = []): void {
-  const files = generateSkillFiles(cfg, bridgeUrl(), sshEnabled, databaseEnabled)
-  const targets = new Set<CliId>(extra)
-  for (const profile of cfg.cliConfigs) targets.add(profile.cli)
+const hookNotes = new Map<string, string>()
+
+/**
+ * 该环境写进 CLI 的命令正文要用哪种 shell 方言。
+ * 发行版里不是无脑写 `curl`：NAT 网络下发行版自己的 127.0.0.1 打不到宿主上的 bridge，
+ * 只有 Windows 的 curl.exe 打得通（实测 200），所以先探一次、再决定命令名与正文写法 ——
+ * 不探就照旧写 curl，主 CLI 的改名、下发、查询会一个都发不出去。
+ */
+export async function dialectOf(env: CliEnv): Promise<SkillDialect> {
+  if (env.runtime !== 'wsl') return WIN_DIALECT
+  return (await bridgeClientOf(env, bridgePort())) === 'curl.exe' ? WSL_HOST_DIALECT : WSL_DIALECT
+}
+
+/**
+ * 当前检测/启动面向的环境。选了 WSL 但本机没有可用发行版时，返回一个带 resolveError
+ * 的 WSL 环境 —— 面板据此如实显示「进不去发行版」，绝不退成 Windows 结果糊弄用户。
+ */
+export async function detectEnv(request?: CliDetectRequest): Promise<CliEnv> {
+  const cfg = loadConfig()
+  const terminal = request?.terminal ?? cfg.terminal
+  const distro = request?.wslDistro ?? cfg.wslDistro
+  const force = request?.force === true
+  if (terminal !== 'wsl') return windowsEnv()
+  const env = await envForShell(terminal, distro, force)
+  if (env) return env
+  return {
+    runtime: 'wsl',
+    distro,
+    home: '',
+    posixHome: '',
+    resolveError: '本机没有可用的 WSL 发行版（wsl --list 查不到发行版），请启用 WSL 或在设置里切回 PowerShell'
+  }
+}
+
+/**
+ * 保存配置后彻底没人用的 CLI 类型：某个档案被删掉或改了类型，且新配置里再没有别的档案用它。
+ * 这些 CLI 的目录里可能还留着上一代命令，不摘掉就是一批能调用却已失效的重复命令。
+ * 仍被某个档案引用（只是没当主 CLI）的不算 —— 换主 CLI 不该顺手清掉别人的命令。
+ */
+function removedCliIds(previous: AppConfig, next: AppConfig): CliId[] {
+  const nextById = new Map(next.cliConfigs.map((profile) => [profile.id, profile.cli]))
+  const still = new Set(next.cliConfigs.map((profile) => profile.cli))
+  const gone = new Set<CliId>()
+  for (const profile of previous.cliConfigs) {
+    if (nextById.get(profile.id) === profile.cli) continue
+    gone.add(profile.cli)
+  }
+  return [...gone].filter((id) => !still.has(id))
+}
+
+/**
+ * 把当前配置渲染成 skills，只注入「当前终端环境里真正会用到的那个 CLI」。
+ *
+ * 以前是「Windows 常驻 + 选中的发行版」×「配置里出现过的每一个 CLI」双重全量：选了 WSL
+ * 也会把 Windows 家目录下每个 CLI 的目录重写一遍，用户在 Windows 侧清掉的目录下次启动
+ * 又被写回来。实际上本应用拉起的 CLI 全在同一个环境（runner 里子终端跟着主会话的终端选择
+ * 走），命令文件也只有主 CLI 会用到 —— 子 CLI 是被自动投递任务的，不敲 /myclis-*。
+ *
+ * 命令正文仍按环境出方言（PowerShell + curl.exe / bash + curl），因为发行版里的 CLI
+ * 照着 curl.exe 写命令发不出去。
+ *
+ * extra 是本次确定要启动的 CLI（launch 带的主 CLI），无条件写入；
+ * prune 是「不再注入」的旧 CLI，只摘本应用写过的命令，不重新写一份进去。
+ */
+async function syncSkills(
+  cfg: AppConfig,
+  extra: Iterable<CliId> = [],
+  prune: Iterable<CliId> = []
+): Promise<void> {
+  const env = await envForShell(cfg.terminal, cfg.wslDistro ?? '')
+  if (!env || !env.home) {
+    console.error('跳过该环境的命令注入', {
+      terminal: cfg.terminal,
+      distro: cfg.wslDistro,
+      reason: env?.resolveError ?? '本机没有可用的 WSL 发行版'
+    })
+    return
+  }
+  const mainId = cfg.launch.mainCliId?.trim() ?? ''
+  const mainCli = cfg.cliConfigs.find((profile) => profile.id === mainId)?.cli
+  const targets = new Set<CliId>(mainCli ? [mainCli] : [])
+  for (const id of extra) targets.add(id)
+  const files = generateSkillFiles(cfg, bridgeUrl(), await dialectOf(env))
   for (const id of targets) {
     const adapter = getAdapter(id)
-    if (adapter) injectSkills(adapter, files)
+    if (!adapter) continue
+    // 这个环境里没装这个 CLI 就别建目录：写进去它永远读不到，只会在用户家目录里留垃圾
+    if (!(await getCliBin(id, env))) {
+      console.error('跳过该 CLI 的命令注入：当前环境里没检测到它', { cli: id, env: envLabelOf(env) })
+      continue
+    }
+    injectSkills(adapter, files, env.home)
+  }
+  for (const id of prune) {
+    if (targets.has(id)) continue
+    const adapter = getAdapter(id)
+    if (adapter) injectSkills(adapter, [], env.home)
   }
 }
 
 /**
  * IPC 通道统一注册处（所有通道在这里汇总，模块实现放各自目录）。
  */
+/** 这些阶段算「会话还活着」：done / error 是终态；纯 shell 面板不算任务 */
+const WAKE_PHASES: TerminalPhase[] = ['booting', 'ready', 'delivering', 'running']
+
+/**
+ * 有 CLI 会话在跑就阻止系统睡眠，全部结束立刻释放。
+ * 用户关掉开关时按系统电源策略走，不在后台留 blocker。
+ */
+function syncWake(sessions: SessionSummary[]): void {
+  const busy = sessions.some((item) => item.role !== 'shell' && WAKE_PHASES.includes(item.runtime.phase))
+  setAwake(loadConfig().preventSleep !== false && busy)
+}
+
 export function registerIpc(getWin: () => BrowserWindow | null): () => void {
   cleanupPasteImages()
   let disposed = false
   const syncManagedSkills = async (): Promise<void> => {
-    const [sshEnabled, databaseEnabled] = await Promise.all([ssh.skillEnabled(), database.skillEnabled()])
-    if (!disposed) syncSkills(loadConfig(), sshEnabled, databaseEnabled)
+    if (!disposed) await syncSkills(loadConfig())
   }
-  const ssh = registerSsh(getWin, syncManagedSkills)
-  const database = registerDatabase(getWin, ssh.service, () => loadConfig().workDirs, syncManagedSkills)
+  // 托管 hooks：开关开着就把上报脚本写进 CLI 的用户配置，关掉就摘干净。
+  // 端口每次都重写 —— CLI 那边的长会话是现读 endpoint 文件的，应用重启换了端口也还能报上来。
+  // 每个环境各写自己那套配置：Windows 与发行版的家目录相对结构一致，command 的路径形态不同。
+  const syncManagedHooks = async (cfg: AppConfig = loadConfig()): Promise<void> => {
+    try {
+      if (!cfg.agentHooks.enabled) {
+        for (const env of await hookEnvs(cfg.terminal, cfg.wslDistro)) uninstallManagedHooks(env)
+        clearHookScripts()
+        // 规则文件与 hooks 同进同退：任务上报关了，塞进用户全局规则里的 bridge 地址也该一并撤掉
+        clearCliRules((await allEnvs(cfg.terminal, cfg.wslDistro)).map((env) => env.home).filter((home): home is string => !!home))
+        hookNotes.clear()
+        return
+      }
+      writeEndpoint(bridgePort())
+      hookNotes.clear()
+      for (const env of await hookEnvs(cfg.terminal, cfg.wslDistro)) {
+        if (!env.home) {
+          hookNotes.set(envKey(env), `无法进入该环境写托管 hooks：${env.resolveError ?? '家目录未解析'}`)
+          continue
+        }
+        // 发行版内可达性必须实测：NAT 网络下 127.0.0.1 打不通，写进去只是一堆收不到事件的死条目
+        if (env.runtime === 'wsl') {
+          const probe = await probeBridgeFromWsl(env, bridgePort())
+          if (!probe.ok) {
+            hookNotes.set(envKey(env), probe.reason ?? '发行版内访问不到本机 bridge，未装 WSL 侧托管 hooks')
+            continue
+          }
+        }
+        // 只给该环境里真装了的 CLI 写配置：没装的东西凭空多出一份用户配置是脏的
+        const statuses = await detectAll(env)
+        const installed = statuses.filter((status) => status.installed).map((status) => status.id)
+        if (!installed.length) {
+          hookNotes.set(envKey(env), `${envLabelOf(env)} 内没有已安装的 CLI，未写托管 hooks`)
+          continue
+        }
+        installManagedHooks(installed, env)
+      }
+    } catch (error) {
+      console.error('同步托管 hooks 失败', error)
+    }
+  }
+  const ssh = registerSsh(getWin)
+  const database = registerDatabase(getWin, ssh.service, () => loadConfig().workDirs)
   const send: (channel: string, payload: unknown) => void = (channel, payload) => {
     getWin()?.webContents.send(channel, payload)
+    // 会话状态一变就重算「要不要阻止系统睡眠」；全部结束或退出应用必须释放
+    if (channel === CH.sessionsChanged) syncWake(payload as SessionSummary[])
   }
   const terminals = new TerminalManager(send)
   manager = terminals
   const history = new HistoryStore(send)
   const changes = new ChangesService(send)
   const notes = new NotesStore(send)
-  const noteCapture = registerNoteCapture(notes, getWin)
+  const noteCapture = registerNoteCapture(getWin)
   // 自定义协议只在 ready 之后能接管；它只按 noteId 查路径，渲染层传不了任意路径
   installNotesProtocol((id) => notes.list().find((item) => item.id === id))
   terminals.onTerminalExit((info) => {
@@ -130,6 +308,7 @@ export function registerIpc(getWin: () => BrowserWindow | null): () => void {
     }
   })
   terminals.onNativeId((termId, nativeSessionId) => history.recordNativeId(termId, nativeSessionId))
+  terminals.onSessionHead((termId, head) => history.recordSessionHead(termId, head))
   // CLI 停止输出：走系统通知提醒用户回来（开关在设置页，默认开）
   terminals.onIdle((info, silentMs) => {
     if (!loadConfig().notifications?.cliIdle || !Notification.isSupported()) return
@@ -149,10 +328,31 @@ export function registerIpc(getWin: () => BrowserWindow | null): () => void {
     note.show()
   })
   const outputs = new OutputStore(terminals, send)
+  // 视频产物的播放：协议只按 artifactId 反查已发布的视频路径，渲染层传不了任意路径
+  installOutputsProtocol((id) => outputs.videoPath(id))
   const runner = new ReviewRunner(terminals, history, outputs)
 
   // bridge：skills 触发 -> 按主会话快照拉起子终端；之后的查询、等待、重试都按 runId 走。
   // 端口固定 127.0.0.1 随机。
+  /**
+   * 改名统一出口：校验名称 → 落还在跑的终端（顺带广播存活快照）→ 写历史记录，两处显示才一致。
+   * allowEnded=false（bridge 上报）只认还在跑的主会话：改名是把名字写到某条会话上，
+   * 猜错目标比直接失败更糟；界面里点到的可能是已经结束的历史会话，那时只改记录。
+   */
+  const renameSession = (
+    sessionId: string,
+    rawName: string,
+    allowEnded: boolean
+  ): { sessionId: string; name: string } => {
+    const id = sessionId.trim()
+    const name = normalizeSessionName(rawName)
+    if (!name) throw new Error('会话名称不能为空')
+    if (terminals.mainById(id)) terminals.rename(id, name)
+    else if (!allowEnded) throw new Error(`会话标识无效、或它不是主会话：${id}`)
+    else if (!history.find(id)) throw new Error('会话记录不存在或已被移除')
+    history.recordManualName(id, name)
+    return { sessionId: id, name }
+  }
   const bridgeHandlers: BridgeHandlers = {
     onTrigger: (kind, request) => runner.run(kind, request),
     onPresent: async (request) => {
@@ -165,21 +365,61 @@ export function registerIpc(getWin: () => BrowserWindow | null): () => void {
     onChildren: (sessionId) => runner.children(sessionId),
     onChildResume: (sessionId, termId) => runner.resumeChild(sessionId, termId),
     onChildApproval: (sessionId, termId, approvalId, option) => runner.chooseApproval(sessionId, termId, approvalId, option),
+    // 改名：只认在跑的主会话，不回退到「该目录最近的会话」
+    onRename: (sessionId, name) => renameSession(sessionId, name, false),
     onSsh: (req, res) => ssh.service.handleHttp(req, res),
-    onDatabase: (req, res) => database.service.handleHttp(req, res)
+    onDatabase: (req, res) => database.service.handleHttp(req, res),
+    // CLI 侧 hook 上报：认得出就补到终端状态上，PreToolUse 另外回裁决
+    onHookReport: async (payload) => {
+      const event = parseHookReport(payload)
+      if (!event) {
+        // 认不出事件名此前是纯静默的：排查时只能看到「hook 没生效」，看不到为什么
+        const keys = payload && typeof payload === 'object' ? Object.keys(payload as Record<string, unknown>) : []
+        warnOnce('hook-report-unparsed', 'hook 上报认不出事件名，已丢弃', { keys: keys.slice(0, 12).join(',') })
+        return undefined
+      }
+      // 认领到的终端才知道是哪个 CLI 报的：codex / pi 不认裁决，回 allow 也没用
+      const cli = terminals.applyHookEvent(event)
+      const adapter = cli ? getAdapter(cli) : undefined
+      // 放行要同时满足三件事：上报认领到了某个终端、开关开着、这一家认裁决（codex / pi 卡在最后一条）
+      const cfg = loadConfig().agentHooks
+      const allow = !!cli && cfg.enabled && cfg.autoApprove[cli] === true
+      return decideApproval(
+        event,
+        allow,
+        adapter?.hookSupportsDecision !== false,
+        adapter?.hookDecisionFormat ?? 'hookSpecificOutput'
+      )
+    },
+    onComputerScreenshot: (sessionId, displayId, workDir) =>
+      takeScreenshot({ sessionId, displayId, workDir }),
+    onComputerAction: (req) =>
+      executeAction(req as ComputerActionRequest),
+    onComputerWindows: () =>
+      getWindowsList(),
+    onComputerStatus: async (req) => {
+      await reportStatus(req as ComputerStatusReport)
+      return { ok: true }
+    }
   }
-  void startBridge(bridgeHandlers).then(syncManagedSkills).catch((error: unknown) => {
-    console.error('启动本机 bridge 或同步命令失败', error)
-    if (!disposed) void dialog.showMessageBox({ type: 'warning', title: '命令未同步',
-      message: '启动时同步命令失败，请在「命令」页检查并重新同步。不会结束现有 CLI 会话。' })
-      .catch((cause: unknown) => console.error('显示命令同步提醒失败', cause))
-  })
+  void startBridge(bridgeHandlers)
+    .then(() => {
+      void syncManagedSkills()
+      void syncManagedHooks()
+    })
+    .catch((error: unknown) => {
+      console.error('启动本机 bridge 或同步命令失败', error)
+      if (!disposed) void dialog.showMessageBox({ type: 'warning', title: '命令未同步',
+        message: '启动时同步命令失败，请在「命令」页检查并重新同步。不会结束现有 CLI 会话。' })
+        .catch((cause: unknown) => console.error('显示命令同步提醒失败', cause))
+    })
 
   ipcMain.handle(CH.bridgeInfo, () => ({ port: bridgePort(), baseUrl: `http://127.0.0.1:${bridgePort()}`,
     appVersion: app.getVersion(), appPath: app.getAppPath(), packaged: app.isPackaged }))
   ipcMain.handle(CH.skillsSync, async () => {
     await startBridge(bridgeHandlers)
     await syncManagedSkills()
+    await syncManagedHooks()
   })
 
   // ---- 配置 ----
@@ -223,8 +463,9 @@ export function registerIpc(getWin: () => BrowserWindow | null): () => void {
     await startBridge(bridgeHandlers)
     // CLI 档案被删除或改类型时，也要到旧 CLI 目录删除不再启用的命令。
     const previous = loadConfig()
-    const previousCliIds = previous.cliConfigs.map((profile) => profile.cli)
-    syncSkills(cfg, await ssh.skillEnabled(), await database.skillEnabled(), previousCliIds)
+    await syncSkills(cfg, [], removedCliIds(previous, cfg))
+    // hooks 只在开关/策略真的变了时动用户配置，避免每次保存都重写一遍 settings.json
+    if (JSON.stringify(previous.agentHooks) !== JSON.stringify(cfg.agentHooks)) await syncManagedHooks(cfg)
     await ssh.revokeRemovedProjects(previous.workDirs, cfg.workDirs)
     await database.revokeRemovedProjects(previous.workDirs, cfg.workDirs)
     return noteCapture.save(cfg)
@@ -238,6 +479,27 @@ export function registerIpc(getWin: () => BrowserWindow | null): () => void {
     if (opts?.create) properties.push('createDirectory')
     const res = await dialog.showOpenDialog(win, { properties })
     return res.canceled ? null : res.filePaths[0]
+  })
+
+  ipcMain.handle(CH.dirOpen, async (_e, dir: string) => {
+    if (!dir) throw new Error('目录路径为空')
+    const message = await shell.openPath(dir)
+    if (message) throw new Error(message)
+  })
+
+  // 目录创建时间：导轨默认排序用。异步 stat —— 挂死的网络盘不能按住主进程；取不到（不存在 / 文件系统没有创建时间）记 0
+  ipcMain.handle(CH.dirTimes, async (_e, p: { dirs?: string[] }) => {
+    const out: Record<string, number> = {}
+    await Promise.all(
+      (p?.dirs ?? []).map(async (dir) => {
+        try {
+          out[dir] = (await stat(dir)).birthtimeMs || 0
+        } catch {
+          out[dir] = 0
+        }
+      })
+    )
+    return out
   })
 
   ipcMain.handle(CH.pasteFiles, (): string[] => {
@@ -256,18 +518,155 @@ export function registerIpc(getWin: () => BrowserWindow | null): () => void {
     }
   })
 
-  // ---- CLI 检测 ----
-  ipcMain.handle(CH.cliDetect, () => detectAll())
-  ipcMain.handle(CH.cliManage, (_e, request: { cli: CliId; action: 'install' | 'upgrade' }) => manageCli(request, detectAll))
+  // ---- CLI 检测：面板跟随终端选择，选了 WSL 就检测发行版内的原生安装 ----
+  /**
+   * CLI 检测分两级出结果：
+   * 1. 「装没装 + 当前版本号」—— 同步探测，第一次没缓存时必须等它（启动页在转圈）；
+   * 2. 「npm 上有没有新版本」—— 一律异步，受网络影响最大（官方源不通要跑满两级超时），
+   *    单独落盘一份缓存，查到后推一次给面板，首屏用上次查到的值先显示。
+   */
+
+  /** 渲染层当前在看的环境：后台刷新只推这一个，别把发行版的结论推给 Windows 面板 */
+  let panelEnv: CliEnv | null = null
+
+  /** 补上 hook 能力与「托管 hooks 在这个环境装没装上」的说明 */
+  const detail = (env: CliEnv, rawStatuses: CliStatus[]): CliStatus[] => {
+    // 托管 hooks 装不成（进不去发行版 / NAT 网络打不通 bridge）要在面板上如实标出来
+    const note = hookNotes.get(envKey(env))
+    // 自动同意那一行要不要禁用，只有主进程知道：能力写在 adapter 上，环境限制也在它身上
+    const detailed = rawStatuses.map((status) => {
+      const adapter = getAdapter(status.id)
+      const target = adapter?.hookConfig?.(env.home)
+      // pi 没有用户配置可写，靠命令行加载扩展上报，也算这套 hook 能用
+      const installable = !!adapter?.hookConfig || !!adapter?.hookExtensionArgs
+      const envAllowed = !target?.environments || target.environments.includes(env.runtime)
+      return {
+        ...status,
+        hookDecision: adapter?.hookSupportsDecision !== false,
+        hookEnvAvailable: installable && envAllowed
+      }
+    })
+    return note ? detailed.map((status) => ({ ...status, diagnostics: [...(status.diagnostics ?? []), note] })) : detailed
+  }
+
+  /**
+   * 探一次并把结论落进缓存。
+   * 安装 / 升级这类会改变安装情况的动作必须走这里：缓存不刷新的话，下次启动铺给用户的
+   * 还是上一次的旧结论（装好了却显示没装）。它们同时要给 force —— 验收不能复用
+   * 安装开始之前那一趟的结论。
+   */
+  const detectFresh = async (env: CliEnv, force = false): Promise<CliStatus[]> => {
+    const statuses = await detectAll(env, force)
+    const unreachable = env.runtime === 'wsl' && (!env.home || Boolean(env.resolveError) || statuses.every((s) => s.envUnavailable))
+    if (!unreachable) {
+      writeCache(env, statuses)
+    }
+    return statuses
+  }
+
+  /** 首屏口径：有没有新版用上一次查到的值（过期就不给），不发网络、不起子进程 */
+  const withCachedLatest = (statuses: CliStatus[]): CliStatus[] => {
+    const latest = readLatest()
+    const now = Date.now()
+    return statuses.map((status) => {
+      const hit = latest[status.id]
+      return applyLatest(status, hit && now - hit.at < LATEST_TTL ? hit.version : undefined)
+    })
+  }
+
+  /** 异步补远端版本号：网络与原生升级核对都在这趟里，落盘后推一次完整状态给面板 */
+  const refreshLatest = async (env: CliEnv, statuses: CliStatus[]): Promise<void> => {
+    const full = await attachLatest(statuses)
+    const at = Date.now()
+    const latest = readLatest()
+    for (const status of full) {
+      if (status.latestVersion) latest[status.id] = { version: status.latestVersion, at }
+    }
+    writeLatest(latest)
+    const unreachable = env.runtime === 'wsl' && (!env.home || Boolean(env.resolveError) || full.every((s) => s.envUnavailable))
+    if (!unreachable) {
+      writeCache(env, full)
+    }
+    if (panelEnv && envKey(panelEnv) === envKey(env)) send(CH.cliStatusChanged, detail(env, full))
+  }
+
+  /** 一个环境的完整刷新：探测 → 补版本号 → 落缓存 → 推面板 */
+  const refreshEnv = async (env: CliEnv): Promise<void> => {
+    try {
+      await refreshLatest(env, await detectFresh(env))
+    } catch (error) {
+      console.error('后台刷新 CLI 状态失败', error)
+    }
+  }
+
+  /**
+   * 把所有环境刷一遍：Windows 常驻 + 当前选中的发行版。
+   * 同一环境的并发探测在 detectAll 里合并，所以这趟不会跟面板首屏、托管 hooks 重复起子进程。
+   */
+  const refreshAllEnvs = (): void => {
+    void (async () => {
+      try {
+        const cfg = loadConfig()
+        for (const env of await allEnvs(cfg.terminal, cfg.wslDistro)) await refreshEnv(env)
+      } catch (error) {
+        console.error('批量刷新 CLI 状态失败', error)
+      }
+    })()
+  }
+
+  ipcMain.handle(CH.cliDetect, async (_e, request?: CliDetectRequest) => {
+    const isForce = request?.force === true
+    if (isForce) {
+      invalidateWslEnv(request?.wslDistro)
+      invalidateCliResolved()
+    }
+    const env = await detectEnv(request)
+    panelEnv = env
+    const cached = isForce ? null : readCache(env)
+    if (cached) {
+      // 有缓存先把结论返回让面板立刻有内容，探测与查新版本都在后台补
+      const result = detail(env, withCachedLatest(cached))
+      Promise.resolve().then(() => refreshEnv(env))
+      return result
+    }
+    // 强制重新检测或一份缓存都没有：这趟必须等现场探测完成，并直接返回新鲜结果
+    const statuses = await detectFresh(env, isForce)
+    Promise.resolve().then(async () => {
+      try {
+        await refreshLatest(env, statuses)
+      } catch (error) {
+        console.error('后台查询最新版本失败', error)
+      }
+    })
+    return detail(env, withCachedLatest(statuses))
+  })
+  ipcMain.handle(CH.cliManage, async (_e, request: { cli: CliId; action: 'install' | 'upgrade' }) => {
+    const env = await detectEnv()
+    return manageCli(request, () => detectFresh(env, true), env)
+  })
+  // 发行版内缺 Linux 版 Node.js 时的一键安装：装完 Node 可顺带续装那个本来要装的 CLI
+  ipcMain.handle(CH.cliNodeInstall, async (_e, request: { cli?: CliId }) => {
+    const env = await detectEnv()
+    return installWslNode(env, request?.cli, () => detectFresh(env, true))
+  })
   // 模型测试：起一次 CLI 子进程拿结果，失败原因一律回给渲染层展示
-  ipcMain.handle(CH.cliModelTest, (_e, req: { cli: CliId; model: string }) =>
-    testCliModel({ cli: req.cli, model: typeof req.model === 'string' ? req.model : '' })
+  ipcMain.handle(CH.cliModelTest, async (_e, req: { cli: CliId; model: string }) =>
+    testCliModel({ cli: req.cli, model: typeof req.model === 'string' ? req.model : '' }, await detectEnv())
   )
 
   // ---- 会话：进入主界面（主终端） ----
   ipcMain.handle(
     CH.sessionStart,
-    async (event, payload: { workDir: string; profileId: string; resumeSessionId?: string; initialPrompt?: string; noteIds?: string[]; allowCrossDirNotes?: boolean }) => {
+    async (event, payload: {
+      workDir: string
+      /** 子项目目录：不在这里执行，只把绝对路径写进提示词并在任务栏并列展示 */
+      extraWorkDirs?: string[]
+      profileId: string
+      resumeSessionId?: string
+      initialPrompt?: string
+      noteIds?: string[]
+      allowCrossDirNotes?: boolean
+    }) => {
       if (payload.allowCrossDirNotes === true) {
         const win = getWin()
         if (!win || event.sender !== win.webContents || event.senderFrame !== win.webContents.mainFrame) throw new Error('不允许从此窗口跨目录发送便签')
@@ -277,13 +676,31 @@ export function registerIpc(getWin: () => BrowserWindow | null): () => void {
       const workDir = payload.workDir?.trim() ?? ''
       // 目录没了 node-pty 只会抛一句看不懂的 spawn 错误，这里先拦住
       if (!workDir || workDir === DEFAULT_NOTES_DIR || !existsSync(resolve(workDir))) throw new Error(`工作目录不存在：${workDir || '（未选择）'}`)
+      // 子项目只在提示词里出现：去重、排除主项目与便签占位目录，目录不存在就不让它悄悄混进提示词
+      const dirKey = (p: string): string => p.replace(/[\\/]+$/, '').toLowerCase()
+      const workKey = dirKey(workDir)
+      const seenExtra = new Set<string>()
+      const extraWorkDirs: string[] = []
+      for (const raw of payload.extraWorkDirs ?? []) {
+        const dir = typeof raw === 'string' ? raw.trim() : ''
+        if (!dir || dir === DEFAULT_NOTES_DIR) continue
+        const key = dirKey(dir)
+        if (key === workKey || seenExtra.has(key)) continue
+        if (!existsSync(resolve(dir))) throw new Error(`子项目目录不存在：${dir}`)
+        seenExtra.add(key)
+        extraWorkDirs.push(dir)
+      }
       if (payload.noteIds !== undefined) notes.validateSelection(workDir, payload.noteIds, payload.allowCrossDirNotes === true)
       const profile = cfg.cliConfigs.find((item) => item.id === payload.profileId)
       if (!profile) throw new Error(`未知 CLI 设置：${payload.profileId}`)
       const adapter = getAdapter(profile.cli)
       if (!adapter) throw new Error(`未知 CLI：${profile.cli}`)
-      const bin = await getCliBin(profile.cli)
-      if (!bin) throw new Error(`未检测到 ${adapter.label}，请先安装`)
+      // 启动环境跟随终端选择：WSL 终端里必须用发行版内的原生安装，Windows 路径敲进 bash 只会报错
+      const env = await detectEnv({ terminal: cfg.terminal, wslDistro: cfg.wslDistro })
+      if (env.resolveError) throw new Error(env.resolveError)
+      const dialect = await dialectOf(env)
+      const bin = await getCliBin(profile.cli, env)
+      if (!bin) throw new Error(`未检测到 ${envLabelOf(env)} 内的 ${adapter.label}，请先在该环境安装`)
       const model = profile.model?.trim() ?? ''
       const profilesById = new Map(cfg.cliConfigs.map((item) => [item.id, item]))
       const pickMany = (ids: string[]) =>
@@ -299,7 +716,7 @@ export function registerIpc(getWin: () => BrowserWindow | null): () => void {
 
       // 1) 保证 bridge 就绪 2) 按启动页分配增删主 CLI commands
       await startBridge(bridgeHandlers)
-      syncSkills(cfg, await ssh.skillEnabled(), await database.skillEnabled(), [profile.cli])
+      await syncSkills(cfg, [profile.cli])
 
       // 启动注入只给主终端；子 CLI 由 review/runner 拉起，不带。
       // 会话 id 先定下来：注入里的发布地址要用它，终端创建也用它，两边必须是同一个。
@@ -315,11 +732,21 @@ export function registerIpc(getWin: () => BrowserWindow | null): () => void {
       ensureSessionWorkspace(workDir, workspaceSessionId)
       const sessionDir = workspaceRelativePath(workspaceSessionId)
       const present = cfg.injections.find((item) => item.builtinKind === 'present' && item.enabled)
+      const taskName = cfg.injections.find((item) => item.builtinKind === 'taskname' && item.enabled)
+      // 子项目不在当前工作目录里：把绝对路径写进系统提示（反斜杠换成 /，命令行带 backslash 会被 shell 吃掉）
+      const subPrompt = extraWorkDirs.length > 0
+        ? `本次任务同时关联以下子项目目录（绝对路径）：${extraWorkDirs.map((d) => d.replace(/\\/g, '/')).join('、')}。主项目就是当前工作目录 ${workDir.replace(/\\/g, '/')}；子项目不在当前工作目录内，需要读写它们的文件时直接用上面的绝对路径，不要 cd 过去，也不要把它们当作当前工作目录。`
+        : ''
       const extraPrompt = [
         `本会话目录是 ${sessionDir}，已在工作目录下创建。所有临时文件、请求、审批和产出只写这里，requests、results、prompts 在其下。命令文档中的 <本会话目录> 必须替换为这个路径，不要扫描其他会话目录或旧的公共目录。`,
-        buildChildControlInjection(bridgeUrl(), termId, sessionDir),
-        present ? buildPresentInjection(bridgeUrl(), termId, sessionDir) : ''
+        subPrompt,
+        buildChildControlInjection(bridgeUrl(), termId, dialect, sessionDir),
+        present ? buildPresentInjection(bridgeUrl(), termId, dialect, sessionDir) : '',
+        taskName ? buildTaskNameInjection() : ''
       ].join(' ')
+      // 没有 --append-system-prompt 的 CLI（agy）改走它会自动加载的那份用户级规则文件：
+      // 内容照样是本次会话的这份，只是落点从命令行换成了 md（见 skills/rules.ts 的整块替换策略）
+      writeCliRules(adapter, env.home, extraPrompt)
 
       // 层1 投递：正文写进工作目录内的临时文件，命令行只带引导语和相对路径。
       // 适配器没声明 initialPromptArgs 时退回粘贴链路（autoPrompt 照旧）。
@@ -334,7 +761,9 @@ export function registerIpc(getWin: () => BrowserWindow | null): () => void {
         profile.permissionMode,
         payload.resumeSessionId,
         extraPrompt,
-        promptFile ? { file: promptFile.rel, lead: PROMPT_LEAD } : undefined
+        promptFile ? { file: promptFile.rel, lead: PROMPT_LEAD } : undefined,
+        // 上报扩展只在开了「任务上报」时才挂进命令行（pi 这类没有 settings hooks 的 CLI）
+        cfg.agentHooks.enabled ? piExtensionPath(env) : undefined
       )
       let info
       try {
@@ -358,10 +787,15 @@ export function registerIpc(getWin: () => BrowserWindow | null): () => void {
           cli: profile.cli,
           model: model || undefined,
           workDir,
+          extraWorkDirs,
           shell: cfg.terminal,
+          wslDistro: cfg.wslDistro,
+          cliHome: env.home,
           initialCommand: toShellLine(launch.args, cfg.terminal),
           concealBoot: true,
           nativeSessionId: launch.nativeSessionId,
+          // 接旧对话时把它手动改过的名称一起带过来，否则改名只在历史里看得见
+          manualName: prior?.manualName,
           handshake: adapter.startupHandshake,
           delivery: adapter.delivery,
           // 层1 时这里只作指纹用，不再往输入框粘贴
@@ -398,6 +832,15 @@ export function registerIpc(getWin: () => BrowserWindow | null): () => void {
       }
       // 主终端一拉起就开始盯着工作目录的 git 变更
       changes.track(workDir)
+      // 便签窗口这类独立窗口拉起的会话：主窗口可能不在前台（甚至在工作台里），
+      // 推它一把直接打开这个终端，否则用户点完「发送」看不到任何反应。
+      const mainWin = getWin()
+      if (mainWin && event.sender !== mainWin.webContents) {
+        if (mainWin.isMinimized()) mainWin.restore()
+        mainWin.show()
+        mainWin.focus()
+        mainWin.webContents.send(CH.sessionFocus, { sessionId: info.id, workDir, cli: profile.cli, profileId: profile.id })
+      }
       return { sessionId: info.id }
     }
   )
@@ -407,7 +850,9 @@ export function registerIpc(getWin: () => BrowserWindow | null): () => void {
   // ---- 会话历史与 transcript ----
   ipcMain.handle(CH.historyList, () => history.list())
   ipcMain.handle(CH.historyDelete, (_e, sessionId: string) => history.remove(sessionId))
-  ipcMain.handle(CH.sessionDiscover, (_e, req: DiscoverReq) => {
+  ipcMain.handle(CH.sessionRename, (_e, payload: { sessionId?: string; name?: string }) =>
+    renameSession(String(payload?.sessionId ?? ''), String(payload?.name ?? ''), true))
+  ipcMain.handle(CH.sessionDiscover, async (_e, req: DiscoverReq) => {
     const mine = new Set<string>()
     for (const record of history.list()) {
       if (record.nativeSessionId) mine.add(`${record.cli}|${record.nativeSessionId}`)
@@ -415,7 +860,9 @@ export function registerIpc(getWin: () => BrowserWindow | null): () => void {
         if (child.nativeSessionId) mine.add(`${child.cli}|${child.nativeSessionId}`)
       }
     }
-    return discoverSessions(req, mine)
+    // Windows 与发行版各有各的会话目录：只扫一边，另一半的历史就凭空消失了
+    const cfg = loadConfig()
+    return discoverSessions(req, mine, await allEnvs(cfg.terminal, cfg.wslDistro))
   })
   ipcMain.handle(CH.transcriptRead, (_e, req: TranscriptReq) => readTranscript(req))
 
@@ -427,11 +874,17 @@ export function registerIpc(getWin: () => BrowserWindow | null): () => void {
     noteCapture.selectLocal(payload)
   })
   ipcMain.handle(CH.notesReorder, (_e, payload: { workDir: string; ids: string[] }) => notes.reorder(payload.workDir, payload.ids))
+  // 便签独立窗口：打开（可带正文）、取走攒着的草稿
+  ipcMain.handle(CH.noteWindowOpen, (_e, payload?: { text?: string }) => {
+    openNoteWindow(typeof payload?.text === 'string' ? payload.text : undefined)
+  })
+  ipcMain.handle(CH.noteDraftTake, () => takeNoteDraft())
+  ipcMain.handle(CH.noteWindowPin, (_e, payload?: { pinned?: boolean }) => setNoteWindowPinned(payload?.pinned === true))
   ipcMain.handle(
     CH.notesAdd,
     (
       _e,
-      payload: { workDir: string; kind: NoteKind; content: string; title?: string }
+      payload: { workDir: string; kind: NoteKind; content: string; title?: string; remark?: NoteRemarkLink }
     ) => notes.add(payload)
   )
   ipcMain.handle(CH.notesUpdate, (_e, payload: { id: string; title?: string; content?: string; status?: NoteStatus }) =>
@@ -450,10 +903,16 @@ export function registerIpc(getWin: () => BrowserWindow | null): () => void {
   // 打开/定位便签引用的文件：路径同样由主进程从便签表里取，渲染层只给 id
   ipcMain.handle(CH.notesOpenFile, async (_e, payload: { noteId: string; reveal?: boolean }) => {
     const note = notes.list().find((item) => item.id === payload.noteId)
-    if (!note || note.kind !== 'file') throw new Error('这条便签没有可打开的文件')
-    if (payload.reveal) shell.showItemInFolder(note.content)
+    // file 类正文就是路径；remark 类取关联的产出文档（文件或网址）
+    const target = note?.kind === 'file' ? note.content : note?.kind === 'remark' ? note.remark?.path : undefined
+    if (!note || !target) throw new Error('这条便签没有可打开的文件')
+    if (/^https?:\/\//i.test(target)) {
+      await shell.openExternal(target)
+      return
+    }
+    if (payload.reveal) shell.showItemInFolder(target)
     else {
-      const message = await shell.openPath(note.content)
+      const message = await shell.openPath(target)
       if (message) throw new Error(message)
     }
   })
@@ -533,6 +992,11 @@ export function registerIpc(getWin: () => BrowserWindow | null): () => void {
     if (existsSync(absolute)) shell.showItemInFolder(absolute)
     else await shell.openPath(dirname(absolute))
   })
+  ipcMain.handle(
+    CH.gitChangeAct,
+    (_e, req: { workDir: string; action: GitChangeAction; paths: string[] }): Promise<GitActResult> =>
+      changes.act(req.workDir, req.action, req.paths ?? [])
+  )
   ipcMain.handle(CH.gitBranch, async (_e, workDir: string): Promise<string | null> => {
     try {
       return await new Promise<string | null>((resolve) => {
@@ -545,25 +1009,39 @@ export function registerIpc(getWin: () => BrowserWindow | null): () => void {
     }
   })
 
-  /** 在应用内的子终端区开一个纯 shell 面板（不弹系统窗口，也不写会话历史） */
-  const openShell = async (workDir: string, kind?: TerminalKind): Promise<void> => {
-    await terminals.create({
+  /** 开一个纯 shell 终端并返回它的 pty id（渲染层拿它登记成独立页卡） */
+  const openShell = async (workDir: string, kind?: TerminalKind): Promise<string> => {
+    const info = await terminals.create({
       role: 'shell',
       cli: 'shell',
       workDir,
-      shell: kind ?? loadConfig().terminal
+      shell: kind ?? loadConfig().terminal,
+      wslDistro: loadConfig().wslDistro
     })
+    return info.id
   }
 
-  ipcMain.handle(CH.termOpenShell, (_e, payload: { workDir: string; kind?: TerminalKind }): void => {
-    void openShell(payload.workDir, payload.kind)
-  })
+  ipcMain.handle(CH.termOpenShell, (_e, payload: { workDir: string; kind?: TerminalKind }): Promise<string> =>
+    openShell(payload.workDir, payload.kind)
+  )
 
   /** 用系统原生窗口打开同一份终端：同目录、同 Shell，CLI 会话还带上同一行启动命令 */
-  ipcMain.handle(CH.termOpenExternal, (_e, payload: { id: string }): void => {
+  ipcMain.handle(CH.termOpenExternal, async (_e, payload: { id: string }): Promise<void> => {
     const target = manager?.externalTarget(payload.id)
     if (!target) throw new Error('这个终端已经结束了，无法用原生窗口打开')
-    openNativeTerminal(target)
+    await openNativeTerminal(target)
+  })
+
+  /**
+   * WSL 可用性与发行版清单：设置页据此决定 WSL 选项能不能选、有哪些发行版。
+   * force=true 会重跑一次 wsl.exe —— WSL 后来才启动的场景必须走它，否则一直用启动时的旧结论。
+   */
+  ipcMain.handle(CH.wslStatus, (_e, force?: boolean): Promise<WslStatus> => {
+    if (force === true) {
+      invalidateWslEnv()
+      invalidateCliResolved()
+    }
+    return wslStatus(force === true)
   })
 
   /**
@@ -599,13 +1077,29 @@ export function registerIpc(getWin: () => BrowserWindow | null): () => void {
     return { path: file }
   })
 
-  // ---- 窗口标题栏（原生窗口按钮叠加层）配色跟随皮肤 ----
-  ipcMain.on(CH.titleBarTheme, (_e, p: { color: string; symbolColor: string }) => {
-    try {
-      getWin()?.setTitleBarOverlay({ color: p.color, symbolColor: p.symbolColor, height: TITLEBAR_OVERLAY_HEIGHT })
-    } catch {
-      // 未启用 titleBarOverlay 的窗口（或旧版 Electron）直接忽略
+  // ---- 窗口控制与最大化状态 ----
+  ipcMain.handle(CH.windowMinimize, () => {
+    getWin()?.minimize()
+  })
+  ipcMain.handle(CH.windowMaximize, () => {
+    const win = getWin()
+    if (!win) return
+    if (win.isMaximized()) {
+      win.unmaximize()
+    } else {
+      win.maximize()
     }
+  })
+  ipcMain.handle(CH.windowClose, () => {
+    getWin()?.close()
+  })
+  ipcMain.handle(CH.windowIsMaximized, () => {
+    return getWin()?.isMaximized() ?? false
+  })
+
+  // ---- 窗口标题栏配色（自绘顶栏后保留空操作以向下兼容） ----
+  ipcMain.on(CH.titleBarTheme, () => {
+    // 已改为渲染层自绘顶栏，保留该通道为空操作以兼容历史调用
   })
 
   // ---- 终端 IO ----
@@ -648,5 +1142,37 @@ export function registerIpc(getWin: () => BrowserWindow | null): () => void {
   ipcMain.handle(CH.termAttach, (_e, id: string) => manager?.attach(id) ?? '')
   ipcMain.on(CH.termDetach, (_e, p: { id: string }) => manager?.detach(p.id))
 
-  return () => { disposed = true; updates?.dispose(); noteCapture.dispose(); database.dispose(); ssh.dispose() }
+  ipcMain.handle(CH.computerScreenshot, (_e, opts?: ComputerScreenshotOptions) => takeScreenshot(opts))
+  ipcMain.handle(CH.computerResetEmergency, () => resetEmergencyTrip())
+  ipcMain.handle(CH.computerGetEmergency, () => isEmergencyTripped())
+
+  /*
+   * 后台定期刷新 CLI 安装情况：装/卸 CLI 大多发生在应用之外（用户在自己的终端里 npm -g），
+   * 不轮询的话面板上的结论会一直停在启动那一刻。只刷新缓存并推当前环境，前台无感。
+   * 60 秒一档：比它更密也只是反复起同一批子进程；定时器 unref，不拦着应用退出。
+   * 启动时先跑一遍，配上缓存，用户看到的版本号从「第二秒起」就是最新的。
+   */
+  const cliRefreshTimer = setInterval(refreshAllEnvs, 60_000)
+  cliRefreshTimer.unref?.()
+  refreshAllEnvs()
+
+  // 退出应用必须把 blocker 放掉，否则系统会一直不睡
+  return () => {
+    disposed = true
+    clearInterval(cliRefreshTimer)
+    releaseWake()
+    updates?.dispose()
+    noteCapture.dispose()
+    disposeNoteWindow()
+    database.dispose()
+    ssh.dispose()
+    disposeHud()
+    // 用户级规则是全局生效的：应用都退了，里面那串 bridge 地址就成了指向死端口的过期指引，必须摘掉。
+    // 同步执行、不 await —— before-quit 之后没有下一轮事件循环等异步。
+    try {
+      clearCliRules([windowsEnv().home, ...cachedFsHomes()].filter((home): home is string => !!home))
+    } catch (error: unknown) {
+      console.error('清理用户级规则文件失败', error instanceof Error ? error.message : String(error))
+    }
+  }
 }

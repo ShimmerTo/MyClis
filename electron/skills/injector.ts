@@ -45,12 +45,16 @@ function skillMd(f: SkillFile): string {
  * 按适配器声明的注入目标写入 skills / 自定义命令，并清掉已废弃的同名残留。
  * skills  -> <dir>/<name>/SKILL.md
  * prompts -> <dir>/<name>.md（codex 自定义命令，自动获得 /<name> 调用）
+ *
+ * files 传空数组 = 撤掉本应用在这个 CLI 上写过的一切（换主 CLI、删档案时用）。
+ * 目录本身都不存在时直接跳过：那说明这个 CLI 从没被注入过，不该为了撤而先建一个目录。
  */
-export function injectSkills(adapter: CliAdapter, files: SkillFile[]): string[] {
+export function injectSkills(adapter: CliAdapter, files: SkillFile[], home: string): string[] {
   const written: string[] = []
   const keep = new Set(files.map((f) => f.name))
-  for (const target of adapter.skillTargets()) {
+  for (const target of adapter.skillTargets(home)) {
     const previous = readManaged(target.dir)
+    if (files.length === 0 && previous.size === 0 && !existsSync(target.dir)) continue
     for (const f of files) {
       const owned = previous.has(f.name) || LEGACY_MANAGED.includes(f.name)
       if (target.kind === 'skills') {

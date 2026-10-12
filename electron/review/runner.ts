@@ -10,6 +10,7 @@ import type {
   RetryResponse,
   RunSnapshot,
   TerminalInfo,
+  TerminalKind,
   TriggerKind,
   TriggerRequest,
   TriggerResponse,
@@ -19,8 +20,10 @@ import { permissionLabelOf, profileLabel } from '../../shared/profile'
 import { latestHistoryChildren } from '../../shared/children'
 import { getCliBin } from '../cli/detect'
 import { buildLaunch } from '../cli/launch'
+import { envForShell, envLabelOf, sameWorkDir, shellPath, type CliEnv } from '../cli/env'
 import { getAdapter } from '../cli/registry'
 import { loadConfig } from '../config/store'
+import { piExtensionPath } from '../hooks/managed'
 import { PROMPT_LEAD, removePromptFile, writePromptFile } from '../prompts/promptFile'
 import { ensureSessionWorkspace } from '../sessions/workspace'
 import { toShellLine } from '../util'
@@ -50,6 +53,25 @@ export class ReviewRunner {
   /** runId -> 上次提醒主 CLI 的时刻 */
   private nudgedAt = new Map<string, number>()
   private resuming = new Set<string>()
+
+  /**
+   * 子 CLI 也要带上报扩展（pi 这类只能靠 -e 加载的），开关关掉就不传。
+   * 每次启动现取路径：userData 目录不变，但脚本可能刚被卸载删掉。
+   */
+  private hookScript(env: CliEnv): string | undefined {
+    return loadConfig().agentHooks.enabled ? piExtensionPath(env) : undefined
+  }
+
+  /**
+   * 子终端跑在哪个环境：跟着主会话的终端选择走。
+   * 同一个 CLI 在 Windows 和发行版里是两套各自独立的安装，取错边就是「路径不存在」。
+   */
+  private async envOf(shell: TerminalKind, wslDistro?: string): Promise<CliEnv> {
+    const env = await envForShell(shell, wslDistro ?? '')
+    if (!env) throw new Error('本机没有可用的 WSL 发行版，无法在 WSL 里启动子 CLI，请在设置里切回 PowerShell')
+    if (env.resolveError) throw new Error(env.resolveError)
+    return env
+  }
 
   constructor(
     private manager: TerminalManager,
@@ -145,17 +167,19 @@ export class ReviewRunner {
     this.resuming.add(key)
     try {
       const adapter = getAdapter(child.cli)!
-      const bin = await getCliBin(child.cli)
+      const env = await this.envOf(main.shell, main.wslDistro)
+      const bin = await getCliBin(child.cli, env)
       if (!this.manager.mainById(sessionId)) throw new Error('主会话已结束，取消恢复子 CLI')
-      if (!bin) throw new Error(`未检测到可用的 ${adapter.label}`)
+      if (!bin) throw new Error(`未检测到 ${envLabelOf(env)} 内可用的 ${adapter.label}`)
       if (this.manager.sessions().some((item) => item.cli === child.cli && item.nativeSessionId === child.nativeSessionId)) {
         throw new Error('原生子会话已在其它终端启动，取消重复恢复')
       }
-      const launch = buildLaunch(adapter, bin, profile.model ?? '', profile.permissionMode, child.nativeSessionId)
+      const launch = buildLaunch(adapter, bin, profile.model ?? '', profile.permissionMode, child.nativeSessionId,
+        undefined, undefined, this.hookScript(env))
       const info = await this.manager.create({
         role: 'child', cli: child.cli, profileId: profile.id, label: this.labelOf(profile),
         permissionMode: profile.permissionMode, model: profile.model,
-        workDir: main.workDir, shell: main.shell, parentTermId: sessionId,
+        workDir: main.workDir, shell: main.shell, wslDistro: main.wslDistro, cliHome: env.home, parentTermId: sessionId,
         workspaceSessionId: main.workspaceSessionId ?? main.id,
         taskKind: child.taskKind, index: child.index, nativeSessionId: launch.nativeSessionId,
         initialCommand: toShellLine(launch.args, main.shell), concealBoot: true,
@@ -183,7 +207,7 @@ export class ReviewRunner {
       }
       assignTargets(context.profiles, request.targets)
     }
-    if (resolve(context.main.workDir).toLowerCase() !== workDir.toLowerCase()) {
+    if (!sameWorkDir(context.main.workDir, workDir)) {
       throw new Error('任务工作目录与指定主会话不一致，请使用该主会话的工作目录')
     }
     const resumptions = new Map<string, ReturnType<ReviewRunner['resumeContext']>>()
@@ -223,6 +247,7 @@ export class ReviewRunner {
         index: i + 1,
         parentTermId: context.main.id,
         shell: context.main.shell,
+        wslDistro: context.main.wslDistro,
         taskName,
         query: request.query,
         documentPath,
@@ -427,9 +452,10 @@ export class ReviewRunner {
   ): Promise<{ info: TerminalInfo; resultFile: string }> {
     const adapter = getAdapter(profile.cli)
     if (!adapter) throw new Error('未注册 CLI 适配器')
-    const bin = await getCliBin(profile.cli)
+    const env = await this.envOf(spec.shell, spec.wslDistro)
+    const bin = await getCliBin(profile.cli, env)
     if (!this.manager.get(spec.parentTermId)) throw new Error('主会话已结束，取消启动子任务')
-    if (!bin) throw new Error(`未检测到可用的 ${adapter.label}`)
+    if (!bin) throw new Error(`未检测到 ${envLabelOf(env)} 内可用的 ${adapter.label}`)
     if (spec.resumeSessionId) {
       const live = this.manager.sessions().find((item) => item.cli === profile.cli && item.nativeSessionId === spec.resumeSessionId)
       if (live) {
@@ -442,13 +468,15 @@ export class ReviewRunner {
     }
     const label = this.labelOf(profile)
     const resultFile = this.resultPath(spec, label)
+    // 提示里的路径写给这个环境里的 CLI 看：发行版里 `D:\a` 读不到，得是 /mnt/d/a；
+    // 结果文件仍按 Windows 路径落盘与轮询（同一个物理文件）。
     const prompt = childPrompt(
       spec.kind,
       spec.query,
-      spec.documentPath,
-      spec.ownDocs,
+      shellPath(spec.documentPath, env.runtime),
+      spec.ownDocs.map((p) => shellPath(p, env.runtime)),
       spec.task,
-      resultFile
+      shellPath(resultFile, env.runtime)
     )
     // 层1 投递：正文写进工作目录内的临时文件，命令行只带引导语和相对路径
     const main = this.manager.mainById(spec.parentTermId)!
@@ -461,7 +489,8 @@ export class ReviewRunner {
       profile.permissionMode,
       spec.resumeSessionId,
       undefined,
-      promptFile ? { file: promptFile.rel, lead: PROMPT_LEAD } : undefined
+      promptFile ? { file: promptFile.rel, lead: PROMPT_LEAD } : undefined,
+      this.hookScript(env)
     )
     let info
     try {
@@ -476,6 +505,8 @@ export class ReviewRunner {
         model: profile.model,
         workDir: spec.workDir,
         shell: spec.shell,
+        wslDistro: spec.wslDistro,
+        cliHome: env.home,
         initialCommand: toShellLine(launch.args, spec.shell),
         concealBoot: true,
         nativeSessionId: launch.nativeSessionId,
@@ -555,6 +586,12 @@ export class ReviewRunner {
         return
       }
       const runtime = this.manager.runtimeOf(termId)
+      // CLI 会话已结束（SessionEnd hook 报的）但 pty 还挂着 shell：等输出静默永远等不来，
+      // 不趁现在翻失败，/wait 只能干等满超时。
+      if (runtime?.phase === 'ended') {
+        this.failTarget(run, target, 'exit', '子 CLI 会话已结束，但没写出结果文件')
+        return
+      }
       target.submissionUncertain = !!runtime?.submissionUncertain
       if (runtime?.approval) {
         target.approvalSince ??= Date.now()
@@ -643,9 +680,12 @@ export class ReviewRunner {
     const snap = snapshot(run)
     const done = snap.targets.filter((target) => target.state === 'done').length
     const failed = snap.targets.filter((target) => target.state === 'failed').length
+    // 两个环境都用 curl.exe：发行版里自己的 curl 打 127.0.0.1 打不到宿主上的 bridge（NAT 网络），
+    // 只有 Windows 的 curl.exe 认的是宿主回环 —— 写 curl 的话这行提醒等于给了一条永远查不到的命令。
+    const curl = 'curl.exe'
     const text =
       `[clichilds] 本次子任务有更新（完成 ${done} / 失败 ${failed}）。` +
-      `请执行 curl.exe -sS http://127.0.0.1:${bridgePort()}/status/${run.runId} 查看状态，` +
+      `请执行 ${curl} -sS http://127.0.0.1:${bridgePort()}/status/${run.runId} 查看状态，` +
       `并按返回的 nextAction 继续处理；全部完成或无法继续时才结束本轮回复。`
     if (this.manager.nudge(run.mainTermId, text)) this.nudgedAt.set(run.runId, now)
   }

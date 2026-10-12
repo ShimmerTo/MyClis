@@ -6,14 +6,44 @@ import { dirBase } from './notes'
 import { toast } from './components/ToastHost'
 import '@xterm/xterm/css/xterm.css'
 
-const FALLBACK: Record<ThemeKind, { background: string; foreground: string; selectionBackground: string }> = {
-  paper: { background: '#ffffff', foreground: '#1f2328', selectionBackground: '#cfe3ff' },
-  light: { background: '#eaf1e1', foreground: '#26301f', selectionBackground: '#c9deb4' },
-  dark: { background: '#1b1c1f', foreground: '#e6e6e8', selectionBackground: '#3a4a63' }
+interface TermTheme {
+  background: string
+  foreground: string
+  selectionBackground: string
+  selectionInactiveBackground?: string
+  cursor: string
+  cursorAccent: string
+}
+
+const FALLBACK: Record<ThemeKind, TermTheme> = {
+  paper: {
+    background: '#ffffff',
+    foreground: '#1f2328',
+    selectionBackground: '#b6d7ff',
+    selectionInactiveBackground: '#dbeafe',
+    cursor: '#1f2328',
+    cursorAccent: '#ffffff'
+  },
+  light: {
+    background: '#eaf1e1',
+    foreground: '#26301f',
+    selectionBackground: '#b8d69f',
+    selectionInactiveBackground: '#d5e6c4',
+    cursor: '#26301f',
+    cursorAccent: '#eaf1e1'
+  },
+  dark: {
+    background: '#1b1c1f',
+    foreground: '#e6e6e8',
+    selectionBackground: '#30598f',
+    selectionInactiveBackground: '#233959',
+    cursor: '#f0f3f6',
+    cursorAccent: '#1b1c1f'
+  }
 }
 
 /** 终端配色跟随皮肤变量（改一处三份皮肤同时生效） */
-function cssTheme(): (typeof FALLBACK)['dark'] {
+function cssTheme(): TermTheme {
   const kind = (document.documentElement.dataset.theme ?? 'dark') as ThemeKind
   const fb = FALLBACK[kind] ?? FALLBACK.dark
   const cs = getComputedStyle(document.documentElement)
@@ -21,7 +51,10 @@ function cssTheme(): (typeof FALLBACK)['dark'] {
   return {
     background: v('--term-bg', fb.background),
     foreground: v('--text', fb.foreground),
-    selectionBackground: v('--term-selection', fb.selectionBackground)
+    selectionBackground: v('--term-selection', fb.selectionBackground),
+    selectionInactiveBackground: fb.selectionInactiveBackground,
+    cursor: v('--term-cursor', fb.cursor),
+    cursorAccent: v('--term-cursor-accent', fb.cursorAccent)
   }
 }
 
@@ -71,6 +104,32 @@ function hookExit(): void {
   window.clichilds.onTermExit((p) => disposeTerminal(p.id))
 }
 
+/**
+ * 宿主挂载回 DOM 树后强制校准字符尺寸并撑开滚动条。
+ * 事故复盘：终端移出 DOM 期间积攒了长文本（如 agy cli 执行完毕），detached 状态下
+ * 行高测量与 .xterm-scroll-area 样式高度计算全部失效（高度为 0）；切回 DOM 时若容器
+ * 像素尺寸未变，FitAddon 判定行列数相同直接跳过 resize，导致 xterm 核心的 _afterResize
+ * 与 viewport.syncScrollArea(!0) 永远不执行，整页无滚动条、上面内容看不见；
+ * 只有手动放大缩小字号强迫触发 resize 才能恢复。
+ * 这里在挂载后主动调用 measure 与 reset+syncScrollArea，使滚动条高度自愈。
+ */
+function syncViewport(entry: Pooled): void {
+  if (!entry.host.isConnected) return
+  const core = (entry.term as unknown as { _core?: {
+    _charSizeService?: { measure: () => void }
+    viewport?: { reset: () => void; syncScrollArea: (force?: boolean) => void }
+  } })._core
+  if (core) {
+    try {
+      core._charSizeService?.measure()
+      core.viewport?.reset()
+      core.viewport?.syncScrollArea(true)
+    } catch {
+      // 容错兜底
+    }
+  }
+}
+
 function fitNow(entry: Pooled): void {
   if (!entry.host.isConnected || entry.host.clientWidth < 20 || entry.host.clientHeight < 20) return
   try {
@@ -78,6 +137,8 @@ function fitNow(entry: Pooled): void {
   } catch {
     return
   }
+  // 即使 fit 未改变行列数（如切页回来像素相同），也必须同步一次视口高度，确保 .xterm-scroll-area 正常撑开
+  syncViewport(entry)
   // ResizeObserver 与挂载后的 rAF 会对同一尺寸各触发一次；ConPTY 收到 resize 即使尺寸相同
   // 也可能要求 CLI 整屏重画。这里把重复通知挡掉，避免无意义的闪屏。
   const { cols, rows } = entry.term
@@ -93,6 +154,9 @@ function create(termId: string): Pooled {
     fontFamily: 'Cascadia Code, Consolas, "Courier New", monospace',
     fontSize: 13,
     cursorBlink: true,
+    cursorStyle: 'block',
+    cursorInactiveStyle: 'block',
+    cursorWidth: 2,
     scrollback: 8000,
     rightClickSelectsWord: true,
     theme: cssTheme()
@@ -109,7 +173,17 @@ function create(termId: string): Pooled {
   window.clichilds
     .termAttach(termId)
     .then((buf) => {
-      if (buf) term.write(buf)
+      if (buf) {
+        term.write(buf, () => {
+          const current = pool.get(termId)
+          if (current) {
+            syncViewport(current)
+            const m = scrollMemo.get(termId)
+            if (m?.atBottom) current.term.scrollToBottom()
+            pinViewport(current, m)
+          }
+        })
+      }
     })
     .catch(() => undefined)
 
@@ -278,7 +352,11 @@ function create(termId: string): Pooled {
    */
   let rightClickSelection = ''
   const onMouseDown = (e: MouseEvent): void => {
-    if (e.button === 2) rightClickSelection = term.getSelection()
+    if (e.button === 2) {
+      rightClickSelection = term.getSelection()
+    } else {
+      term.focus()
+    }
   }
   host.addEventListener('mousedown', onMouseDown, true)
 
@@ -358,6 +436,10 @@ function pinViewport(entry: Pooled, memo?: { line: number; atBottom: boolean }):
   const vp = viewportOf(entry)
   if (!vp) return
   const lines = entry.term.buffer.active.length
+  // 兜底检测：若缓冲区行数明显超出一屏，但视口滚动高未撑开，主动触发一次视口高度强制重置
+  if (lines > entry.term.rows && vp.scrollHeight <= vp.clientHeight + 1) {
+    syncViewport(entry)
+  }
   const bottom = Math.max(0, vp.scrollHeight - vp.clientHeight)
   // 行高没暴露，用「滚动区总高 ÷ 缓冲区行数」反推；误差只会让还原位置差几个像素
   const top =
@@ -389,6 +471,7 @@ export function attachTerminal(termId: string, container: HTMLElement): void {
   requestAnimationFrame(() => {
     if (entry.host.parentElement !== container) return
     fitNow(entry)
+    syncViewport(entry)
     // 还原必须排在 fit 之后：行高与 scrollTop 都是在这一步重算的
     if (memo?.atBottom) entry.term.scrollToBottom()
     else if (memo) entry.term.scrollToLine(memo.line)

@@ -3,13 +3,16 @@ import { join } from 'path'
 import { expandCodebuddyPortPool } from './cli/portpool'
 import { getTerminalManager, getUpdateManager, registerIpc } from './ipc'
 import { registerNotesScheme } from './notes/assets'
+import { registerOutputsScheme } from './outputs/protocol'
 import { loadConfig } from './config/store'
 import { dataDirectoryErrorMessage, initializeDataDirectory } from './config/dataDirectory'
-import { TITLEBAR_OVERLAY_HEIGHT, type ThemeKind } from '../shared/types'
+import { CH, type ThemeKind } from '../shared/types'
 
 Menu.setApplicationMenu(null)
 // 自定义协议必须赶在 app ready 之前登记为特权 scheme（bypassCSP / stream 等）
 registerNotesScheme()
+// 产出视频的播放地址（clichilds-output://）同样是特权 scheme
+registerOutputsScheme()
 // Windows 系统通知需要 AUMID 与安装包 appId 对齐，否则 toast 不显示或归到 electron
 app.setAppUserModelId('com.myclis.app')
 
@@ -29,20 +32,8 @@ const APP_ICON = join(app.getAppPath(), 'build', 'icon.png')
 /** 与 theme.css 的各皮肤 --bg 对齐，避免启动瞬间闪错底色 */
 const THEME_BG: Record<ThemeKind, string> = { paper: '#f5f6f8', light: '#e9efe0', dark: '#1b1c1f' }
 
-/**
- * 与 theme.css 各皮肤的 --bg-panel / --text-dim 对齐：
- * 窗口原生按钮区（Window Controls Overlay）的颜色必须与自绘标题栏底色一致，否则右侧会出现接缝。
- * 运行中由渲染层 applyTheme() 通过 ui:titlebar 推最新值。
- */
-const THEME_TITLEBAR: Record<ThemeKind, { color: string; symbolColor: string }> = {
-  paper: { color: '#ffffff', symbolColor: '#676e78' },
-  light: { color: '#f4f7ec', symbolColor: '#62705a' },
-  dark: { color: '#252528', symbolColor: '#9a9ba1' }
-}
-
 function createWindow(): void {
   const theme = loadConfig().theme
-  const titlebar = THEME_TITLEBAR[theme] ?? THEME_TITLEBAR.paper
   win = new BrowserWindow({
     width: 1400,
     height: 900,
@@ -51,10 +42,8 @@ function createWindow(): void {
     backgroundColor: THEME_BG[theme] ?? THEME_BG.paper,
     title: 'MyClis',
     icon: APP_ICON,
-    // 无系统标题栏：标题栏区域交给渲染层自绘（执行页就是标签栏），
-    // 右侧最小化/最大化/关闭仍用系统原生按钮（Window Controls Overlay）。
+    // 无系统标题栏：彻底隐藏系统自带顶栏与原生控制按钮叠加层，全部交给渲染层自绘
     titleBarStyle: 'hidden',
-    titleBarOverlay: { color: titlebar.color, symbolColor: titlebar.symbolColor, height: TITLEBAR_OVERLAY_HEIGHT },
     webPreferences: {
       preload: join(__dirname, '../preload/preload.js'),
       contextIsolation: true,
@@ -66,6 +55,13 @@ function createWindow(): void {
       // 最小化/被遮挡时也要继续刷新终端与计时，否则 rAF 与 setInterval 一起被冻住
       backgroundThrottling: false
     }
+  })
+
+  win.on('maximize', () => {
+    win?.webContents.send(CH.windowMaximizedChange, true)
+  })
+  win.on('unmaximize', () => {
+    win?.webContents.send(CH.windowMaximizedChange, false)
   })
 
   if (process.env['ELECTRON_RENDERER_URL']) {
@@ -86,6 +82,8 @@ function createWindow(): void {
     const devUrl = process.env['ELECTRON_RENDERER_URL']
     if (devUrl && url.startsWith(devUrl)) return
     if (url.startsWith('clichilds-note:')) return
+    // 视频产物的播放地址：<video> 的资源加载不算导航，但拖拽/链接落到它上面时不能顶掉界面
+    if (url.startsWith('clichilds-output:')) return
     event.preventDefault()
   })
 

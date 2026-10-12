@@ -2,7 +2,7 @@ import { randomUUID } from 'crypto'
 import { existsSync, mkdirSync, readdirSync, readFileSync, renameSync, rmSync, statSync, writeFileSync } from 'fs'
 import { basename, isAbsolute, join, resolve } from 'path'
 import { CH, NOTE_STATUSES } from '../../shared/types'
-import type { Note, NoteKind, NoteStatus } from '../../shared/types'
+import type { Note, NoteKind, NoteRemarkLink, NoteStatus } from '../../shared/types'
 import { NOTE_SPLIT_RE, noteFileStem, noteSplitNames, notesBaseDir, notesPath } from './paths'
 
 /** 单条正文上限：正文是用户任意选区，不设限会让整表越来越重、每次全量改写越来越慢 */
@@ -12,7 +12,22 @@ const MAX_TITLE = 200
 /** 整表条数上限，超出淘汰最旧的 */
 const KEEP = 1000
 
-const KINDS: NoteKind[] = ['text', 'file', 'url']
+const KINDS: NoteKind[] = ['text', 'file', 'url', 'remark']
+/** remark 与 text 一样：正文就是可编辑文本（不是路径/网址，不 trim 破坏排版） */
+const isBodyKind = (kind: NoteKind): boolean => kind === 'text' || kind === 'remark'
+const OUTPUT_MEDIA: NoteRemarkLink['media'][] = ['markdown', 'image', 'video', 'url']
+const isOutputMedia = (value: unknown): value is NoteRemarkLink['media'] =>
+  typeof value === 'string' && (OUTPUT_MEDIA as readonly string[]).includes(value)
+
+/** 关联产出文档字段的归一：形状不全就丢弃，不挡整条便签 */
+function toRemarkLink(raw: unknown): NoteRemarkLink | undefined {
+  if (!raw || typeof raw !== 'object') return undefined
+  const item = raw as Partial<NoteRemarkLink>
+  if (typeof item.path !== 'string' || !item.path.trim()) return undefined
+  if (typeof item.label !== 'string' || !item.label.trim()) return undefined
+  if (!isOutputMedia(item.media)) return undefined
+  return { path: item.path.trim(), label: item.label.trim(), media: item.media }
+}
 
 type Emitter = (channel: string, payload: unknown) => void
 
@@ -26,7 +41,7 @@ export function sanitizeNoteText(text: string): string {
   return text.replace(/\r\n?/g, '\n').replace(/[\u0000-\u0008\u000b\u000c\u000e-\u001f\u007f]/g, '')
 }
 
-/** 标题兜底：file 取文件名、url 取网址、text 取正文前 20 字（折叠空白） */
+/** 标题兜底：file 取文件名、url 取网址、text/remark 取正文前 20 字（折叠空白） */
 function defaultTitle(kind: NoteKind, content: string): string {
   if (kind === 'file') return basename(content) || content
   if (kind === 'url') return content
@@ -47,9 +62,9 @@ function toNote(raw: unknown): Note | null {
   const workDir = typeof item.workDir === 'string' ? item.workDir.trim() : ''
   if (!workDir) return null
   const kind: NoteKind = KINDS.includes(item.kind as NoteKind) ? (item.kind as NoteKind) : 'text'
-  const content = (kind === 'text' ? sanitizeNoteText(item.content) : item.content.trim()).slice(0, MAX_CONTENT)
-  // 文本便签允许空正文（手动新建后再编辑）；文件/网址类没有目标就没有意义
-  if (kind !== 'text' && !content) return null
+  const content = (isBodyKind(kind) ? sanitizeNoteText(item.content) : item.content.trim()).slice(0, MAX_CONTENT)
+  // 文本/备注便签允许空正文（手动新建后再编辑）；文件/网址类没有目标就没有意义
+  if (!isBodyKind(kind) && !content) return null
   // file 类只认绝对路径：相对路径在预览端无从解析
   if (kind === 'file' && !isAbsolute(content)) return null
   const createdAt = Number.isFinite(item.createdAt) ? Number(item.createdAt) : Date.now()
@@ -64,8 +79,9 @@ function toNote(raw: unknown): Note | null {
     // 旧数据没有 status：一律按「未处理」归位
     status: NOTE_STATUSES.includes(item.status as NoteStatus) ? (item.status as NoteStatus) : 'todo',
     order: Number.isFinite(item.order) ? item.order : undefined,
+    remark: kind === 'remark' ? toRemarkLink(item.remark) : undefined,
     execution: item.execution && typeof item.execution.workspaceSessionId === 'string' &&
-      typeof item.execution.profileId === 'string' && ['codex', 'qoder', 'codebuddy', 'pi'].includes(item.execution.cli)
+      typeof item.execution.profileId === 'string' && ['codex', 'qoder', 'codebuddy', 'pi', 'agy'].includes(item.execution.cli)
       ? { ...item.execution } : undefined,
     createdAt,
     updatedAt
@@ -192,14 +208,14 @@ export class NotesStore {
    * 新增一条。file 类在这里做落盘校验（存在、是文件不是目录），
    * 越界路径在预览端只会显示「文件已不存在」，不如加入时就拒绝。
    */
-  add(input: { workDir: string; kind: NoteKind; content: string; title?: string }): Note {
+  add(input: { workDir: string; kind: NoteKind; content: string; title?: string; remark?: NoteRemarkLink }): Note {
     this.ensure()
     const workDir = input.workDir.trim()
     if (!workDir) throw new Error('便签缺少工作目录')
     const kind: NoteKind = KINDS.includes(input.kind) ? input.kind : 'text'
-    const content = (kind === 'text' ? sanitizeNoteText(input.content) : input.content.trim()).slice(0, MAX_CONTENT)
-    // 文本便签允许空正文（「＋ 新建」建一条再编辑）；文件/网址类必须有目标
-    if (kind !== 'text' && !content) throw new Error('便签内容为空')
+    const content = (isBodyKind(kind) ? sanitizeNoteText(input.content) : input.content.trim()).slice(0, MAX_CONTENT)
+    // 文本/备注便签允许空正文（「＋ 新建」建一条再编辑；备注可以先开编辑框再写）；文件/网址类必须有目标
+    if (!isBodyKind(kind) && !content) throw new Error('便签内容为空')
     if (kind === 'file') {
       if (!isAbsolute(content)) throw new Error('便签只接受文件的绝对路径')
       let stat: ReturnType<typeof statSync>
@@ -211,6 +227,8 @@ export class NotesStore {
       if (!stat.isFile()) throw new Error(`不是文件：${content}`)
     }
     if (kind === 'url' && !/^https?:\/\//i.test(content)) throw new Error('便签只接受 http/https 网址')
+    const remark = kind === 'remark' ? toRemarkLink(input.remark) : undefined
+    if (kind === 'remark' && !remark) throw new Error('产出备注缺少关联的产出文档')
 
     const now = Date.now()
     const note: Note = {
@@ -220,6 +238,7 @@ export class NotesStore {
       content,
       title: this.titleOf(input.title, kind, content),
       status: 'todo',
+      remark,
       order: Math.min(-now, ...this.items.filter((item) => resolve(item.workDir).toLowerCase() === resolve(workDir).toLowerCase()).map((item) => item.order ?? -item.createdAt)) - 1,
       createdAt: now,
       updatedAt: now
@@ -238,11 +257,11 @@ export class NotesStore {
     if (!original) throw new Error('便签已不存在')
     const note = { ...original }
     if (typeof input.content === 'string') {
-      const content = (note.kind === 'text' ? sanitizeNoteText(input.content) : input.content.trim()).slice(
+      const content = (isBodyKind(note.kind) ? sanitizeNoteText(input.content) : input.content.trim()).slice(
         0,
         MAX_CONTENT
       )
-      if (note.kind !== 'text' && !content) throw new Error('便签内容不能为空')
+      if (!isBodyKind(note.kind) && !content) throw new Error('便签内容不能为空')
       note.content = content
     }
     if (typeof input.title === 'string') {

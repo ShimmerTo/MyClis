@@ -1,10 +1,7 @@
-import { homedir } from 'os'
 import { join } from 'path'
 import { MODEL_TEST_PROMPT } from './types'
 import type { CliAdapter, DeliveryProfile } from './types'
 import { asRecord, contentText, num, scanHead, stamp, str, toolLine } from './transcript'
-
-const HOME = homedir()
 
 const THINKING = new Set(['thinking'])
 
@@ -38,7 +35,7 @@ const piDelivery: DeliveryProfile = {
 export const piAdapter: CliAdapter = {
   id: 'pi',
   label: 'Pi CLI',
-  // npm 全局安装 @mariozechner/pi-coding-agent 后的可执行名
+  // npm 全局安装 @earendil-works/pi-coding-agent 后的可执行名（官方包名，旧名 @mariozechner/pi-coding-agent 已停更）
   candidates: ['pi'],
   knownExes: () => [],
   // Pi 设计上无权限弹窗；这里的选项只影响目录信任与工具集
@@ -59,7 +56,11 @@ export const piAdapter: CliAdapter = {
     ...piFlags(model, permissionMode),
     ...piPrompt(extraPrompt)
   ],
-  skillTargets: () => [{ kind: 'skills', dir: join(HOME, '.pi', 'agent', 'skills') }],
+  skillTargets: (home) => [{ kind: 'skills', dir: join(home, '.pi', 'agent', 'skills') }],
+  // pi 没有 settings hooks，只有扩展；用 -e 加载上报扩展，不动用户的扩展目录
+  hookExtensionArgs: (script) => ['-e', script],
+  // 扩展的 tool_call 处理器只能 block，没有 allow 语义：上报归上报，裁决靠屏幕识别
+  hookSupportsDecision: false,
   // -p 是非交互入口；测试不写会话，免得在会话目录里留下一堆 ping
   testArgs: (bin, model) => [
     bin,
@@ -69,7 +70,7 @@ export const piAdapter: CliAdapter = {
     MODEL_TEST_PROMPT
   ],
   sessionScanDepth: 2,
-  sessionRoot: () => join(HOME, '.pi', 'agent', 'sessions'),
+  sessionRoot: (home) => join(home, '.pi', 'agent', 'sessions'),
   // 文件名是 <ISO时间>_<id>.jsonl
   sessionFileMatch: (id) => new RegExp(`_${id}\\.jsonl$`, 'i'),
   parseTranscript: (line, out) => {

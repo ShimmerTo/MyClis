@@ -4,6 +4,7 @@ import type { AddressInfo } from 'net'
 import { homedir } from 'os'
 import { dirname, join } from 'path'
 import { getCliBin } from './detect'
+import { windowsEnv } from './env'
 
 /* ---------------------------------------------------------------------------
  * 一、给 MyClis 起的 codebuddy 终端发端口（SERVER__PORT）
@@ -116,9 +117,10 @@ function expandPoolFile(): void {
 /**
  * 启动准备：装了 codebuddy 才做。
  * 扩池只服务手动在系统终端里开的 codebuddy；MyClis 起的终端走 SERVER__PORT，不读池文件。
+ * 只看 Windows 侧：池文件路径按 Windows 家目录算，发行版内的 codebuddy 是另一套安装，不归这里管。
  */
 export async function expandCodebuddyPortPool(): Promise<void> {
-  const bin = await getCliBin('codebuddy')
+  const bin = await getCliBin('codebuddy', windowsEnv())
   if (!bin) return
   expandPoolFile()
 }

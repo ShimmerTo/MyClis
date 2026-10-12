@@ -1,5 +1,7 @@
 import { createServer } from 'http'
 import type { IncomingMessage, Server, ServerResponse } from 'http'
+import { fromPosix } from '../cli/env'
+import { normalizeSessionName } from '../../shared/types'
 import type {
   ChildControlEntry,
   PresentRequest,
@@ -17,6 +19,8 @@ export type PresentHandler = (request: PresentRequest) => Promise<{ bundleId: st
 export type RunStatusHandler = (runId: string) => RunSnapshot | null
 export type RunWaitHandler = (runId: string, timeoutMs: number, signal: AbortSignal) => Promise<RunSnapshot | null>
 export type RunRetryHandler = (runId: string) => Promise<RetryResponse | null>
+/** 改名结果原样回给 CLI：生效后的名称可能已被应用折行、截断 */
+export type RenameHandler = (sessionId: string, name: string) => { sessionId: string; name: string }
 
 export interface BridgeHandlers {
   onTrigger: TriggerHandler
@@ -24,19 +28,42 @@ export interface BridgeHandlers {
   onRunStatus: RunStatusHandler
   onRunWait: RunWaitHandler
   onRunRetry: RunRetryHandler
+  /** 给当前主会话改名；会话标识无效或不是主会话时抛错，由路由回错误 */
+  onRename?: RenameHandler
   onChildren?: (sessionId: string) => ChildControlEntry[]
   onChildResume?: (sessionId: string, termId: string) => Promise<{ termId: string }>
   onChildApproval?: (sessionId: string, termId: string, approvalId: string, option: string) => void
   onSsh?: (req: IncomingMessage, res: ServerResponse) => Promise<void>
   onDatabase?: (req: IncomingMessage, res: ServerResponse) => Promise<void>
+  /**
+   * CLI 的托管 hook 上报：返回的对象会原样作为 hook 的 stdout 回给 CLI
+   * （PreToolUse 靠它回 `permissionDecision`）。返回空对象 = 不干预。
+   */
+  onHookReport?: (payload: unknown) => Promise<Record<string, unknown> | undefined>
+  onComputerScreenshot?: (sessionId?: string, displayId?: string, workDir?: string) => Promise<object>
+  onComputerAction?: (request: unknown) => Promise<object>
+  onComputerWindows?: () => Promise<object>
+  onComputerStatus?: (request: unknown) => Promise<object>
 }
 
 /** 子任务监督路由：全部是 GET + 路径参数，主 CLI 的 curl 不需要引号与 query 拼接 */
 const RUN_ROUTE = /^\/(status|wait|retry)\/([A-Za-z0-9_-]{1,64})$/
 /** 输出发布：会话 id 直接放路径里（注入文案是逐字抄的 URL，比 JSON 字段可靠）；不带 id 时回退 */
 const PRESENT_ROUTE = /^\/present(?:\/([A-Za-z0-9_-]{1,64}))?$/
+/** 会话改名：会话 id 同样放路径里；这里不回退——猜错会话就是把名字写到别的任务上 */
+const RENAME_ROUTE = /^\/rename(?:\/([A-Za-z0-9_-]{1,64}))?$/
 const MAX_TARGETS = 16
 const BODY_LIMIT = 256 * 1024
+
+/**
+ * 主 CLI 在 WSL 发行版里跑时，提交上来的路径是 `/mnt/d/…`、`/home/…` 形态；
+ * 而主进程与落盘判等用的是 Windows（UNC）形态。入站先换算一次，
+ * 否则「文件不在工作目录内」会把发行版里的产出全判成非法请求。
+ */
+function localPath(value: string): string {
+  const trimmed = (value ?? '').trim()
+  return trimmed.startsWith('/') ? fromPosix(trimmed) : trimmed
+}
 
 /**
  * 主 CLI 提交的 targets 属于外部输入，逐条清洗后再交给执行器。
@@ -53,7 +80,7 @@ function normalizeTargets(raw: unknown): TriggerTarget[] | undefined {
     if (!profileId) throw new Error(`targets 第 ${i + 1} 条缺少 profileId`)
     if (!task) throw new Error(`targets 第 ${i + 1} 条缺少 task 任务指令`)
     const documents = Array.isArray(record.documents)
-      ? record.documents.filter((p): p is string => typeof p === 'string' && !!p.trim())
+      ? record.documents.map((p) => (typeof p === 'string' ? localPath(p) : '')).filter((p) => !!p)
       : undefined
     const resumeTermId = typeof record.resumeTermId === 'string' ? record.resumeTermId.trim() : undefined
     if ('resumeTermId' in record && (!resumeTermId || !/^[A-Za-z0-9_-]{1,64}$/.test(resumeTermId))) {
@@ -98,6 +125,11 @@ async function doStart(handlers: BridgeHandlers): Promise<number> {
       return
     }
     if (req.method === 'GET' && url.pathname === '/status') {
+      sendJson(res, 200, { ok: true })
+      return
+    }
+    // 可达性探测：给装 WSL 侧 hooks 之前现测一次（mirrored 网络才通）。纯只读，不碰任何状态。
+    if (req.method === 'GET' && url.pathname === '/hooks/ping') {
       sendJson(res, 200, { ok: true })
       return
     }
@@ -171,17 +203,67 @@ async function doStart(handlers: BridgeHandlers): Promise<number> {
         const files = Array.isArray(parsed.files)
           ? parsed.files.flatMap((item) => {
               if (!item || typeof item !== 'object') return []
-              const path = typeof item.path === 'string' ? item.path.trim() : ''
+              const path = typeof item.path === 'string' ? localPath(item.path) : ''
               if (!path) return []
               return [{ path, label: typeof item.label === 'string' ? item.label.trim() : undefined }]
             }).slice(0, 50)
           : []
         return handlers.onPresent!({
-          workDir: String(parsed.workDir ?? ''),
+          workDir: localPath(String(parsed.workDir ?? '')),
           session,
           title: typeof parsed.title === 'string' ? parsed.title : undefined,
           files
         })
+      })
+      return
+    }
+    const rename = req.method === 'POST' ? RENAME_ROUTE.exec(url.pathname) : null
+    if (rename && handlers.onRename) {
+      // 改名动的是别的会话也可能被冒充：只接 CLI 自己发的请求
+      if (req.headers.origin || req.headers['sec-fetch-site']) {
+        sendJson(res, 403, { ok: false, error: '会话改名不接受网页请求' })
+        return
+      }
+      const session = rename[1]
+      readBody(req, res, async (body) => {
+        if (!session) throw new Error('改名必须带上本次启动注入的会话 id：POST /rename/<本会话 id>')
+        const parsed: unknown = body ? (JSON.parse(body) as unknown) : {}
+        const name = normalizeSessionName((parsed as { name?: unknown } | null)?.name)
+        if (!name) throw new Error('改名正文需要非空的 name 字符串字段')
+        return handlers.onRename!(session, name)
+      })
+      return
+    }
+    if (req.method === 'POST' && url.pathname === '/hooks/report' && handlers.onHookReport) {
+      if (req.headers.origin || req.headers['sec-fetch-site']) {
+        sendJson(res, 403, { ok: false, error: 'hook 上报不接受网页请求' })
+        return
+      }
+      let raw = ''
+      req.on('data', (chunk) => {
+        raw += chunk
+        if (raw.length > BODY_LIMIT) req.destroy()
+      })
+      req.on('end', () => {
+        let payload: unknown
+        try {
+          payload = raw ? (JSON.parse(raw) as unknown) : {}
+        } catch {
+          // 正文坏了也不能让 CLI 卡在 hook 上：回空对象等于「不干预」
+          sendJson(res, 200, {})
+          return
+        }
+        // 事件名补位：payload 里自己带的那几家照旧，像 agy 这样只在命令行里给事件名的，
+        // 事件由上报脚本拼进 URL —— 认不出事件名这条上报就只能丢，等于 hook 白挂。
+        const event = url.searchParams.get('event')?.trim() ?? ''
+        if (event && payload && typeof payload === 'object' && !(payload as Record<string, unknown>).hook_event_name) {
+          payload = { ...(payload as Record<string, unknown>), hook_event_name: event }
+        }
+        handlers
+          .onHookReport!(payload)
+          // 出错同样回 200 空对象：hook 失败绝不能阻断工具调用
+          .then((reply) => sendJson(res, 200, reply ?? {}))
+          .catch(() => sendJson(res, 200, {}))
       })
       return
     }
@@ -196,10 +278,10 @@ async function doStart(handlers: BridgeHandlers): Promise<number> {
         const session = typeof parsed.session === 'string' ? parsed.session.trim() : ''
         const request: TriggerRequest = {
           query: String(parsed.query ?? ''),
-          workDir: String(parsed.workDir ?? ''),
+          workDir: localPath(String(parsed.workDir ?? '')),
           session: session || undefined,
           commandId: typeof parsed.commandId === 'string' ? parsed.commandId.trim() : undefined,
-          documentPath: String(parsed.documentPath ?? ''),
+          documentPath: localPath(String(parsed.documentPath ?? '')),
           targets: normalizeTargets(parsed.targets)
         }
         if (!request.workDir.trim()) throw new Error('缺少 workDir')
@@ -207,6 +289,62 @@ async function doStart(handlers: BridgeHandlers): Promise<number> {
         if (m[1] === 'custom' && !request.commandId) throw new Error('自定义命令缺少 commandId')
         if (m[1] === 'custom' && !request.targets?.length) throw new Error('自定义命令必须提供非空 targets 和任务指令')
         return handlers.onTrigger(m[1] as TriggerKind, request)
+      })
+      return
+    }
+    if (url.pathname === '/computer/screenshot' && req.method === 'GET' && handlers.onComputerScreenshot) {
+      if (req.headers.origin || req.headers['sec-fetch-site']) {
+        sendJson(res, 403, { ok: false, error: '电脑控制不接受网页请求' })
+        return
+      }
+      const session = url.searchParams.get('session') || url.searchParams.get('sessionId') || undefined
+      const displayId = url.searchParams.get('displayId') || undefined
+      const rawWorkDir = url.searchParams.get('workDir') || undefined
+      const workDir = rawWorkDir ? localPath(rawWorkDir) : undefined
+      ;(async () => {
+        try {
+          const result = await handlers.onComputerScreenshot!(session, displayId, workDir)
+          sendJson(res, 200, result)
+        } catch (error) {
+          sendJson(res, 500, { ok: false, error: message(error) })
+        }
+      })()
+      return
+    }
+    if (url.pathname === '/computer/action' && req.method === 'POST' && handlers.onComputerAction) {
+      if (req.headers.origin || req.headers['sec-fetch-site']) {
+        sendJson(res, 403, { ok: false, error: '电脑控制不接受网页请求' })
+        return
+      }
+      readBody(req, res, async (body) => {
+        const parsed: unknown = body ? JSON.parse(body) : {}
+        return handlers.onComputerAction!(parsed)
+      })
+      return
+    }
+    if (url.pathname === '/computer/windows' && req.method === 'GET' && handlers.onComputerWindows) {
+      if (req.headers.origin || req.headers['sec-fetch-site']) {
+        sendJson(res, 403, { ok: false, error: '电脑控制不接受网页请求' })
+        return
+      }
+      ;(async () => {
+        try {
+          const windows = await handlers.onComputerWindows!()
+          sendJson(res, 200, { ok: true, windows })
+        } catch (error) {
+          sendJson(res, 500, { ok: false, error: message(error) })
+        }
+      })()
+      return
+    }
+    if (url.pathname === '/computer/status' && req.method === 'POST' && handlers.onComputerStatus) {
+      if (req.headers.origin || req.headers['sec-fetch-site']) {
+        sendJson(res, 403, { ok: false, error: '电脑控制不接受网页请求' })
+        return
+      }
+      readBody(req, res, async (body) => {
+        const parsed: unknown = body ? JSON.parse(body) : {}
+        return handlers.onComputerStatus!(parsed)
       })
       return
     }

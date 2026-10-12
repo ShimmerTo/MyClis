@@ -1,6 +1,6 @@
 import { useState } from 'react'
-import type { SshGrant, SshProfile, SshReadResources, SshTemplateDefinition } from '../../packages/ssh/src/contracts'
-import { saveSshAction, useSshAction } from './store'
+import type { SshProfile, SshReadResources, SshTemplateDefinition } from '../../packages/ssh/src/contracts'
+import { pushSshToast, saveSshAction, useSshAction } from './store'
 import { ActionFeedback } from './ui'
 
 /** 命令分组在界面上的中文标题；分组代码来自模板 ID 前缀。 */
@@ -15,17 +15,17 @@ function validate(resources: SshReadResources, catalog: SshTemplateDefinition[])
   return ''
 }
 
-/** 只读权限编辑器：界面只暴露中文命令名，模板 ID 与版本由代码维护。 */
-export function SshResourcesEditor({ grant, profile, scopeId, catalog, revision, disabled }: {
-  grant: SshGrant; profile: SshProfile; scopeId: string; catalog: SshTemplateDefinition[]; revision: number; disabled: boolean
+/** 只读权限编辑器：绑定到这台服务器，对所有关联项目统一生效。界面只暴露中文命令名，模板 ID 与版本由代码维护。 */
+export function SshResourcesEditor({ profile, catalog, revision, disabled }: {
+  profile: SshProfile; catalog: SshTemplateDefinition[]; revision: number; disabled: boolean
 }): JSX.Element {
-  const [draft, setDraft] = useState<SshReadResources>(() => ({ templates: grant.templates }))
+  const [draft, setDraft] = useState<SshReadResources>(() => ({ templates: profile.templates }))
   const [baseRevision, setBaseRevision] = useState(revision)
-  const [baseGrantRevision, setBaseGrantRevision] = useState(grant.revision)
+  const [baseGrantRevision, setBaseGrantRevision] = useState(profile.grantRevision)
   const [validation, setValidation] = useState('')
   const action = useSshAction()
   const groups = [...new Set(catalog.map((template) => template.group))]
-  const stale = baseGrantRevision !== grant.revision
+  const stale = baseGrantRevision !== profile.grantRevision
   function patch(value: Partial<SshReadResources>): void { setDraft((current) => ({ ...current, ...value })) }
   function choose(template: SshTemplateDefinition, checked: boolean): void {
     patch({ templates: [...draft.templates.filter((item) => item.id !== template.id), ...(checked ? [{ id: template.id, version: template.version }] : [])] })
@@ -36,17 +36,16 @@ export function SshResourcesEditor({ grant, profile, scopeId, catalog, revision,
     setValidation(error)
     if (error) return
     void action.run(async () => {
-      await saveSshAction({ type: 'setReadResources', scopeId, connectionId: profile.id, resources }, baseRevision)
-    }, '只读权限已保存。')
+      await saveSshAction({ type: 'setConnectionResources', connectionId: profile.id, resources }, baseRevision)
+    }).then((ok) => { if (ok) pushSshToast('success', '只读权限已保存') })
   }
   function reload(): void {
-    setDraft({ templates: grant.templates })
-    setBaseRevision(revision); setBaseGrantRevision(grant.revision); setValidation('')
+    setDraft({ templates: profile.templates })
+    setBaseRevision(revision); setBaseGrantRevision(profile.grantRevision); setValidation('')
   }
   return <div className="ssh-resources">
-    <h4>AI 不用逐条问你的只读命令</h4><p className="ssh-muted">新建授权默认勾选全部只读命令；这里的改动按「保存」才会生效，以后新出的命令不会自动加进来。文件读取（含 Nginx 配置和日志）及 Git 查询均按绝对路径访问，不限制目录，仍受 SSH 登录账号权限约束。服务名和容器名不用提前登记，AI 直接写在命令参数里。</p>
-    <p className="ssh-warning">勾选读文件后，AI 可以直接读取 SSH 登录账号有权读取的任何文件，不限制目录，也不逐条询问。日志和文件可能包含密码、密钥等敏感信息，内容会交给主 CLI 和模型，不会自动脱敏。</p>
-    {stale && <p className="ssh-warning">这份授权在别处已经被改过了，手上的草稿不能直接盖掉新版本。请先点「取消」丢掉草稿再核对一遍。</p>}
+    <h4>默认只读权限</h4>
+    {stale && <p className="ssh-warning">这台服务器的权限在别处已经被改过了，手上的草稿不能直接盖掉新版本。请先点「取消」丢掉草稿再核对一遍。</p>}
     <fieldset disabled={disabled || action.busy || stale}>
       {!catalog.length && <p>服务还没给出可勾选的命令列表；这种情况下只能保存成「一条都不给」。</p>}
       {groups.map((group) => <div className="ssh-template-group" key={group}><h5>{groupTitle(group)}</h5><div className="ssh-actions">

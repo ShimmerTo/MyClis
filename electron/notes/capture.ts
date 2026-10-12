@@ -1,12 +1,12 @@
-import { app, dialog, Menu, Notification } from 'electron'
+import { app, dialog, Menu } from 'electron'
 import type { BrowserWindow, ContextMenuParams, Event, MenuItemConstructorOptions } from 'electron'
-import { CH, DEFAULT_NOTES_DIR, LOCAL_NOTE_SELECTION_EVENT } from '../../shared/types'
+import { CH, LOCAL_NOTE_SELECTION_EVENT } from '../../shared/types'
 import type { AppConfig, NoteSelectionInput } from '../../shared/types'
 import { loadConfig, saveConfig } from '../config/store'
-import type { NotesStore } from './store'
 import { SelectionCapture } from './selection'
+import { openNoteWindow } from './window'
 
-export function registerNoteCapture(notes: NotesStore, getWin: () => BrowserWindow | null): {
+export function registerNoteCapture(getWin: () => BrowserWindow | null): {
   config: () => Promise<AppConfig>
   save: (config: AppConfig) => Promise<AppConfig>
   selectLocal: (input: NoteSelectionInput) => void
@@ -19,23 +19,13 @@ export function registerNoteCapture(notes: NotesStore, getWin: () => BrowserWind
     void dialog.showMessageBox({ type: 'warning', title: '便签收集', message })
       .catch((error: unknown) => console.error('显示便签收集提醒失败', error))
   }
-  const notify = (): void => {
-    try {
-      if (Notification.isSupported()) new Notification({ title: 'MyClis', body: '已存储到默认便签', silent: true }).show()
-    } catch (error) {
-      console.error('显示便签保存通知失败', error)
-    }
-  }
+  /**
+   * 收集到的正文不直接落盘：交给独立的便签窗口（标题与正文已填好），改完由用户自己按 Ctrl+S 保存。
+   * 窗口没开就开一个，已经开着就接到现有草稿末尾。
+   */
   const capture = (text: string): void => {
     if (disposed || !text.trim()) return
-    try {
-      notes.add({ workDir: DEFAULT_NOTES_DIR, kind: 'text', content: text })
-    } catch (error) {
-      console.error('收集文字到便签失败', error)
-      warn('保存便签失败，请检查全局数据目录权限与磁盘空间。')
-      return
-    }
-    notify()
+    openNoteWindow(text)
   }
   const sendState = (enabled: boolean): void => {
     const win = getWin()
