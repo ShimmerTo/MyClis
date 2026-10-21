@@ -7,6 +7,9 @@ import { extname } from 'path'
  */
 export const IMAGES = new Set(['.png', '.jpg', '.jpeg', '.webp', '.gif'])
 
+/** 图片预览上限：超过就只给路径与大小，不把整份 base64 塞进 IPC */
+export const MAX_IMAGE_BYTES = 20 * 1024 * 1024
+
 /**
  * 输出区能内联播放的视频容器：只列 Chromium 自带解码器能解的那些。
  * 别把 .avi / .rmvb / .flv 之类的列进来 —— 它们会被当成可播放却放不出画面。
@@ -27,7 +30,8 @@ export function videoMime(file: string): string {
   return 'video/mp4'
 }
 
-function mimeOf(file: string): string {
+/** 图片的 Content-Type：资源管理器异步读图，与下面的 data URL 共用同一套判定 */
+export function imageMime(file: string): string {
   const ext = extname(file).toLowerCase()
   if (ext === '.png') return 'image/png'
   if (ext === '.webp') return 'image/webp'
@@ -37,5 +41,5 @@ function mimeOf(file: string): string {
 
 /** 读成 data URL：渲染层不碰 file://，图片一律由主进程给字节 */
 export function toDataUrl(file: string): string {
-  return `data:${mimeOf(file)};base64,${readFileSync(file).toString('base64')}`
+  return `data:${imageMime(file)};base64,${readFileSync(file).toString('base64')}`
 }

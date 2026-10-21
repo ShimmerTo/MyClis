@@ -1,8 +1,8 @@
 import { BrowserWindow, app } from 'electron'
 import { join } from 'path'
 import { CH } from '../../shared/types'
-import type { ThemeKind } from '../../shared/types'
-import { loadConfig } from '../config/store'
+import type { NoteWindowDraftPayload, ThemeKind } from '../../shared/types'
+import { loadConfig, saveConfig } from '../config/store'
 
 /** 渲染层靠这个 hash 认出自己是便签窗口（与主窗口同一份 index.html） */
 const HASH = '/note'
@@ -14,7 +14,7 @@ let win: BrowserWindow | null = null
 /** 「固定在前台」的选择：窗口每次都是新建的，开关状态留在模块里带过去 */
 let pinned = false
 /** 页面还没把草稿取走之前先攒在这里：窗口刚建就去推正文，页面还没订阅，那段内容会丢 */
-let pending = ''
+let pendingDraft: NoteWindowDraftPayload | null = null
 /** 页面已经取过一次草稿，之后的正文可以直接推 */
 let ready = false
 
@@ -25,17 +25,35 @@ function load(target: BrowserWindow): void {
 }
 
 function flush(): void {
-  if (!ready || !pending || !win || win.isDestroyed()) return
-  win.webContents.send(CH.noteWindowDraft, { text: pending })
-  pending = ''
+  if (!ready || !pendingDraft || !win || win.isDestroyed()) return
+  win.webContents.send(CH.noteWindowDraft, pendingDraft)
+  pendingDraft = null
 }
 
 /**
- * 打开（或复用）便签窗口。带正文时：窗口已开 = 追加到当前草稿末尾，没开 = 用这段正文起一条新草稿。
+ * 打开（或复用）便签窗口。
+ * - 带 noteId：表示在独立窗口中打开/编辑既有便签，保存时直接原地更新。
+ * - 仅带 text：窗口已开 = 追加到当前草稿末尾，没开 = 用这段正文起一条新草稿。
  * 窗口用系统标题栏，右上角 ✕ 直接关掉 —— 关掉即丢弃没保存的改动。
  */
-export function openNoteWindow(text?: string): void {
-  if (text && text.trim()) pending = pending ? `${pending}\n${text}` : text
+export function openNoteWindow(payload?: NoteWindowDraftPayload | string): void {
+  const text = typeof payload === 'string' ? payload : payload?.text
+  const workDir = typeof payload === 'object' && payload?.workDir ? payload.workDir : undefined
+  const noteId = typeof payload === 'object' && payload?.noteId ? payload.noteId : undefined
+  const title = typeof payload === 'object' && payload?.title ? payload.title : undefined
+
+  if (noteId) {
+    pendingDraft = { noteId, title, text: text ?? '', workDir }
+  } else {
+    if (text && text.trim()) {
+      pendingDraft = pendingDraft
+        ? { ...pendingDraft, text: pendingDraft.text ? `${pendingDraft.text}\n${text}` : text, workDir: workDir ?? pendingDraft.workDir }
+        : { text, workDir }
+    } else if (workDir) {
+      pendingDraft = pendingDraft ? { ...pendingDraft, workDir } : { text: '', workDir }
+    }
+  }
+
   if (win && !win.isDestroyed()) {
     flush()
     if (win.isMinimized()) win.restore()
@@ -44,7 +62,9 @@ export function openNoteWindow(text?: string): void {
     return
   }
   ready = false
-  const theme = loadConfig().theme
+  const cfg = loadConfig()
+  const theme = cfg.theme
+  pinned = cfg.notes.windowPinned === true
   win = new BrowserWindow({
     width: 660,
     height: 560,
@@ -71,25 +91,29 @@ export function openNoteWindow(text?: string): void {
   win.on('closed', () => {
     win = null
     ready = false
-    pending = ''
+    pendingDraft = null
   })
   if (pinned) win.setAlwaysOnTop(true)
   load(win)
 }
 
-/** 便签窗口「固定在前台」开关；窗口没开也记住，下次打开就生效 */
+/** 便签窗口「固定在前台」开关；写入全局配置，下次打开与跨重启均生效 */
 export function setNoteWindowPinned(next: boolean): boolean {
   pinned = next
   if (win && !win.isDestroyed()) win.setAlwaysOnTop(pinned)
+  const cfg = loadConfig()
+  if (cfg.notes.windowPinned !== next) {
+    saveConfig({ ...cfg, notes: { ...cfg.notes, windowPinned: next } })
+  }
   return pinned
 }
 
-/** 便签窗口加载完主动取走攒着的草稿；取走即清空，重复调用拿到空串 */
-export function takeNoteDraft(): { text: string } {
+/** 便签窗口加载完主动取走攒着的草稿；取走即清空，重复调用拿到空草稿 */
+export function takeNoteDraft(): NoteWindowDraftPayload {
   ready = true
-  const text = pending
-  pending = ''
-  return { text }
+  const draft = pendingDraft ?? { text: '' }
+  pendingDraft = null
+  return draft
 }
 
 /** 退出应用时收掉：不让它挡着退出流程 */
@@ -98,5 +122,5 @@ export function disposeNoteWindow(): void {
   win.destroy()
   win = null
   ready = false
-  pending = ''
+  pendingDraft = null
 }

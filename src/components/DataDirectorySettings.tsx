@@ -12,6 +12,7 @@ export function DataDirectorySettings({ beforeMigrate }: { beforeMigrate: () => 
   const [loadError, setLoadError] = useState('')
   const [loadAttempt, setLoadAttempt] = useState(0)
   const [targetDir, setTargetDir] = useState<string | null>(null)
+  const [migrateData, setMigrateData] = useState(true)
   const [error, setError] = useState('')
   const [picking, setPicking] = useState(false)
   const [submitting, setSubmitting] = useState(false)
@@ -46,7 +47,10 @@ export function DataDirectorySettings({ beforeMigrate }: { beforeMigrate: () => 
     setError('')
     try {
       const dir = await window.clichilds.dirPick({ create: true })
-      if (dir && normalizeDirectory(dir) !== normalizeDirectory(currentDir)) setTargetDir(dir)
+      if (dir && normalizeDirectory(dir) !== normalizeDirectory(currentDir)) {
+        setTargetDir(dir)
+        setMigrateData(true)
+      }
     } catch (error) {
       console.error('选择全局数据目录失败', error)
       setError('无法选择数据目录，请重试。')
@@ -67,7 +71,7 @@ export function DataDirectorySettings({ beforeMigrate }: { beforeMigrate: () => 
     setError('')
     try {
       await beforeMigrate().catch(() => { throw new Error('设置尚未保存，未开始迁移；请取消并检查设置保存状态。') })
-      await window.clichilds.dataDirectoryMigrate({ dir: targetDir })
+      await window.clichilds.dataDirectoryMigrate({ dir: targetDir, migrateData })
       setTargetDir(null)
       submittingRef.current = false
       setSubmitting(false)
@@ -84,6 +88,7 @@ export function DataDirectorySettings({ beforeMigrate }: { beforeMigrate: () => 
   const cancel = (): void => {
     if (submittingRef.current) return
     setTargetDir(null)
+    setMigrateData(true)
     setError('')
   }
 
@@ -116,12 +121,12 @@ export function DataDirectorySettings({ beforeMigrate }: { beforeMigrate: () => 
       )}
       {error && !targetDir && <div className="error" role="alert">{error}</div>}
       <div className="callout">
-        切换目录需重启并迁移数据。
+        切换目录需重启；可选择是否迁移现有数据。
       </div>
       {targetDir && currentDir && (
         <ConfirmDialog
-          title="迁移全局数据目录"
-          confirmText={submitting ? '正在重启…' : '立即重启并迁移'}
+          title={migrateData ? '迁移全局数据目录' : '更换全局数据目录'}
+          confirmText={submitting ? '正在重启…' : migrateData ? '立即重启并迁移' : '立即重启并更换'}
           onConfirm={() => void migrate()}
           onCancel={cancel}
         >
@@ -130,8 +135,25 @@ export function DataDirectorySettings({ beforeMigrate }: { beforeMigrate: () => 
             <div className="settings-path" title={currentDir}>{currentDir}</div>
             <div>目标目录</div>
             <div className="settings-path" title={targetDir}>{targetDir}</div>
+            <label style={{ display: 'flex', alignItems: 'center', gap: 8, margin: '14px 0 10px', cursor: submitting ? 'not-allowed' : 'pointer', userSelect: 'none', fontSize: 13, color: 'var(--text)' }}>
+              <input
+                type="checkbox"
+                checked={migrateData}
+                disabled={submitting}
+                onChange={(e) => setMigrateData(e.target.checked)}
+                style={{ cursor: submitting ? 'not-allowed' : 'pointer', accentColor: 'var(--accent)' }}
+              />
+              <span>迁移现有数据到新目录（配置、便签与历史）</span>
+            </label>
             <p>确认后将结束所有当前会话及 SSH / Database 连接，并立即重启应用。请先保存工作；断开连接不会撤回已发送的远端操作。</p>
-            <p>重启时复制并校验数据，保留原目录数据作为备份。目标必须为空目录，不覆盖非空目录。</p>
+            {migrateData ? (
+              <p>重启时复制并校验数据，保留原目录数据作为备份。目标必须为空目录，不覆盖非空目录。</p>
+            ) : (
+              <>
+                <p>仅更换全局数据目录，不迁移当前数据。应用将直接使用新目录启动；原目录数据完整保留在原处。</p>
+                <p>目标目录可为空目录或已有数据目录（若无配置将以全新状态启动）。</p>
+              </>
+            )}
             <p>不会移动项目 .clichilds 产物与 CLI 原生数据。取消则保持当前目录不变。</p>
             {submitting && <div role="status">正在重启…</div>}
             {error && <div className="error" role="alert">{error}</div>}

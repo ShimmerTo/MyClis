@@ -76,6 +76,8 @@ export interface RunRecord {
   updatedAt: number
   /** 非空 = 已随主会话结束作废 */
   abortedAt?: number
+  /** 编排引擎拉起的子任务：完成/失败不回推主终端，避免与编排引擎双驱动 */
+  silent?: boolean
   /** profileId 顺序，快照稳定 */
   order: string[]
   targets: Map<string, TargetRecord>
@@ -92,6 +94,7 @@ export function newRun(input: {
   mainTermId: string
   order: string[]
   targets: Map<string, TargetRecord>
+  silent?: boolean
 }): RunRecord {
   const now = Date.now()
   return { ...input, runId: randomUUID(), createdAt: now, updatedAt: now, waiters: new Set() }

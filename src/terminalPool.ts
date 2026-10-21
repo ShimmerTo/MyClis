@@ -1,9 +1,11 @@
 import { Terminal } from '@xterm/xterm'
+import type { ILink, ILinkProvider } from '@xterm/xterm'
 import { FitAddon } from '@xterm/addon-fit'
 import { DEFAULT_NOTES_DIR } from '@shared/types'
 import type { ThemeKind } from '@shared/types'
 import { dirBase } from './notes'
 import { toast } from './components/ToastHost'
+import { requestExplorerOpen } from './components/explorer'
 import '@xterm/xterm/css/xterm.css'
 
 interface TermTheme {
@@ -25,12 +27,12 @@ const FALLBACK: Record<ThemeKind, TermTheme> = {
     cursorAccent: '#ffffff'
   },
   light: {
-    background: '#eaf1e1',
-    foreground: '#26301f',
-    selectionBackground: '#b8d69f',
-    selectionInactiveBackground: '#d5e6c4',
-    cursor: '#26301f',
-    cursorAccent: '#eaf1e1'
+    background: '#f3f7f1',
+    foreground: '#1b261b',
+    selectionBackground: '#c3dcbe',
+    selectionInactiveBackground: '#dce8da',
+    cursor: '#1b261b',
+    cursorAccent: '#f3f7f1'
   },
   dark: {
     background: '#1b1c1f',
@@ -95,6 +97,48 @@ const pool = new Map<string, Pooled>()
  * xterm 会当成「用户滚到顶部」，再搬回来就停在最老的一屏——所以离开前记下、回来后还原。
  */
 const scrollMemo = new Map<string, { line: number; atBottom: boolean }>()
+
+/** 终端所属工作目录映射表 */
+const termWorkDirs = new Map<string, string>()
+
+/** 记录终端绑定的工作目录，供点击文件链接时定位使用 */
+export function bindTerminalWorkDir(termId: string, workDir: string): void {
+  if (termId && workDir) termWorkDirs.set(termId, workDir)
+}
+
+/** 获取终端绑定的工作目录 */
+export function getTerminalWorkDir(termId: string): string | undefined {
+  return termWorkDirs.get(termId)
+}
+
+/** 计算字符串在终端 cell 网格中的列宽（中文字符与全角占 2 列） */
+function stringCellWidth(str: string): number {
+  let w = 0
+  for (let i = 0; i < str.length; i++) {
+    const code = str.charCodeAt(i)
+    if (code >= 0x20 && code <= 0x7e) {
+      w += 1
+    } else if (
+      (code >= 0x1100 && code <= 0x115f) ||
+      (code >= 0x2e80 && code <= 0xa4cf && code !== 0x303f) ||
+      (code >= 0xac00 && code <= 0xd7a3) ||
+      (code >= 0xf900 && code <= 0xfaff) ||
+      (code >= 0xfe10 && code <= 0xfe19) ||
+      (code >= 0xfe30 && code <= 0xfe6f) ||
+      (code >= 0xff00 && code <= 0xff60) ||
+      (code >= 0xffe0 && code <= 0xffe6)
+    ) {
+      w += 2
+    } else {
+      w += 1
+    }
+  }
+  return w
+}
+
+/** 终端文本链接与文件路径匹配正则（支持可选 @ 引用前缀，如 @.clichilds/... 或 @src/...） */
+const FILE_LINK_REGEX =
+  /(https?:\/\/[^\s<>'"`()]+)|(@?(?:[a-zA-Z]:[\\/]|(?:\.{1,2}[\\/])|(?:\.[\w\-]+[\\/])|[\\/])[\w\u4e00-\u9fa5\-./\\]+)|(@?[\w\u4e00-\u9fa5\-./\\]+\.(?:markdown|jsonc|jpeg|webm|yaml|html|json|docx|diff|webp|less|scss|bash|java|patch|log|txt|xml|svg|sql|tsx|jsx|mp4|mkv|png|jpg|gif|yml|ps1|bat|cmd|py|go|rs|sh|ts|js|md)(?::\d+(?::\d+)?)?)/gi
 
 let exitHooked = false
 
@@ -164,6 +208,121 @@ function create(termId: string): Pooled {
   const fit = new FitAddon()
   term.loadAddon(fit)
   term.open(host)
+
+  // 注册文件路径与超链接识别提供器（支持长路径跨折行识别，点击打开资源管理器或网址）
+  const linkProvider = term.registerLinkProvider({
+    provideLinks(bufferLineNumber: number, callback: (links: ILink[] | undefined) => void): void {
+      const currentIdx = bufferLineNumber - 1
+      const line = term.buffer.active.getLine(currentIdx)
+      if (!line) {
+        callback(undefined)
+        return
+      }
+
+      // 向上寻找逻辑行的起始物理行（若被折行）
+      let startIdx = currentIdx
+      while (startIdx > 0) {
+        const prev = term.buffer.active.getLine(startIdx)
+        if (prev && prev.isWrapped) {
+          startIdx--
+        } else {
+          break
+        }
+      }
+
+      // 向下寻找逻辑行的结束物理行（若被折行）
+      let endIdx = currentIdx
+      const totalLines = term.buffer.active.length
+      while (endIdx + 1 < totalLines) {
+        const next = term.buffer.active.getLine(endIdx + 1)
+        if (next && next.isWrapped) {
+          endIdx++
+        } else {
+          break
+        }
+      }
+
+      // 组装逻辑行文本片段映射表
+      interface LinePart {
+        lineIndex: number
+        str: string
+        strStart: number
+        strEnd: number
+      }
+      const parts: LinePart[] = []
+      let logicalStr = ''
+      for (let idx = startIdx; idx <= endIdx; idx++) {
+        const l = term.buffer.active.getLine(idx)
+        const s = l ? l.translateToString(true) : ''
+        const strStart = logicalStr.length
+        logicalStr += s
+        parts.push({
+          lineIndex: idx,
+          str: s,
+          strStart,
+          strEnd: logicalStr.length
+        })
+      }
+
+      if (!logicalStr.trim()) {
+        callback(undefined)
+        return
+      }
+
+      const currentPart = parts.find((p) => p.lineIndex === currentIdx)
+      if (!currentPart || !currentPart.str) {
+        callback(undefined)
+        return
+      }
+
+      FILE_LINK_REGEX.lastIndex = 0
+      const links: ILink[] = []
+      let match: RegExpExecArray | null
+
+      while ((match = FILE_LINK_REGEX.exec(logicalStr)) !== null) {
+        const raw = match[0]
+        let clean = raw.replace(/[，。？！；：“”‘’（）《》【】\s'"`)]+$/, '')
+        clean = clean.replace(/^[，。？！；：“”‘’（）《》【】\s'"`(]+/, '')
+        if (!clean) continue
+
+        const offset = raw.indexOf(clean)
+        const matchStart = match.index + (offset >= 0 ? offset : 0)
+        const matchEnd = matchStart + clean.length
+
+        // 仅处理覆盖了当前物理行的链接部分
+        if (matchEnd <= currentPart.strStart || matchStart >= currentPart.strEnd) {
+          continue
+        }
+
+        const subStart = Math.max(0, matchStart - currentPart.strStart)
+        const subEnd = Math.min(currentPart.str.length, matchEnd - currentPart.strStart)
+        if (subEnd <= subStart) continue
+
+        const startX = stringCellWidth(currentPart.str.slice(0, subStart)) + 1
+        const endX = Math.max(startX, stringCellWidth(currentPart.str.slice(0, subEnd)))
+
+        links.push({
+          text: clean,
+          range: {
+            start: { x: startX, y: bufferLineNumber },
+            end: { x: endX, y: bufferLineNumber }
+          },
+          decorations: { pointerCursor: true, underline: true },
+          activate(_event: MouseEvent) {
+            if (/^https?:\/\//i.test(clean)) {
+              void window.clichilds.externalOpen(clean)
+            } else {
+              const currentWorkDir = termWorkDirs.get(termId) || ''
+              const targetPath = clean.replace(/^@/, '')
+              requestExplorerOpen(currentWorkDir, targetPath)
+            }
+          }
+        })
+      }
+
+      callback(links.length > 0 ? links : undefined)
+    }
+  })
 
   const onData = term.onData((data) => window.clichilds.termWrite(termId, data))
   const offData = window.clichilds.onTermData((p) => {
@@ -375,14 +534,12 @@ function create(termId: string): Pooled {
     if (p.action === 'paste') void pasteFromClipboard()
     if (p.action === 'selectAll') term.selectAll()
     if (p.action === 'clear') term.clear()
-    if (p.action === 'addNote' || p.action === 'saveNote') {
+    if (p.action === 'saveNote') {
       const text = rightClickSelection
       rightClickSelection = ''
-      const workDir = p.action === 'saveNote' ? DEFAULT_NOTES_DIR : p.workDir
-      if (!text.trim() || !workDir) return
+      if (!text.trim()) return
       void window.clichilds
-        .notesAdd({ workDir, kind: 'text', content: text })
-        .then((note) => toast(`已加入便签（${dirBase(note.workDir)}）：${note.title}`))
+        .openNoteWindow({ text, workDir: p.workDir })
         .catch((e: unknown) => toast(e instanceof Error ? e.message : String(e)))
     }
     if (p.action === 'zoomIn' || p.action === 'zoomOut') {
@@ -414,6 +571,8 @@ function create(termId: string): Pooled {
     onData.dispose()
     offData()
     offMenu()
+    linkProvider.dispose()
+    termWorkDirs.delete(termId)
     window.clichilds.termDetach(termId)
     term.dispose()
   }

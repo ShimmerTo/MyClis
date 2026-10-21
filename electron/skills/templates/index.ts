@@ -1,6 +1,6 @@
 import { MAX_CHILD_RETRIES, MAX_SESSION_NAME } from '../../../shared/types'
 import type { BuiltinCommandKind, CommandConfig, SkillDialect, TriggerKind } from '../../../shared/types'
-import { DEFAULT_PROMPTS } from '../../../shared/skillPrompts'
+import { bodyFlag, DEFAULT_PROMPTS, COMMAND_DESCRIPTIONS } from '../../../shared/skillPrompts'
 
 /** 一个本次会被拉起的执行 CLI；id 就是 targets 里要填的 profileId。 */
 export interface SkillAssignment {
@@ -12,7 +12,7 @@ export interface SkillCtx {
   bridgeUrl: string
   commands: CommandConfig[]
   /** 各角色本次会被拉起的 CLI 清单，由实时配置解析，不能落到用户可编辑的正文里 */
-  assignments: Record<Exclude<BuiltinCommandKind, 'rename'>, SkillAssignment[]>
+  assignments: Record<BuiltinCommandKind, SkillAssignment[]>
   customAssignments?: Record<string, SkillAssignment[]>
   /** 命令正文写给哪个 shell 用：Windows 是 curl.exe + powershell 代码块，WSL 是 curl + bash */
   dialect: SkillDialect
@@ -33,34 +33,33 @@ const WHAT: Record<SkillKey, string> = {
   design: '方案校验',
   write: '代码编写',
   review: '代码检查',
-  custom: '自定义命令'
+  custom: '自定义命令',
+  team: '团队任务'
 }
 
 const MASTER_DOC: Record<SkillKey, string> = {
   design: '[需求名称]-方案设计文档.md',
   write: '[需求名称]-代码开发任务-总览.md',
   review: '[需求名称]-代码检查文档.md',
-  custom: '[需求名称]-自定义命令任务.md'
+  custom: '[需求名称]-自定义命令任务.md',
+  team: '[需求名称]-团队任务.md'
 }
 
-const DESCRIPTIONS: Record<BuiltinCommandKind, string> = {
-  design: '方案设计与校验：先澄清关键边界，生成方案文档，再按当前会话配置分发 CLI 校验。',
-  write: '代码编写：按模块生成开发任务文档，再按当前会话配置分发 CLI 实施。',
-  review: '代码检查：生成检查文档，再按当前会话配置分发 CLI 审查。',
-  rename: '会话改名：把当前会话在任务栏与历史列表里的名称改成参数给出的、或据本次任务总结的名称。'
-}
+const DESCRIPTIONS = COMMAND_DESCRIPTIONS
 
 function render(tpl: string): string {
   return tpl.replace(/\{query\}/g, '$ARGUMENTS').replace(/\{resultDir\}/g, RESULT_DIR)
 }
 
 /**
- * 提交 JSON 正文的那一段。
- * WSL 里发请求的是 Windows 的 curl.exe，它读不了 `/mnt/c/…`，所以改由 shell 把文件重定向进 stdin；
- * Windows 侧照旧直接 @文件（curl.exe 认得盘符路径）。
+ * 提交 JSON 正文的那一段：一律让 curl 自己读文件，不走 stdin。
+ * WSL 里发请求的是 Windows 的 curl.exe，它读不了 `/mnt/c/…`，遇到这种绝对路径就转回盘符形态；
+ * 相对路径它认得（cwd 就是工作目录）。stdin 那套写法只有原封不动交给 bash 才成立，
+ * 重定向被漏掉就永久挂死，`--max-time` 也救不回来。
  */
 function postBody(ctx: SkillCtx, file: string): string {
-  return ctx.dialect.body === 'stdin' ? `--data-binary @- < ${file}` : `--data-binary "@${file}"`
+  // 模板落在 markdown 里，没有引号限制；Windows 路径可能含空格，套上引号
+  return bodyFlag(ctx.dialect, file, ctx.dialect.pathStyle === 'windows')
 }
 
 /**
@@ -75,7 +74,9 @@ const ASSIGN_LINE: Record<SkillKey, string> = {
   review:
     '   接着写清交给每个代码检查 CLI 的任务指令：所有 CLI 共用同一条口径——检查全部改动与全部检查点，不为任何 CLI 单独划分范围、模块、文件或检查重点。',
   custom:
-    '   写清每个 CLI 的目标、任务指令、允许及禁止改动的范围、验收标准和产出。按用户需求决定执行或只读分析；并行修改时各 CLI 不得改动同一批文件。所有沟通留在本会话文档中。'
+    '   写清每个 CLI 的目标、任务指令、允许及禁止改动的范围、验收标准和产出。按用户需求决定执行或只读分析；并行修改时各 CLI 不得改动同一批文件。所有沟通留在本会话文档中。',
+  team:
+    '   写清每个成员的任务指令：目标、范围内改动、禁止越界的范围、验收标准和产出；并行修改时各成员不得改动同一批文件。'
 }
 
 /** targets[].task 的占位说明：检查类任务的范围是全部改动，不是分给它的那一块。 */
@@ -83,7 +84,8 @@ const TASK_HINT: Record<SkillKey, string> = {
   design: '交给该 CLI 的完整任务指令：目标、范围内改动、禁止越界的范围、要产出什么',
   write: '交给该 CLI 的完整任务指令：目标、范围内改动、禁止越界的范围、要产出什么',
   review: '交给该 CLI 的完整任务指令：目标、全部改动与全部检查项（每个 CLI 完全相同，不分工）',
-  custom: '交给该 CLI 的完整任务指令：目标、允许与禁止的操作、范围、验收标准、产出'
+  custom: '交给该 CLI 的完整任务指令：目标、允许与禁止的操作、范围、验收标准、产出',
+  team: '交给该成员的完整任务指令：目标、范围内改动、禁止越界的范围、验收标准、产出'
 }
 
 /** 交付文档这一段的差异：代码编写按 CLI 拆分，其余角色共用一份主文档。 */
@@ -192,43 +194,12 @@ function triggerBlock(kind: SkillKey, ctx: SkillCtx, list: SkillAssignment[], co
   ].join('\n')
 }
 
-/**
- * 改名的固定流程。bridge 地址每次启动随机、命令正文又是用户可编辑的静态文件，
- * 所以地址与 curl 由应用同步命令时渲染进来，而每个会话各不相同的会话 id 仍取自启动注入。
- */
-function renameBlock(ctx: SkillCtx): string {
-  const fence = `\`\`\`${ctx.dialect.fence}`
-  const curl = ctx.dialect.http
-  return [
-    '# clichilds 固定改名流程',
-    '',
-    '以下 <本会话目录> 必须替换为本次启动注入给出的目录；<本会话 id> 必须原样照抄本次启动注入的「本会话 id」，一个字都不要改。',
-    '',
-    '1. 用文件写入工具创建 `<本会话目录>/rename.json`，不要用 shell 字符串手工拼接 JSON。内容必须是：',
-    '',
-    '```json',
-    JSON.stringify({ name: `<新的会话名称：单行文本，1-${MAX_SESSION_NAME} 字>` }, null, 2),
-    '```',
-    '',
-    '2. 请求本机 bridge：',
-    '',
-    fence,
-    `${curl} -sS -X POST ${ctx.bridgeUrl}/rename/<本会话 id> -H "Content-Type: application/json" ${postBody(ctx, '<本会话目录>/rename.json')}`,
-    '```',
-    '',
-    '3. 响应里的 `ok=true` 表示改名已经生效，向用户复述一次新名称就结束；`ok=false` 或超时报错时，按 `error` 里的原因向用户说明并停止——不要反复重试，不要改填别的会话 id，也不要试图改子 CLI 会话的名称。',
-    '',
-    '   这个名称只写进本应用的会话名称（任务栏与历史列表里那一行），CLI 自己的原生会话标题不受影响。'
-  ].join('\n')
-}
-
 export function buildSkillFiles(ctx: SkillCtx): SkillFile[] {
   return ctx.commands.filter((command) => command.enabled).map((command) => {
     const kind = command.builtinKind
     const raw = kind && !command.prompt.trim() ? DEFAULT_PROMPTS[kind] : command.prompt
     let fixed = ''
-    if (kind === 'rename') fixed = renameBlock(ctx)
-    else if (kind && ctx.assignments[kind].length > 0) {
+    if (kind && ctx.assignments[kind].length > 0) {
       fixed = triggerBlock(kind, ctx, ctx.assignments[kind])
     } else if (!kind && command.allowChildClis === true) {
       const custom = ctx.customAssignments ?? {}
@@ -239,7 +210,7 @@ export function buildSkillFiles(ctx: SkillCtx): SkillFile[] {
     }
     return {
       name: command.name,
-      description: kind ? DESCRIPTIONS[kind] : `自定义命令：用户执行 /${command.name} 时使用。`,
+      description: kind ? DESCRIPTIONS[kind] : (command.description?.trim() || `自定义命令：用户执行 /${command.name} 时使用。`),
       body: fixed ? `${render(raw).trimEnd()}\n\n${fixed}` : render(raw).trimEnd()
     }
   })

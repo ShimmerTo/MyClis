@@ -161,6 +161,8 @@ export interface NotesConfig {
   panelMode: NotePanelMode
   /** 全局划词（UIA 浮窗）已下线，恒为 false；字段保留只为兼容旧配置 */
   selectionCaptureEnabled: boolean
+  /** 便签独立窗口是否固定在前台（置顶） */
+  windowPinned?: boolean
 }
 
 // 逻辑归属标识，不是真实路径，也不能用作 CLI 工作目录。
@@ -173,6 +175,12 @@ export interface ReviewConfig {
   /** 子任务从被拉起那一刻起，多久还没写出结果文件就算失败（分钟） */
   childTimeoutMinutes: number
   pollIntervalMinutes: number
+  /**
+   * 编排里「必须由 LLM 出力的节点」（目前是总结节点）的耐心上限（分钟）。
+   * 它与 childTimeoutMinutes 不是一回事：那边等的是子 CLI 写结果文件，这边等的是主 CLI 归档并上报，
+   * 判超时前还会先看主终端有没有心跳，因此默认值比 60 分钟短得多。
+   */
+  flowNodeTimeoutMinutes: number
 }
 
 export const DEFAULT_POLL_INTERVAL_MINUTES = 1
@@ -183,6 +191,11 @@ export const POLL_INTERVAL_MAX_MINUTES = 30
 export const DEFAULT_CHILD_TIMEOUT_MINUTES = 60
 export const CHILD_TIMEOUT_MIN_MINUTES = 5
 export const CHILD_TIMEOUT_MAX_MINUTES = 720
+
+/** 编排里等待主 CLI 归档并上报的节点耐心上限：默认 15 分钟，可配置区间 5 ~ 120 分钟 */
+export const DEFAULT_FLOW_NODE_TIMEOUT_MINUTES = 15
+export const FLOW_NODE_TIMEOUT_MIN_MINUTES = 5
+export const FLOW_NODE_TIMEOUT_MAX_MINUTES = 120
 
 /** 每个子任务允许的重试次数：失败后最多再拉起这么多次（1 次首拉 + 2 次重试） */
 export const MAX_CHILD_RETRIES = 2
@@ -229,6 +242,10 @@ export interface LaunchConfig {
   /** 可多选；按模块拆分，一个编写 CLI 一份开发文档 */
   codeWriterCliIds: string[]
   codeReviewCliIds: string[]
+  /** 启动页上次选择的 CLI 编排；只做回填，真正执行时以编排快照为准 */
+  lastFlowId?: string
+  /** 启动页上次选择的 CLI 团队；只做回填，真正执行时以团队配置为准 */
+  lastTeamId?: string
 }
 
 /**
@@ -267,10 +284,379 @@ export const DEFAULT_COMPUTER_CONFIG: ComputerConfig = {
   autoForegroundWindow: true
 }
 
+/** 跨会话长期记忆配置 */
+export interface MemoryConfig {
+  /** 是否开启长期记忆总开关 */
+  enabled: boolean
+  /** 全局记忆存储目录（绝对路径） */
+  globalDir: string
+  /** 项目记忆存储根目录（绝对路径，在此目录下为每个工作目录建立子文件夹） */
+  projectRootDir: string
+}
+
+export const DEFAULT_MEMORY_CONFIG: MemoryConfig = {
+  enabled: false,
+  globalDir: '',
+  projectRootDir: ''
+}
+
+/** 会话记忆生命周期状态 */
+export type SessionMemoryStatus = 'active' | 'pending' | 'summarized' | 'skipped'
+
+/** 单条待总结/已归档会话记录 */
+export interface SessionMemoryRecord {
+  id: string
+  workDir: string
+  startedAt: string
+  endedAt?: string
+  status: SessionMemoryStatus
+  baseCommit?: string
+  filesChangedCount?: number
+  summaryFile?: string
+  /** 会话标题或首问摘要（用于页面展示） */
+  title?: string
+  /** 执行该会话的 CLI（如 agy / codex / qoder） */
+  cli?: string
+  /** CLI 原生会话标识 */
+  nativeSessionId?: string
+  /** 该会话的 transcript 历史对话记录物理绝对路径（定位成功时提供） */
+  transcriptFile?: string
+}
+
+/** 候选记忆的类型：画像与流程必须先确认，不能由 AI 直接落盘 */
+export type MemoryCandidateKind = 'user-profile' | 'pitfall' | 'skill'
+export type MemoryCandidateStatus = 'pending' | 'accepted' | 'rejected'
+
+/** 一条待确认的记忆候选 */
+export interface MemoryCandidate {
+  id: string
+  kind: MemoryCandidateKind
+  scope: 'global' | 'project'
+  /** 画像的分类；规则沿用 PITFALLS 的分类 */
+  category?: string
+  /** 流程候选要生成的命令名（小写字母/数字/连字符） */
+  name?: string
+  content: string
+  /** 提炼依据：用户原话或会话事实，供确认时判断 */
+  evidence?: string
+  sourceSessionId?: string
+  createdAt: string
+  status: MemoryCandidateStatus
+  resolvedAt?: string
+  rejectedAt?: string
+}
+
+/** 常驻记忆占用与阈值（单位：字符） */
+export interface MemoryUsage {
+  globalChars: number
+  projectChars: number
+  userChars: number
+  /** 用户画像的建议长度 */
+  warnUser: number
+  /** 单条规则的建议长度 */
+  ruleSoftMax: number
+  warnGlobal: number
+  warnProject: number
+  /** 启动快照允许注入的最大字符数 */
+  snapshotMax: number
+  /** 当前规则生成完整快照（全局 + 项目）后的实际字符数 */
+  snapshotChars: number
+  /** 只取全局层时的快照字符数（agy 走 rules 文件，实际注入的就是这一份） */
+  snapshotGlobalChars: number
+  /** 快照是否已超过上限被截断 */
+  snapshotTruncated: boolean
+}
+
+/** 页面保存 PITFALLS 的结果：冲突时不写盘，把最新内容交回页面 */
+export type MemorySaveResult =
+  | { ok: true; version: string }
+  | { ok: false; code: 'MEMORY_CONFLICT'; latestContent: string; latestVersion: string }
+  | { ok: false; code: 'NO_WORKDIR' }
+
+/** 一次记忆检索的命中 */
+export interface MemorySearchHit {
+  source: string
+  file: string
+  matchText: string
+  kind: 'pitfall' | 'user' | 'task'
+  score?: number
+}
+
+/** 记忆检索结果：engine 标明走了索引还是退化扫描 */
+export interface MemorySearchResult {
+  engine: 'fts' | 'scan'
+  results: MemorySearchHit[]
+}
+
+/** 索引状态（页面展示） */
+export interface MemoryIndexStatus {
+  ok: boolean
+  docs: number
+  files: number
+  path: string
+  updatedAt: number
+}
+
+/** 长期记忆页面展示的聚合数据 */
+export interface MemoryOverview {
+  enabled: boolean
+  globalDir: string
+  projectRootDir: string
+  /** 当前工作目录对应的记忆绝对路径 */
+  currentProjectMemoryDir: string
+  /** 全局 PITFALLS.md 文本内容 */
+  globalPitfalls: string
+  /** 当前项目 PITFALLS.md 文本内容 */
+  projectPitfalls: string
+  /** 当前项目 tasks/INDEX.md 文本内容 */
+  tasksIndex: string
+  /** 全局 USER.md 文本内容（用户画像） */
+  userProfile: string
+  /** USER.md 的内容版本号，页面保存时原样带回 */
+  userProfileVersion: string
+  /** 全局 + 当前项目的待确认候选（pending 在前） */
+  candidates: MemoryCandidate[]
+  /** 全局 PITFALLS.md 的内容版本号（sha1），页面保存时原样带回 */
+  globalPitfallsVersion: string
+  /** 当前项目 PITFALLS.md 的内容版本号（sha1），页面保存时原样带回 */
+  projectPitfallsVersion: string
+  /** 常驻记忆占用统计：只用于页面提示，写入不会因此失败 */
+  usage: MemoryUsage
+  /** 未总结会话列表（status === 'pending'） */
+  pendingSessions: SessionMemoryRecord[]
+  /** 已总结会话列表（status === 'summarized'） */
+  summarizedSessions?: SessionMemoryRecord[]
+  /** 已跳过会话列表（status === 'skipped'） */
+  skippedSessions?: SessionMemoryRecord[]
+}
+
+
+/** CLI 编排：节点类型 */
+export type FlowNodeKind = 'start' | 'cli' | 'judge' | 'confirm' | 'summary' | 'end'
+
+/** 判断节点的两个出口：通过 / 不通过（不通过可以连回前面的节点形成循环） */
+export type FlowBranch = 'pass' | 'fail'
+
+/** 编排里一个「CLI 执行」节点的单个目标 CLI */
+export interface FlowCliTarget {
+  id: string
+  /** AppConfig.cliConfigs 里的档案 id */
+  profileId: string
+  /** 这个 CLI 在这一步要执行的步骤提示词 */
+  prompt: string
+  /**
+   * 固定产出文档（文件名，或相对本次任务目录的 .md 子路径）。
+   * 留空 = 每次执行自动落到会话 results 目录，该目标不能被后续节点引用；
+   * 填写后节点完成时会复制到任务目录（.clichilds/<会话id>/flow）下的该路径，
+   * 供后续节点勾选引用，名字稳定、不会被时间戳改名。
+   */
+  outputFile?: string
+}
+
+/** 引用前序节点的一份产出文档：节点 + 产生该文档的执行目标（每个目标对应一份文档） */
+export interface FlowDocRef {
+  nodeId: string
+  targetId: string
+}
+
+/** 判断节点配置：单个 CLI 只读判断，通过/不通过各一条出口 */
+export interface FlowJudge {
+  /** AppConfig.cliConfigs 里的档案 id */
+  profileId: string
+  /** 判断提示词：说明判定标准与需要检查的内容 */
+  prompt: string
+  /** 需要一并交给判断 CLI 阅读的前序产出 */
+  references?: FlowDocRef[]
+  /** 最多执行多少次判断（含最后一次失败），默认 5 */
+  maxRuns?: number
+}
+
+/** 编排里的一个节点。用可选负载块而不是判别联合：画布要就地改属性，schema 要逐字段容错 */
+export interface FlowNode {
+  id: string
+  kind: FlowNodeKind
+  title: string
+  /** 画布坐标（左上为原点，单位 px），只影响观感，不影响执行顺序 */
+  x: number
+  y: number
+  cli?: {
+    targets: FlowCliTarget[]
+    /** true = 走只读检查路子（不改业务代码）；false = 走代码编写路子（可改动，带越界禁令） */
+    readOnly?: boolean
+    /**
+     * 引用的前序产出文档：逐文档（按目标）选择，拉起本节点的每个目标时，
+     * 会把这些文档一并交给子 CLI 阅读。
+     */
+    references?: FlowDocRef[]
+  }
+  judge?: FlowJudge
+  confirm?: { question: string }
+  summary?: { prompt: string }
+}
+
+/** 一条连线；同一出发节点下的 rank 决定多后继先后（不靠数组下标或画布坐标） */
+export interface FlowEdge {
+  id: string
+  from: string
+  to: string
+  /** 同一出发节点下唯一，数值越小越先走 */
+  rank: number
+  /** 仅判断节点的出边携带：通过 / 不通过 */
+  branch?: FlowBranch
+}
+
+/** 一条边在运行期的去向：taken = 本次走这条分支；closed = 该分支未被选中 */
+export type FlowEdgeState = 'taken' | 'closed'
+
+/** 一份可复用的 CLI 编排 */
+export interface FlowConfig {
+  id: string
+  name: string
+  nodes: FlowNode[]
+  edges: FlowEdge[]
+  updatedAt: number
+}
+
+/** CLI 团队里的一个子 CLI：档案 + 它擅长的任务类型 */
+export interface CliTeamMember {
+  id: string
+  /** AppConfig.cliConfigs 里的档案 id */
+  profileId: string
+  /** 擅长的任务类型，如「方案校验、代码开发、测试、代码检查」 */
+  specialties: string
+}
+
+/**
+ * 一份可复用的 CLI 团队：主 CLI 按成员擅长类型自主分发任务。
+ * 与编排的区别是这里没有固定流程图，执行顺序由主 CLI 自己决定。
+ */
+export interface CliTeam {
+  id: string
+  name: string
+  /** 主 CLI 档案 id */
+  mainProfileId: string
+  /** 给主 CLI 的一段团队协作提示词 */
+  prompt: string
+  members: CliTeamMember[]
+  updatedAt: number
+}
+
+/** 编排节点的运行时状态 */
+export type FlowNodeStatus = 'idle' | 'running' | 'awaiting_user' | 'done' | 'failed' | 'skipped'
+
+/** 一个编排节点拉起的执行终端：节点卡片与右侧抽屉靠它定位终端 */
+export interface FlowNodeTerminal {
+  termId: string
+  profileId: string
+  label: string
+  /** 同一节点内的目标序号（从 1 开始） */
+  index: number
+}
+
+export interface FlowNodeRun {
+  nodeId: string
+  status: FlowNodeStatus
+  startedAt?: number
+  endedAt?: number
+  /** 卡片上展示的一行进展说明 */
+  message?: string
+  error?: string
+  /** 判断节点已经执行过多少次（重试会重新计数，跳过不清零） */
+  judgeRuns?: number
+  /** 判断节点最近一次裁决：pass / fail */
+  judgeVerdict?: FlowBranch
+  /**
+   * 回环重跑时上一轮判断给出的失败报告：随任务文档一并下发给子 CLI，
+   * 让「测试 → 修复」循环的第二轮能读到具体问题，而不是重跑同一份指令。
+   */
+  loopFeedback?: {
+    judgeNodeId: string
+    judgeTitle: string
+    /** 判断节点上一次的结果文件（绝对路径） */
+    file: string
+    /** 触发本次回环的判断是第几次执行 */
+    attempt: number
+  }
+  /** 被自动跳过的原因：branch = 判断分支未选中（后续分支重新选中有机会复活） */
+  skippedBy?: 'user' | 'branch'
+  /** 本节点拉起的那批子任务的 runId（作废与重跑判定用） */
+  runId?: string
+  /** 本节点拉起的执行终端清单：运行期由 tasks 填充，退出后保留供回看 */
+  terminals?: FlowNodeTerminal[]
+  /** 本节点产出的结果文件：只包含执行目标配置了固定产出文档的文件 */
+  resultFiles?: string[]
+  /** 未配置固定产出文档的目标由 runner 自动命名的结果文件；只进详情与总结清单，不算节点产出文档 */
+  autoResultFiles?: string[]
+  /** 每个执行目标产出的文档（targetId → 文件路径），供后续节点按文档引用 */
+  resultFilesByTarget?: Record<string, string>
+}
+
+/** 编排会话可接受的控制指令 */
+export type FlowControlAction = 'interrupt' | 'resume' | 'skip' | 'retry' | 'complete'
+
+/** 一次编排执行的运行态：随会话落到会话目录下的 flow/run.json */
+export interface FlowRunState {
+  flowId: string
+  flowName: string
+  workDir: string
+  /** 运行态身份一律用 workspaceSessionId（resume 后不变），另存本次 pty id 便于对照 */
+  workspaceSessionId: string
+  sessionId: string
+  /** 开工时的编排快照（与 flow/snapshot.json 同源）：执行画布靠它还原节点坐标与连线 */
+  flow?: FlowConfig
+  /** 开工时对图做一次 DFS 展平得到的执行序列（同一节点的多后继按 rank 深入） */
+  order: string[]
+  currentNodeId?: string
+  nodes: Record<string, FlowNodeRun>
+  /** 边 id → 运行期去向；缺省表示还没走到源节点 */
+  edgeStates?: Record<string, FlowEdgeState>
+  /** 累计回环次数：嵌套/互指循环的全局护栏，超过上限后停在当前判断节点 */
+  loopIterations?: number
+  startedAt: number
+  finishedAt?: number
+  /** 用户点过中断：停在原地不再推进，等显式继续 */
+  interrupted?: boolean
+  /** 从归档读出的运行态仍停在 running/awaiting_user：上次运行未正常结束，只读展示时别再当实时动画 */
+  stale?: boolean
+  /** 挂起等待用户放行的子任务审批数；大于 0 时画布模式要给出入口 */
+  awaitingApproval?: number
+}
+
+/** 工作目录分组：只影响设置页的展示分组，workDirs 仍是唯一的扁平清单 */
+export interface WorkDirGroup {
+  id: string
+  name: string
+  /** 只放已在 workDirs 里的目录；同一个目录最多属于一个分组 */
+  dirs: string[]
+}
+
+/** 启动后台任务预取的工作目录状态：分支与未提交变更数 */
+export interface WorkDirInitEntry {
+  dir: string
+  status: 'pending' | 'done' | 'error'
+  /** 当前 Git 分支；null = 非 Git 仓库、还没有提交或初始化失败 */
+  branch: string | null
+  /** 当前分支创建时的来源分支（git reflog）；null = 没有创建记录（如 clone 出来的默认分支） */
+  branchFrom?: string | null
+  /** 未提交的变更文件数（与 gitChangesList 一致，0 也可能是非 Git 目录） */
+  changeCount: number
+  error?: string
+}
+
+export interface WorkDirInitSnapshot {
+  running: boolean
+  entries: WorkDirInitEntry[]
+  startedAt?: number
+  finishedAt?: number
+}
+
 export interface AppConfig {
   /** 至少 1 个（保存时校验） */
   workDirs: string[]
+  /** 工作目录分组；未列入任何分组的目录在设置页归入「未分组」 */
+  workDirGroups: WorkDirGroup[]
   terminal: TerminalKind
+
   /** WSL 发行版名，留空 = 用系统默认发行版；只在 terminal 为 wsl 时生效 */
   wslDistro: string
   /** 可复用的 CLI 档案，可配置多个同类 CLI/模型/权限组合 */
@@ -301,6 +687,12 @@ export interface AppConfig {
   closeToTray: boolean
   /** AI 电脑控制设置 */
   computer: ComputerConfig
+  /** 跨会话长期记忆设置 */
+  memory: MemoryConfig
+  /** CLI 编排画布；每项是一张可复用的流程图 */
+  flows: FlowConfig[]
+  /** CLI 团队；每项是一组主 CLI 可自主调度的子 CLI */
+  teams: CliTeam[]
 }
 
 /** CLI 安装检测结果 */
@@ -332,6 +724,18 @@ export interface CliStatus {
   nodeState?: 'ok' | 'missing' | 'shim' | 'unknown'
   /** 环境是否不可达（如 WSL 未启动、冷启动超时或进不去发行版）；true 时不是 CLI 没装，而是连不上运行环境 */
   envUnavailable?: boolean
+}
+
+/** 工作目录卡片上可直接拉起的桌面 IDE */
+export type ExternalEditorId = 'vscode' | 'phpstorm' | 'goland'
+
+/** 桌面 IDE 探测结果：命令已解析到真实可执行文件才算 installed */
+export interface ExternalEditorStatus {
+  id: ExternalEditorId
+  label: string
+  installed: boolean
+  /** Windows 下可能是 .exe，也可能是 JetBrains Toolbox 生成的 .cmd */
+  command?: string
 }
 
 /** WSL 发行版内 Node.js 的安装结果；cli 是「装完 Node 顺手续装」时带回的该 CLI 状态 */
@@ -368,18 +772,20 @@ export interface SkillDialect {
   pathStyle: 'windows' | 'posix'
   /**
    * 提交 JSON 正文的写法：
-   * file = `--data-binary "@路径"`；stdin = `--data-binary @- < 路径`。
+   * file = `--data-binary @路径`（curl 自己读文件，不碰 stdin）；
+   * stdin = `--data-binary @- < 路径`（shell 重定向进 stdin）。
    * WSL 里只有 Windows 的 curl.exe 认得宿主的 127.0.0.1（发行版自己的回环不是宿主），
-   * 而 curl.exe 是 Windows 程序、读不了 `/mnt/c/…` 这种 POSIX 路径 —— 交给 shell 重定向进 stdin，
-   * 路径形态就还是发行版自己的，两边都不用猜。
+   * 默认走 file：curl.exe 认盘符路径与相对路径，只有 `/mnt/c/…` 要先转成 `C:/…`。
+   * stdin 是最后手段 —— 重定向一旦被漏掉（CLI 改写命令、丢进后台跑），
+   * curl 会等 stdin 到 EOF 永久挂死，且 `--max-time` 管不到读正文这一阶段。
    */
   body: 'file' | 'stdin'
 }
 
 export const WIN_DIALECT: SkillDialect = { http: 'curl.exe', fence: 'powershell', pathStyle: 'windows', body: 'file' }
 export const WSL_DIALECT: SkillDialect = { http: 'curl', fence: 'bash', pathStyle: 'posix', body: 'file' }
-/** 发行版里有 curl.exe 且它真能打到宿主 bridge：命令走它，正文走 stdin */
-export const WSL_HOST_DIALECT: SkillDialect = { http: 'curl.exe', fence: 'bash', pathStyle: 'posix', body: 'stdin' }
+/** 发行版里有 curl.exe 且它真能打到宿主 bridge：命令走它，正文走文件（不依赖 stdin） */
+export const WSL_HOST_DIALECT: SkillDialect = { http: 'curl.exe', fence: 'bash', pathStyle: 'posix', body: 'file' }
 
 /** 注入正文按终端选择出方言：写进发行版配置里的命令不能带 curl.exe 和反斜杠路径 */
 export function dialectForShell(terminal: TerminalKind): SkillDialect {
@@ -397,7 +803,25 @@ export interface CliTestResult {
   error?: string
 }
 
-export type TriggerKind = 'design' | 'write' | 'review' | 'custom'
+/** CLI 自身命令检测到的模型条目 */
+export interface CliDetectedModel {
+  /** 模型 ID，用于启动参数传参（如 gemini-3.8-flash-high） */
+  id: string
+  /** 模型展示名称（如 Gemini 3.8 Flash (High)） */
+  label: string
+}
+
+/** CLI 官方模型检测结果 */
+export interface CliDetectModelsResult {
+  /** 是否检测成功 */
+  ok: boolean
+  /** 检测到的可用模型列表 */
+  models?: CliDetectedModel[]
+  /** 失败原因（如命令超时、退出码非 0、CLI 未安装…） */
+  error?: string
+}
+
+export type TriggerKind = 'design' | 'write' | 'review' | 'custom' | 'team'
 
 export type TerminalPhase = 'booting' | 'ready' | 'delivering' | 'running' | 'done' | 'ended' | 'error'
 
@@ -451,6 +875,8 @@ export interface TriggerRequest {
   documentPath: string
   /** 主 CLI 逐个下发的任务；不填则回落到按类型内置文案 + 共用 documentPath */
   targets?: TriggerTarget[]
+  /** 进程内调用（编排引擎）专用：这批子任务完成后不要 nudge 主终端，避免与编排引擎抢驱动 */
+  silent?: boolean
 }
 
 /** 主 CLI 写给某一个被调起终端的任务。 */
@@ -579,8 +1005,16 @@ export interface TerminalInfo {
   wslDistro?: string
   /** 该 CLI 自己的 session id（不是应用的 pty id）；codex 可能要到首条任务后才补上 */
   nativeSessionId?: string
+  /** 该会话所属 CLI 编排的 id；非空表示这是编排会话（工作台默认走画布执行模式） */
+  flowId?: string
+  /** 编排会话的任务名：主 CLI 不接收任务正文，历史与任务栏靠它显示本次下发内容而不是目录名 */
+  flowTask?: string
+  /** 该会话所属 CLI 团队的 id；非空表示主 CLI 按团队名册自主调度子 CLI */
+  teamId?: string
   /** 子终端所属的主终端 id */
   parentTermId?: string
+  /** 子终端所属的编排子任务批次 runId（编排画布按它列出节点终端） */
+  runId?: string
   /** 结果落盘的 md 路径（子任务完成时有效） */
   resultFile?: string
 }
@@ -593,6 +1027,8 @@ export interface SessionSummary extends TerminalInfo {
   lastOutputAt: number
   /** 子终端结果已落盘 */
   done?: boolean
+  /** 该主会话的编排还有节点在推进或等待用户处理（任务名旁转圈用；子终端恒为空） */
+  flowRunning?: boolean
   /** 会话首条用户消息（从 CLI 自己的 transcript 读回，读到前为空） */
   initialQuery?: string
   /** CLI 自己给这条会话起的标题（从 transcript 头部读回，生成较晚或不生成的 CLI 为空） */
@@ -645,6 +1081,12 @@ export interface HistoryRecord {
   workspaceSessionId?: string
   /** 应用自己的 pty id */
   sessionId: string
+  /** 该会话所属 CLI 编排的 id；历史里重进编排会话要靠它回到画布模式 */
+  flowId?: string
+  /** 编排会话的任务名：主 CLI 不接收任务正文，历史列表靠它显示本次下发内容而不是目录名 */
+  flowTask?: string
+  /** 该会话所属 CLI 团队的 id；恢复旧对话时按它重新注入团队名册 */
+  teamId?: string
   /** 该 CLI 的原生 session id，resume 与读 transcript 都靠它 */
   nativeSessionId?: string
   cli: CliId
@@ -666,6 +1108,8 @@ export interface HistoryRecord {
   manualName?: string
   usage?: TokenUsage
   children: HistoryChild[]
+  /** 是否为长期记忆总结专用会话（不计入待总结会话列表） */
+  isMemorySummary?: boolean
   /** 读时算出的派生值：workDir 还在不在（不落盘） */
   dirMissing?: boolean
 }
@@ -712,8 +1156,8 @@ export interface DiscoverReq {
 /** 终端右键菜单动作（由主进程原生菜单回填给渲染进程执行） */
 export type TermMenuAction = 'copy' | 'paste' | 'selectAll' | 'clear' | 'zoomIn' | 'zoomOut' | 'addNote' | 'saveNote'
 
-/** 内置命令角色：前三类会派发子 CLI，rename 只跟本机 bridge 要一次改名 */
-export type BuiltinCommandKind = 'design' | 'write' | 'review' | 'rename'
+/** 内置命令角色：设计方案校验、代码编写实施、代码检查审查 */
+export type BuiltinCommandKind = 'design' | 'write' | 'review'
 
 /** 会话名称的字符上限：卡片最多三行，再长只会把列表挤乱 */
 export const MAX_SESSION_NAME = 80
@@ -728,6 +1172,35 @@ export function normalizeSessionName(value: unknown): string {
   return line.length > MAX_SESSION_NAME ? line.slice(0, MAX_SESSION_NAME) : line
 }
 
+/** 资源管理器目录与文件条目 */
+export interface ExplorerItem {
+  name: string
+  path: string
+  isDirectory: boolean
+  size?: number
+  mtimeMs?: number
+  extension?: string
+}
+
+/** 资源管理器文件预览内容类型 */
+export type ExplorerPreviewMedia = 'markdown' | 'image' | 'video' | 'code' | 'text' | 'unsupported'
+
+/** 资源管理器文件预览返回数据 */
+export interface ExplorerFileContent {
+  media: ExplorerPreviewMedia
+  text?: string
+  dataUrl?: string
+  url?: string
+  size: number
+  truncated?: boolean
+}
+
+/** 资源管理器文件查找定位结果 */
+export interface ExplorerLocateResult {
+  found: boolean
+  relativePath?: string
+}
+
 export interface CommandConfig {
   /** 稳定 id；内置命令固定为 builtin- 前缀 */
   id: string
@@ -739,10 +1212,12 @@ export interface CommandConfig {
   builtinKind?: BuiltinCommandKind
   allowChildClis?: boolean
   childCliIds?: string[]
+  /** 命令说明描述（可选，展示在设置页中） */
+  description?: string
 }
 
-/** 内置注入：present = 输出展示协议；taskname = 依据任务文件给会话起任务名 */
-export type BuiltinInjectionKind = 'present' | 'taskname'
+/** 内置注入：present = 输出展示协议；rename = 会话改名协议；taskname = 兼容旧配置的任务命名 */
+export type BuiltinInjectionKind = 'present' | 'rename' | 'taskname' | 'memory'
 
 export interface InjectionConfig {
   /** 稳定 id；内置注入固定为 builtin- 前缀 */
@@ -752,6 +1227,8 @@ export interface InjectionConfig {
   description: string
   enabled: boolean
   builtinKind?: BuiltinInjectionKind
+  /** 仅对选中的主 CLI 注入；未设置或为空时对所有 CLI 生效 */
+  targetClis?: CliId[]
 }
 
 /** 产出类型：Markdown 文档、图片、视频、http(s) 网址 */
@@ -839,6 +1316,14 @@ export interface Note {
   /** 加入时间（epoch ms） */
   createdAt: number
   updatedAt: number
+}
+
+/** 独立便签窗口草稿载荷：noteId 存在时表示打开已有便签，否则为新草稿或追加 */
+export interface NoteWindowDraftPayload {
+  noteId?: string
+  title?: string
+  text?: string
+  workDir?: string
 }
 
 /** 便签预览的渲染分支：渲染层只按它分支，不自己判断扩展名 */
@@ -974,8 +1459,14 @@ export const CH = {
   notesReorder: 'notes:reorder',
   /** { cli, model } -> CliTestResult；真实调用一次模型，model 为空 = 测 CLI 默认模型 */
   cliModelTest: 'cli:model-test',
+  /** cli -> CliDetectModelsResult；通过 CLI 自身官方命令检测可用模型列表（目前支持 agy models） */
+  cliDetectModels: 'cli:detect-models',
   dirPick: 'dir:pick',
   dirOpen: 'dir:open',
+  /** 探测本机可用的桌面 IDE（VS Code / PhpStorm / GoLand） */
+  editorsDetect: 'editors:detect',
+  /** { editor, dir }：用指定 IDE 打开工作目录 */
+  editorOpen: 'editor:open',
   /** { dirs: string[] } -> Record<目录原串, 创建时间ms>：目录在磁盘上的创建时间，取不到为 0（导轨默认排序用） */
   dirTimes: 'dirs:times',
   pasteFiles: 'paste-files',
@@ -993,6 +1484,16 @@ export const CH = {
   sessionRename: 'session:rename',
   sessionDiscover: 'session:discover', // DiscoverReq -> DiscoveredSession[]
   transcriptRead: 'transcript:read', // TranscriptReq -> TranscriptPage
+  /** { sessionId } -> FlowRunState | null；编排会话的运行态（非编排会话返回 null） */
+  flowRunGet: 'flow:run:get',
+  /** { sessionId, action } -> FlowRunState | null；继续 / 中断 / 跳过 / 重试当前节点 */
+  flowControl: 'flow:control',
+  /** { sessionId, nodeId, profileIds } -> FlowRunState；运行期修改 CLI 节点的执行档案（只换不删） */
+  flowUpdateNode: 'flow:update-node',
+  /** { sessionId, path } -> void；打开本次会话目录内的产出文件（仅限本地文件，不走 externalOpen） */
+  flowOpenOutput: 'flow:open-output',
+  /** main -> renderer FlowRunState：编排节点状态变化整份推给渲染层 */
+  flowRunChanged: 'flow:run:changed',
   termWrite: 'term:write', // { id, data }
   termResize: 'term:resize', // { id, cols, rows }
   termKill: 'term:kill', // { id }
@@ -1001,6 +1502,7 @@ export const CH = {
   termRetryPrompt: 'term:retry-prompt', // { id }
   termAttach: 'term:attach', // id -> 断连期间的输出，并开始转发实时输出
   termDetach: 'term:detach', // { id } 停止转发，改为缓冲输出
+  termPreview: 'term:preview', // string[] -> { id: 输出尾部几行 }；执行画布实时显示器轮询用
   termMenu: 'term:menu', // { id, hasSelection } 请求弹出原生右键菜单
   termMenuAction: 'term:menu-action', // main -> renderer { id, action, workDir? }
   termData: 'term:data', // main -> renderer { id, data }
@@ -1032,8 +1534,18 @@ export const CH = {
   notesOpenFile: 'notes:open-file',
   /** 清理没有便签引用的图片；dryRun=true 只统计不删 */
   notesCleanupAssets: 'notes:cleanup-assets',
+  /** 便签内容导出临时 Markdown 文件落盘并返回绝对路径 */
+  notesExportTempFile: 'notes:export-temp-file',
   /** 仓库根相对路径 -> 绝对路径（复用 git 变更服务，处理「仓库根 ≠ 工作目录」） */
   pathResolve: 'path:resolve',
+  /** 资源管理器：列出目录下文件与文件夹 */
+  fsListDir: 'fs:list-dir',
+  /** 资源管理器：读取文件预览内容 */
+  fsReadFile: 'fs:read-file',
+  /** 资源管理器：智能定位与查找文件相对路径 */
+  fsLocateFile: 'fs:locate-file',
+  /** 资源管理器：在系统文件管理器中定位高亮 */
+  fsReveal: 'fs:reveal',
   outputList: 'output:list',
   outputRead: 'output:read',
   outputAsset: 'output:asset',
@@ -1051,6 +1563,11 @@ export const CH = {
   updateDismiss: 'update:dismiss',
   updateChanged: 'update:changed',
   gitBranch: 'git:branch',
+  /** 启动后台初始化的工作目录分支 / 变更快照（只读，主进程启动任务维护） */
+  workDirInitGet: 'workdir:init:get',
+  /** 立即刷新指定目录的分支 / 变更数（设置页手动刷新用） */
+  workDirInitRefresh: 'workdir:init:refresh',
+  workDirInitChanged: 'workdir:init:changed', // main -> renderer WorkDirInitSnapshot
   /** 工作目录的变更清单（watcher 触发后由主进程推送，渲染层按 workDir 过滤） */
   gitChanges: 'git:changes',
   /** 主动取一次变更清单（切标签时立刻要数据，不等 watcher 触发） */
@@ -1086,7 +1603,31 @@ export const CH = {
   /** 电脑操控：重置急停熔断状态 */
   computerResetEmergency: 'computer:reset-emergency',
   /** 电脑操控：查询当前急停熔断状态 */
-  computerGetEmergency: 'computer:get-emergency'
+  computerGetEmergency: 'computer:get-emergency',
+  /** 长期记忆：获取记忆概览（全局与项目规则、未总结会话等） */
+  memoryGetOverview: 'memory:get-overview',
+  /** 长期记忆：获取所有工作目录待总结会话总数 */
+  memoryGetGlobalPendingCount: 'memory:get-global-pending-count',
+  /** 长期记忆：获取指定工作目录待总结会话总数 */
+  memoryGetDirPendingCount: 'memory:get-dir-pending-count',
+  /** 长期记忆：更新会话状态（如标记为 summarized 或 skipped） */
+  memorySetSessionStatus: 'memory:set-session-status',
+  /** 长期记忆：给列表里的会话改名（注册表与终端/历史记录同步） */
+  memoryRenameSession: 'memory:rename-session',
+  /** 长期记忆：保存 PITFALLS 规则文件（带版本校验） */
+  memorySavePitfalls: 'memory:save-pitfalls',
+  /** 长期记忆：按分类追加一条规则（后端读改写，避免页面用旧快照整文件覆盖） */
+  memoryAddPitfallRule: 'memory:add-pitfall-rule',
+  /** 长期记忆：保存全局用户画像（带版本校验） */
+  memorySaveUserProfile: 'memory:save-user-profile',
+  /** 长期记忆：采纳或忽略一条候选 */
+  memoryResolveCandidate: 'memory:resolve-candidate',
+  /** 长期记忆：索引状态 */
+  memoryIndexStatus: 'memory:index-status',
+  /** 长期记忆：重建当前项目索引 */
+  memoryRebuildIndex: 'memory:rebuild-index',
+  /** 长期记忆：检索测试（页面用） */
+  memorySearchTest: 'memory:search-test'
 } as const
 
 /** preload 暴露给渲染进程的 API 面（唯一声明处） */
@@ -1094,7 +1635,7 @@ export interface ClichildsApi extends SshHostApi, DatabaseHostApi {
   configGet(): Promise<AppConfig>
   configSet(cfg: AppConfig): Promise<AppConfig>
   dataDirectoryGet(): Promise<string>
-  dataDirectoryMigrate(payload: { dir: string }): Promise<void>
+  dataDirectoryMigrate(payload: { dir: string; migrateData?: boolean }): Promise<void>
   cliDetect(req?: CliDetectRequest): Promise<CliStatus[]>
   onCliStatusChanged(cb: (statuses: CliStatus[]) => void): () => void
   cliManage(req: { cli: CliId; action: 'install' | 'upgrade' }): Promise<CliStatus>
@@ -1102,8 +1643,14 @@ export interface ClichildsApi extends SshHostApi, DatabaseHostApi {
   notesReorder(req: { workDir: string; ids: string[] }): Promise<void>
   /** 用某个模型跑一次非交互最小测试（真实调用模型，可能耗时较久） */
   cliModelTest(req: { cli: CliId; model: string }): Promise<CliTestResult>
+  /** 通过 CLI 自身官方命令检测可用模型列表（目前支持 agy models） */
+  cliDetectModels(cli: CliId): Promise<CliDetectModelsResult>
   dirPick(opts?: { create?: boolean }): Promise<string | null>
   dirOpen(dir: string): Promise<void>
+  /** 探测本机可用的桌面 IDE；未安装的项也返回，供界面置灰 */
+  editorsDetect(): Promise<ExternalEditorStatus[]>
+  /** 用指定 IDE 打开工作目录；未检测到或目录不存在会抛错 */
+  editorOpen(payload: { editor: ExternalEditorId; dir: string }): Promise<void>
   /** 各目录在磁盘上的创建时间（ms）：取不到（网络盘 / 目录不存在）为 0 */
   dirTimes(dirs: string[]): Promise<Record<string, number>>
   /** 终端粘贴：先取剪贴板文件路径，否则将截图落盘临时目录；无文件和图片时返回空数组 */
@@ -1117,10 +1664,18 @@ export interface ClichildsApi extends SshHostApi, DatabaseHostApi {
     profileId: string
     /** 要恢复的 CLI 原生 session id；省略 = 新会话 */
     resumeSessionId?: string
+    /** 选中的 CLI 编排 id；非空表示按画布执行（目录与主 CLI 以编排 start 节点为准） */
+    flowId?: string
+    /** 选中的 CLI 团队 id；非空表示按团队名册组装注入，主 CLI 自主调度子 CLI */
+    teamId?: string
     /** 启动就绪后自动投递的初始提示词（如「用其他 CLI 继续」的交接说明） */
     initialPrompt?: string
+    /** 编排任务名：由勾选便签结构化计算，不能从投递文案首行反推（便签首行是通用表头） */
+    flowTask?: string
     noteIds?: string[]
     allowCrossDirNotes?: boolean
+    /** 是否为长期记忆总结专用会话（不计入待总结会话列表） */
+    isMemorySummary?: boolean
   }): Promise<{ sessionId: string }>
   sessionList(): Promise<SessionSummary[]>
   historyList(): Promise<HistoryRecord[]>
@@ -1129,6 +1684,24 @@ export interface ClichildsApi extends SshHostApi, DatabaseHostApi {
   sessionRename(payload: { sessionId: string; name: string }): Promise<{ sessionId: string; name: string }>
   sessionDiscover(req: DiscoverReq): Promise<DiscoveredSession[]>
   transcriptRead(req: TranscriptReq): Promise<TranscriptPage>
+  /**
+   * 读取某个编排会话的运行态；非编排会话返回 null。
+   * 会话已结束时传 workDir + workspaceSessionId，改从会话目录的 run.json 读归档运行态。
+   */
+  flowRunGet(payload: { sessionId?: string; workDir?: string; workspaceSessionId?: string }): Promise<FlowRunState | null>
+  /** 对编排会话下达控制指令：继续 / 中断 / 跳过当前节点 / 重试当前节点 */
+  flowControl(payload: { sessionId: string; action: FlowControlAction }): Promise<FlowRunState | null>
+  /** 运行期修改 CLI 节点的执行档案：数量与顺序不变（不能删除目标），仅替换 profileId */
+  flowUpdateNode(payload: { sessionId: string; nodeId: string; profileIds: string[] }): Promise<FlowRunState>
+  /** 打开本次编排会话目录内的产出文件；越界路径直接拒绝。已结束的会话传归档定位字段 */
+  flowOpenOutput(payload: {
+    sessionId?: string
+    path: string
+    workDir?: string
+    workspaceSessionId?: string
+  }): Promise<void>
+  /** 订阅编排运行态变化 */
+  onFlowRunChanged(cb: (state: FlowRunState) => void): () => void
   termWrite(id: string, data: string): void
   termResize(id: string, cols: number, rows: number): void
   termKill(id: string): void
@@ -1138,6 +1711,8 @@ export interface ClichildsApi extends SshHostApi, DatabaseHostApi {
   termRetryPrompt(id: string): void
   termAttach(id: string): Promise<string>
   termDetach(id: string): void
+  /** 批量取终端输出预览（已剥离 ANSI、每行取 \r 覆盖后的末段、只回最后几行） */
+  termPreview(ids: string[]): Promise<Record<string, string>>
   onSessionsChanged(cb: (list: SessionSummary[]) => void): () => void
   /** 便签窗口等独立窗口启动的会话：主进程推给主窗口，让它打开那个终端 */
   onSessionFocus(cb: (p: { sessionId: string; workDir: string; cli: CliId; profileId: string }) => void): () => void
@@ -1164,12 +1739,12 @@ export interface ClichildsApi extends SshHostApi, DatabaseHostApi {
   onNotesChanged(cb: (list: Note[]) => void): () => void
   notesSelection(payload: NoteSelectionInput): void
   onNotesCaptureState(cb: (enabled: boolean) => void): () => void
-  /** 收集到的正文追加进已打开的便签窗口 */
-  onNoteWindowDraft(cb: (p: { text: string }) => void): () => void
-  /** 打开便签窗口；不带正文就是一条空的新草稿 */
-  openNoteWindow(payload?: { text?: string }): Promise<void>
+  /** 便签独立窗口的初始化或投递草稿载荷 */
+  onNoteWindowDraft(cb: (p: NoteWindowDraftPayload) => void): () => void
+  /** 打开便签窗口；不带参数是一条空的新草稿，带 noteId 为编辑已有便签，带 text/workDir 为追加草稿 */
+  openNoteWindow(payload?: NoteWindowDraftPayload | string): Promise<void>
   /** 便签窗口加载完成后取走攒着的草稿（取走即清空） */
-  takeNoteDraft(): Promise<{ text: string }>
+  takeNoteDraft(): Promise<NoteWindowDraftPayload>
   /** 便签窗口「固定在前台」开关；返回生效后的状态 */
   noteWindowPin(payload: { pinned: boolean }): Promise<boolean>
   /** 解析一条便签要展示的内容；主进程按 noteId 取路径，渲染层不传路径 */
@@ -1182,8 +1757,18 @@ export interface ClichildsApi extends SshHostApi, DatabaseHostApi {
   notesOpenFile(payload: { noteId: string; reveal?: boolean }): Promise<void>
   /** 清理没有便签引用的图片；dryRun=true 只统计不删 */
   notesCleanupAssets(payload: { dryRun: boolean }): Promise<{ removed: number; bytes: number }>
+  /** 便签内容导出临时 Markdown 文件落盘并返回绝对路径 */
+  notesExportTempFile(payload: { title?: string; content: string }): Promise<{ path: string }>
   /** 仓库根相对路径 -> 绝对路径；主进程解析，渲染层不自己拼路径 */
   pathResolve(payload: { workDir: string; path: string }): Promise<string>
+  /** 资源管理器：列出目录下文件与文件夹 */
+  fsListDir(payload: { workDir: string; dirPath?: string }): Promise<ExplorerItem[]>
+  /** 资源管理器：读取文件预览内容 */
+  fsReadFile(payload: { workDir: string; relativePath: string }): Promise<ExplorerFileContent>
+  /** 资源管理器：智能定位与查找文件相对路径 */
+  fsLocateFile(payload: { workDir: string; target: string }): Promise<ExplorerLocateResult>
+  /** 资源管理器：在系统文件管理器中定位高亮 */
+  fsReveal(payload: { workDir: string; relativePath: string }): Promise<void>
   /** 拖入文件取本地路径；非本地文件（网页里拖来的）返回空串 */
   getPathForFile(file: File): string
   outputList(sessionId: string): Promise<OutputBundle[]>
@@ -1213,6 +1798,12 @@ export interface ClichildsApi extends SshHostApi, DatabaseHostApi {
   onUpdateChanged(cb: (state: UpdateState) => void): () => void
   /** 在工作目录下执行 git rev-parse --abbrev-ref HEAD，非 git 目录返回 null */
   gitBranch(workDir: string): Promise<string | null>
+  /** 启动后台初始化任务产出的工作目录快照（分支与变更数） */
+  workDirInitGet(): Promise<WorkDirInitSnapshot>
+  /** 立即刷新指定目录的分支与变更数，完成后返回最新快照 */
+  workDirInitRefresh(dirs: string[]): Promise<WorkDirInitSnapshot>
+  /** 订阅启动初始化快照变化（每完成一个目录推一次） */
+  onWorkDirInitChanged(cb: (snapshot: WorkDirInitSnapshot) => void): () => void
   /** 工作目录及其子目录的变更文件清单（不含 .gitignore 忽略的文件） */
   gitChangesList(workDir: string): Promise<ChangeFile[]>
   /** 取单个文件改动前后的全文；binary / truncated 时正文可能为空或只给前一段 */
@@ -1259,4 +1850,28 @@ export interface ClichildsApi extends SshHostApi, DatabaseHostApi {
   computerResetEmergency(): Promise<void>
   /** 电脑操控：查询当前急停熔断状态 */
   computerGetEmergency(): Promise<boolean>
+  /** 长期记忆：获取记忆概览（全局与项目规则、未总结会话等） */
+  memoryGetOverview(workDir?: string): Promise<MemoryOverview>
+  /** 长期记忆：获取所有工作目录待总结会话总数 */
+  memoryGetGlobalPendingCount(): Promise<number>
+  /** 长期记忆：获取指定工作目录待总结会话总数 */
+  memoryGetDirPendingCount(workDir: string): Promise<number>
+  /** 长期记忆：更新会话状态（如标记为 summarized 或 skipped） */
+  memorySetSessionStatus(req: { workDir: string; sessionId: string; status: SessionMemoryStatus; summaryFile?: string }): Promise<void>
+  /** 长期记忆：给列表里的会话改名；能对应到终端/历史时一并更新，返回实际落库的目标 id 与归一化名称 */
+  memoryRenameSession(req: { workDir: string; sessionId: string; name: string }): Promise<{ sessionId: string; name: string }>
+  /** 长期记忆：保存 PITFALLS 规则文件；baseVersion 不匹配时返回冲突而不覆盖 */
+  memorySavePitfalls(req: { workDir?: string; scope: 'global' | 'project'; content: string; baseVersion: string }): Promise<MemorySaveResult>
+  /** 长期记忆：按分类追加一条规则；由主进程读改写，不会覆盖页面打开后 AI 新写的规则 */
+  memoryAddPitfallRule(req: { workDir?: string; scope: 'global' | 'project'; category: string; rule: string }): Promise<{ ok: boolean; code?: 'BAD_REQUEST' | 'NO_WORKDIR'; path: string; warning?: string; usage: { chars: number } }>
+  /** 长期记忆：保存用户画像；baseVersion 不匹配时返回冲突而不覆盖 */
+  memorySaveUserProfile(req: { content: string; baseVersion: string }): Promise<MemorySaveResult>
+  /** 长期记忆：采纳或忽略候选；采纳失败（超长、类型不支持）时返回 ok:false */
+  memoryResolveCandidate(req: { workDir: string; id: string; action: 'accept' | 'reject' }): Promise<{ ok: boolean; code?: string; message?: string }>
+  /** 长期记忆：当前项目的索引状态 */
+  memoryIndexStatus(workDir: string): Promise<MemoryIndexStatus>
+  /** 长期记忆：清掉当前项目与全局索引后全量重建 */
+  memoryRebuildIndex(workDir: string): Promise<{ ok: boolean; docs: number; updated: number; path: string }>
+  /** 长期记忆：检索测试，返回命中片段与使用的引擎 */
+  memorySearchTest(req: { workDir: string; query: string }): Promise<MemorySearchResult>
 }

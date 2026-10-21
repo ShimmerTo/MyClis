@@ -9,7 +9,9 @@ import {
   type GitChangeAction,
   type GitDiffResult
 } from '../../shared/types'
-import { isImagePath, toDataUrl } from '../media'
+import { MAX_IMAGE_BYTES, isImagePath, toDataUrl } from '../media'
+
+import { repairWorktreeGitDir } from './worktree'
 
 /**
  * 变更清单上限：没写 .gitignore 的大目录（构建产物、依赖）不至于把一次 IPC 撑爆。
@@ -20,14 +22,13 @@ const MAX_FILES = 2000
 /** diff 单侧正文上限：超过只给前一段，避免渲染层被巨型文件卡死 */
 const MAX_DIFF_BYTES = 1_000_000
 
-/** 图片预览上限：超过就只给路径与大小，不把 base64 塞进 IPC */
-const MAX_IMAGE_BYTES = 20 * 1024 * 1024
-
 /**
- * 这些目录里的写入一律不触发重算：node_modules 在装依赖时会刷屏。
+ * 这些目录里的写入一律不触发重算：
+ * - node_modules 在装依赖时会刷屏；
+ * - .clichilds 为会话期间任务指令、审批、审查结果的密集写盘目录，重算只会增加噪声。
  * 只做触发过滤，最终清单仍以 git status 为准，所以不会漏报已跟踪文件。
  */
-const NOISE = new Set(['node_modules'])
+const NOISE = new Set(['node_modules', '.clichilds'])
 
 /**
  * `.git` 下要放行的状态文件：提交、切分支、合并、reset、stash 都会写它们。
@@ -53,6 +54,105 @@ function git(args: string[], cwd: string, timeout = 8000): Promise<string> {
       (err, stdout) => (err ? reject(err) : resolve(stdout))
     )
   })
+}
+
+/**
+ * 当前分支名：非 Git 仓库 / 还没有提交 / git 不可用都返回 null。
+ * 分离 HEAD 下 symbolic-ref 失败，退回短 SHA 并标成 HEAD@abc1234，避免把 HEAD 误当分支名。
+ */
+export async function branchOf(workDir: string): Promise<string | null> {
+  try {
+    const out = await git(['symbolic-ref', '--short', '-q', 'HEAD'], workDir, 3000)
+    const branch = out.trim()
+    if (branch) return branch
+  } catch {
+    // 分离 HEAD 或还没有提交：走下面的短 SHA 兜底
+  }
+  try {
+    const short = (await git(['rev-parse', '--short', 'HEAD'], workDir, 3000)).trim()
+    return short ? `HEAD@${short}` : null
+  } catch {
+    return null
+  }
+}
+
+interface ReflogEntry {
+  subject: string
+  /** committer 时间戳（秒）；用来把分支创建记录与 HEAD 的 checkout 记录对上 */
+  at: number
+}
+
+/** 解析 `--format=%gs%x1f%ct` 的 reflog 输出；坏行直接丢掉 */
+function parseReflog(out: string): ReflogEntry[] {
+  const list: ReflogEntry[] = []
+  for (const line of out.split(/\r?\n/)) {
+    const sep = line.lastIndexOf('\u001f')
+    if (sep < 0) continue
+    const subject = line.slice(0, sep).trim()
+    const at = Number(line.slice(sep + 1).trim())
+    if (subject) list.push({ subject, at: Number.isFinite(at) ? at : 0 })
+  }
+  return list
+}
+
+/**
+ * `git checkout -b <name>` / `git switch -c <name>` 不带起点时，分支 reflog 只写
+ * `branch: Created from HEAD`。同一时刻的 HEAD reflog 里会留下
+ * `checkout: moving from <真实来源> to <name>`，用它把来源补出来；
+ * 取不到时再退回「创建时刻 HEAD 所在的那个分支」（`git branch <name>` 场景）。
+ */
+async function headOriginOf(workDir: string, branch: string, createdAt: number): Promise<string | null> {
+  const out = await git(['reflog', 'show', '--format=%gs%x1f%ct', 'HEAD'], workDir, 3000)
+  const entries = parseReflog(out)
+  const prefix = 'checkout: moving from '
+  const suffix = ` to ${branch}`
+  const sameMoment = entries.find(
+    (entry) => entry.at === createdAt && entry.subject.startsWith(prefix) && entry.subject.endsWith(suffix)
+  )
+  const sourceOf = (subject: string): string => {
+    const match = /^checkout: moving from (.+) to (.+)$/.exec(subject)
+    return match?.[1]?.trim() ?? ''
+  }
+  const destOf = (subject: string): string => {
+    const match = /^checkout: moving from (.+) to (.+)$/.exec(subject)
+    return match?.[2]?.trim() ?? ''
+  }
+  if (sameMoment) return usableBranchName(sourceOf(sameMoment.subject), branch)
+  // 没有同一刻的 checkout 记录：创建时 HEAD 停在最近一次 checkout 到的分支上
+  const recent = entries
+    .filter((entry) => entry.at <= createdAt && entry.subject.startsWith(prefix))
+    .sort((a, b) => b.at - a.at)[0]
+  return recent ? usableBranchName(destOf(recent.subject), branch) : null
+}
+
+/** 过滤掉 HEAD 自身与提交 SHA：它们不是「来源分支」 */
+function usableBranchName(value: string, branch: string): string | null {
+  const from = value.trim().replace(/\^0$/, '')
+  if (!from || from === 'HEAD' || from === branch) return null
+  if (/^[0-9a-f]{7,40}$/i.test(from)) return null
+  return from
+}
+
+/**
+ * 当前分支是从哪个分支创建的：读分支自己的 reflog 里的
+ * `branch: Created from <来源>` 记录（`git reflog show --format=%gs`）。
+ *
+ * 找不到创建记录时返回 null（clone 来的默认分支第一条是 `clone: from …`）。
+ * `git checkout -b` 记录的来源可能带 `^0`（如 `origin/master^0`），这里统一去掉。
+ * reflog 受 `gc.reflogExpire`（默认约 90 天）约束，很老的创建记录被回收后同样返回 null。
+ */
+export async function branchOriginOf(workDir: string, branch: string | null): Promise<string | null> {
+  if (!branch || branch === 'HEAD' || branch.startsWith('HEAD@')) return null
+  try {
+    const out = await git(['reflog', 'show', '--format=%gs%x1f%ct', branch], workDir, 3000)
+    const created = parseReflog(out).find((entry) => entry.subject.startsWith('branch: Created from '))
+    if (!created) return null
+    const from = created.subject.slice('branch: Created from '.length).trim()
+    if (from === 'HEAD') return await headOriginOf(workDir, branch, created.at)
+    return usableBranchName(from, branch)
+  } catch {
+    return null
+  }
 }
 
 /**
@@ -136,12 +236,34 @@ export function parsePorcelain(out: string): ChangeFile[] {
   return files
 }
 
+/** 只数条目、不构造对象：设置页与启动预热只需要一个数字 */
+function countPorcelain(out: string): number {
+  const tokens = out.split('\0')
+  let count = 0
+  for (let i = 0; i < tokens.length; i += 1) {
+    const token = tokens[i]
+    if (token.length < 4) continue
+    const x = token[0]
+    const y = token[1]
+    if (!kindOf(x, y)) continue
+    count += 1
+    if (count >= MAX_FILES) break
+    // 重命名/复制占两项：跳过紧跟的原路径，避免把它也数成一个文件
+    if (x === 'R' || x === 'C' || y === 'R' || y === 'C') i += 1
+  }
+  return count
+}
+
 interface Entry {
   workDir: string
   refs: number
   watcher?: FSWatcher
   timer?: NodeJS.Timeout
   files: ChangeFile[]
+  /** 是否有 git status 正在执行，避免大仓库慢 I/O 时并发派生多个进程 */
+  running?: boolean
+  /** 执行期间是否产生了新的变更事件，执行完毕后需补跑一次 */
+  pending?: boolean
 }
 
 /**
@@ -161,6 +283,8 @@ export class ChangesService {
 
   /** 主终端拉起：开始监听该工作目录 */
   track(workDir: string): void {
+    // 监听前静默自愈 Git Worktree 路径指针，确保 Windows/WSL 双端通用且消除 git 报错
+    repairWorktreeGitDir(workDir)
     const key = workDir
     const existing = this.entries.get(key)
     if (existing) {
@@ -203,6 +327,19 @@ export class ChangesService {
     const entry = this.entries.get(workDir)
     if (entry) entry.files = files
     return files
+  }
+
+  /**
+   * 只要未提交文件数：省掉排序与对象构造，给启动预热和设置页用。
+   * 口径与 list().length 一致（含重命名/复制去重、上限 MAX_FILES）。
+   */
+  async count(workDir: string): Promise<number> {
+    try {
+      const out = await git(['status', '--porcelain=v1', '-z', '--untracked-files=all', '--', '.'], workDir)
+      return countPorcelain(out)
+    } catch {
+      return 0
+    }
   }
 
   /**
@@ -400,10 +537,23 @@ export class ChangesService {
 
   private async refresh(entry: Entry): Promise<void> {
     if (!this.entries.has(entry.workDir)) return
-    const files = await this.compute(entry.workDir)
-    entry.files = files
-    // 每次都推：清单可能一字未变，但文件正文变了，渲染层要刷新右侧 diff。
-    // 真正的写入已经过了 350ms 防抖，这里的频率就是"一轮编辑"的频率。
-    this.send(CH.gitChanges, { workDir: entry.workDir, files })
+    if (entry.running) {
+      entry.pending = true
+      return
+    }
+    entry.running = true
+    try {
+      const files = await this.compute(entry.workDir)
+      entry.files = files
+      // 每次都推：清单可能一字未变，但文件正文变了，渲染层要刷新右侧 diff。
+      // 真正的写入已经过了 350ms 防抖，这里的频率就是"一轮编辑"的频率。
+      this.send(CH.gitChanges, { workDir: entry.workDir, files })
+    } finally {
+      entry.running = false
+      if (entry.pending && this.entries.has(entry.workDir)) {
+        entry.pending = false
+        this.schedule(entry)
+      }
+    }
   }
 }

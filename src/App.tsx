@@ -6,10 +6,11 @@ import SettingsPage from './pages/SettingsPage'
 import SshPage from './pages/SshPage'
 import DatabasePage from './database/DatabasePage'
 import ComputerPage from './pages/ComputerPage'
+import MemoryPage from './pages/MemoryPage'
 import { DatabaseHost } from './database/DatabaseHost'
 import WelcomePage from './pages/WelcomePage'
 import WorkbenchPage from './pages/WorkbenchPage'
-import { applyTheme, useSettings } from './store'
+import { applyTheme, useSessions, useSettings } from './store'
 import { ErrorBoundary } from './components/ErrorBoundary'
 import { ShellRail, WindowBar } from './components/AppShell'
 import { toast, ToastHost } from './components/ToastHost'
@@ -18,12 +19,14 @@ import { NewTabModal } from './components/NewTabModal'
 import { LaunchModal } from './components/LaunchModal'
 import { TranscriptModal } from './components/TranscriptModal'
 import type { TranscriptTab } from './components/TranscriptModal'
+import { FlowRunner } from './components/flow'
 import NoteEditorPage from './pages/NoteEditorPage'
 import type { View } from './components/AppShell'
 import { SshGlobalHost } from './ssh'
 import { NOTE_SESSION_EVENT } from './noteSessionNavigation'
 import { useLocalNoteSelection } from './noteSelection'
 import { buildHandoffText, handoffPrompt } from './handoff'
+import { rememberMemoryWorkDir } from './memoryDir'
 import { ConfirmDialog } from './components/ConfirmDialog'
 import {
   cardName,
@@ -35,7 +38,7 @@ import {
   targetOf
 } from './components/historyCards'
 import type { HistoryCard } from './components/historyCards'
-import { setRailLaunchOpener, setRailSessionId, setRailTaskActions } from './railState'
+import { setRailCurrentTaskWorkDir, setRailLaunchOpener, setRailSessionId, setRailTaskActions } from './railState'
 
 interface Active {
   /** 空 = 进入时新建会话；有值 = 复用在跑的会话 */
@@ -48,9 +51,15 @@ interface Active {
   /** 要恢复的 CLI 原生 session id（省略 = 新会话） */
   resumeSessionId?: string
   initialPrompt?: string
+  /** 编排任务名：便签启动时由渲染层结构化计算，避免历史列表显示通用表头 */
+  flowTask?: string
   noteIds?: string[]
   /** 子项目目录：不在其中执行，只把绝对路径写进提示词并在任务栏并列展示 */
   extraWorkDirs?: string[]
+  /** 编排流程 id（省略 = 普通会话） */
+  flowId?: string
+  /** CLI 团队 id（省略 = 普通会话） */
+  teamId?: string
 }
 
 /** 便签窗口与主窗口同一份 index.html，靠 hash 区分（主进程开窗口时带 #/note） */
@@ -67,6 +76,8 @@ export default function App(): JSX.Element {
   const [approvalTarget, setApprovalTarget] = useState<{ sessionId: string; container: HTMLDivElement } | null>(null)
   /** 左侧导轨点开的历史会话：铺在主区看正文 */
   const [detail, setDetail] = useState<HistoryCard | null>(null)
+  /** 编排归档缺失时，用户选择回退到对话正文的会话 id */
+  const [transcriptDetailId, setTranscriptDetailId] = useState<string | null>(null)
   /** 「用其他 CLI 继续」：待交接的会话页签，非空时弹选择器 */
   const [handoff, setHandoff] = useState<TranscriptTab | null>(null)
   /** 待二次确认的移除目标：历史记录没了就找不回来 */
@@ -90,6 +101,14 @@ export default function App(): JSX.Element {
     })
   }, [noteWindow])
 
+  // 该控制「进入长期记忆页时默认看哪个项目」的记忆目录：所有会话切换入口最终都会改
+  // active / detail，这里统一记一笔，记忆页挂载时按它回填。
+  useEffect(() => {
+    if (noteWindow) return
+    const dir = active?.workDir || detail?.cwd
+    if (dir) rememberMemoryWorkDir(dir)
+  }, [noteWindow, active?.workDir, detail?.cwd])
+
   useEffect(() => {
     const show = (): void => {
       setActive(null)
@@ -104,7 +123,7 @@ export default function App(): JSX.Element {
     if (s.cli === 'shell') return
     // 从详情里进终端就把详情收掉，别在退出终端后又冒出来
     setDetail(null)
-    setActive({ sessionId: s.id, workDir: s.workDir, cli: s.cli, profileId: s.profileId })
+    setActive({ sessionId: s.id, workDir: s.workDir, cli: s.cli, profileId: s.profileId, flowId: s.flowId })
   }
   const launchSession = (
     workDir: string,
@@ -112,8 +131,11 @@ export default function App(): JSX.Element {
     cli: CliId,
     initialPrompt?: string,
     noteIds?: string[],
-    extraWorkDirs?: string[]
-  ): void => setActive({ workDir, profileId, cli, initialPrompt, noteIds, extraWorkDirs })
+    extraWorkDirs?: string[],
+    flowId?: string,
+    teamId?: string,
+    flowTask?: string
+  ): void => setActive({ workDir, profileId, cli, initialPrompt, noteIds, extraWorkDirs, flowId, teamId, flowTask })
   const resumeSession = (workDir: string, profileId: string, cli: CliId, nativeSessionId: string): void =>
     setActive({ workDir, profileId, cli, resumeSessionId: nativeSessionId })
 
@@ -125,13 +147,59 @@ export default function App(): JSX.Element {
       // 详情占的是主区：在终端里点历史任务就先退出终端视图（终端本身不杀）
       onDetail: (card) => {
         setActive(null)
+        // 每次从列表进入都先尝试画布回放；只有归档缺失时才在详情内切换为正文
+        setTranscriptDetailId(null)
         setDetail(card)
       }
     })
   }, [])
   useEffect(() => {
     setRailSessionId(active?.sessionId)
-  }, [active?.sessionId])
+    setRailCurrentTaskWorkDir(active?.workDir || detail?.cwd)
+  }, [active?.sessionId, active?.workDir, detail?.cwd])
+
+  const sessions = useSessions()
+  const [lastActive, setLastActive] = useState<Active | null>(null)
+
+  useEffect(() => {
+    if (active) {
+      setLastActive(active)
+    }
+  }, [active])
+
+  const openSessions = sessions.filter((s) => s.role === 'main' || s.role === 'shell')
+  const openTerminalsCount = openSessions.length
+
+  const handleToggleTerminal = (): void => {
+    // 已经在终端页面时保持当前终端
+    if (active) return
+
+    // 如果有正在运行的终端
+    if (openSessions.length > 0) {
+      // 优先切回上次查看的终端（如果该终端依然存活）
+      const canRestoreLast = lastActive?.sessionId && openSessions.some((s) => s.id === lastActive.sessionId)
+      if (canRestoreLast && lastActive) {
+        setDetail(null)
+        setActive(lastActive)
+        return
+      }
+      // 否则切换到列表中最新的一个存活终端
+      const target = openSessions[openSessions.length - 1]
+      setDetail(null)
+      setActive({
+        sessionId: target.id,
+        workDir: target.workDir,
+        cli: target.cli,
+        profileId: target.profileId,
+        plainLabel: target.profileLabel
+      })
+      return
+    }
+
+    // 没有打开的终端时，切换到启动工作台页面
+    setDetail(null)
+    setView('launch')
+  }
 
   // 目录行的 + ：弹启动弹窗并默认选中那个目录。启动菜单撤掉后，这是各目录起会话的入口
   useEffect(() => {
@@ -200,8 +268,11 @@ export default function App(): JSX.Element {
         sessionId={active.sessionId}
         resumeSessionId={active.resumeSessionId}
         initialPrompt={active.initialPrompt}
+        flowTask={active.flowTask}
         noteIds={active.noteIds}
         extraWorkDirs={active.extraWorkDirs}
+        flowId={active.flowId}
+        teamId={active.teamId}
         onApprovalTargetChange={setApprovalTarget}
         onMainSessionChange={(id) => setRailSessionId(id || undefined)}
         onBack={() => {
@@ -214,25 +285,40 @@ export default function App(): JSX.Element {
     // 历史会话详情：主区铺正文，左侧导轨继续留着切别的任务
     <>
       <ShellRail view={view ?? 'launch'} onNav={(v) => { setDetail(null); setView(v) }} />
-      <div className="shell-pane is-flush">
-        <TranscriptModal
-          inline
-          title={cardName(detail)}
-          subtitle={`${cliLabel(detail.cli, clis)} · ${detail.model || '默认'} · ${span(detail.startedAt, detail.endedAt)}`}
-          tabs={tabsOf(detail, clis)}
-          onResume={detail.role === 'main' ? resumeDetail : undefined}
-          resumeDisabledReason={
-            detail.role === 'child'
-              ? '子任务会话不支持继续'
-              : reasonOf(detail, targetOf(detail, cfg, clis), clis, cfg.terminal)
-          }
-          onContinueOther={(t) => {
-            setDetail(null)
-            setHandoff(t)
-          }}
-          onRemove={detail.record ? () => setPendingRemove(detail) : undefined}
-          onClose={() => setDetail(null)}
-        />
+      <div className="shell-pane is-flush is-wide">
+        {detail.record?.flowId && detail.role !== 'child' && transcriptDetailId !== detail.record.sessionId ? (
+          // 编排会话的历史详情直接回放运行画布：运行上下文已卸载，改读会话目录里的归档。
+          // 归档缺失/损坏时由空态回调切到下面的对话正文，不能把详情做成死路。
+          <FlowRunner
+            sessionId={detail.record.sessionId}
+            sessions={[]}
+            archive={{
+              workDir: detail.record.workDir,
+              workspaceSessionId: detail.record.workspaceSessionId ?? detail.record.sessionId
+            }}
+            onExit={() => setDetail(null)}
+            onShowTranscript={() => setTranscriptDetailId(detail.record?.sessionId ?? null)}
+          />
+        ) : (
+          <TranscriptModal
+            inline
+            title={cardName(detail)}
+            subtitle={`${cliLabel(detail.cli, clis)} · ${detail.model || '默认'} · ${span(detail.startedAt, detail.endedAt)}`}
+            tabs={tabsOf(detail, clis)}
+            onResume={detail.role === 'main' ? resumeDetail : undefined}
+            resumeDisabledReason={
+              detail.role === 'child'
+                ? '子任务会话不支持继续'
+                : reasonOf(detail, targetOf(detail, cfg, clis), clis, cfg.terminal)
+            }
+            onContinueOther={(t) => {
+              setDetail(null)
+              setHandoff(t)
+            }}
+            onRemove={detail.record ? () => setPendingRemove(detail) : undefined}
+            onClose={() => setDetail(null)}
+          />
+        )}
       </div>
     </>
   ) : !view ? (
@@ -242,13 +328,21 @@ export default function App(): JSX.Element {
   ) : view === 'launch' ? (
     <LauncherPage onNav={setView} onLaunch={launchSession} />
   ) : view === 'notes' ? (
-    <NotesPage onNav={setView} />
+    <NotesPage
+      onNav={setView}
+      onOpenSession={(target) => {
+        setDetail(null)
+        setActive(target)
+      }}
+    />
   ) : view === 'ssh' ? (
     <SshPage onNav={setView} />
   ) : view === 'database' ? (
     <DatabasePage onNav={setView} />
   ) : view === 'computer' ? (
     <ComputerPage onNav={setView} />
+  ) : view === 'memory' ? (
+    <MemoryPage onNav={setView} />
   ) : (
     <SettingsPage view={view} onNav={setView} onOpenTerminal={openDirTerminal} />
   )
@@ -267,7 +361,11 @@ export default function App(): JSX.Element {
   return (
     <div className="app-root">
       {/* 顶部标题栏常驻：终端页也保留它（页卡栏在它下面），窗口到处都能拖 */}
-      <WindowBar />
+      <WindowBar
+        openTerminalsCount={openTerminalsCount}
+        isTerminalActive={Boolean(active)}
+        onOpenTerminal={handleToggleTerminal}
+      />
       <div className="app-page">
         <ErrorBoundary label="当前页面">{page}</ErrorBoundary>
       </div>
@@ -311,8 +409,8 @@ export default function App(): JSX.Element {
             setDetail(null)
             setView(v)
           }}
-          onLaunch={(workDir, profileId, cli, initialPrompt, noteIds, extraWorkDirs) => {
-            launchSession(workDir, profileId, cli, initialPrompt, noteIds, extraWorkDirs)
+          onLaunch={(workDir, profileId, cli, initialPrompt, noteIds, extraWorkDirs, flowId, teamId, flowTask) => {
+            launchSession(workDir, profileId, cli, initialPrompt, noteIds, extraWorkDirs, flowId, teamId, flowTask)
             setLaunchDir(null)
           }}
         />

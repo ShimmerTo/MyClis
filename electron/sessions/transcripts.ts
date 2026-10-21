@@ -1,7 +1,7 @@
 import type { ChatEntry, TranscriptPage, TranscriptReq } from '../../shared/types'
 import { cachedFsHomes } from '../cli/env'
 import { getAdapter } from '../cli/registry'
-import { locateSessionFile, readChunk } from './sessionFiles'
+import { expectedSessionPath, locateSessionFile, readChunk } from './sessionFiles'
 
 /** 只读尾部：codex 的 rollout 有几十 MB，整读会卡住主进程 */
 const TAIL = 1_500_000
@@ -26,7 +26,8 @@ export async function readTranscript(req: TranscriptReq): Promise<TranscriptPage
     if (found) break
   }
   if (!found) {
-    return { entries: [], truncated: false, totalBytes: 0, reason: 'file-missing', file: adapter.sessionRoot(homes[0]) }
+    const fallbackPath = homes[0] ? expectedSessionPath(adapter, req.nativeSessionId, homes[0]) : ''
+    return { entries: [], truncated: false, totalBytes: 0, reason: 'file-missing', file: fallbackPath }
   }
   const offset = Math.max(0, found.bytes - TAIL)
   const chunk = await readChunk(found.file, offset, TAIL)

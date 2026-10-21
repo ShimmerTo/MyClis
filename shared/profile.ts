@@ -25,6 +25,16 @@ export function profileLabels(
   return { cliLabel, permissionLabel, label: profileLabel(profile, cliLabel, permissionLabel) }
 }
 
+/**
+ * 档案的完整展示名：给画布等需要一眼看出模型与权限的场合用。
+ * 别名留空时 label 本身就是「CLI-模型-权限」，直接用；填了别名则在后面补上模型与权限。
+ */
+export function profileFullLabel(profile: CliConfig, clis: CliStatus[]): string {
+  const { label, permissionLabel } = profileLabels(profile, clis)
+  if (!profile.alias?.trim()) return label
+  return `${label}（${profile.model || '默认模型'} · ${permissionLabel}）`
+}
+
 /** 会话启动时记录的权限模式：以实跑参数为准展示，检测结果里查不到（老会话 / CLI 未装）返回 null，调用处不显示 */
 export function sessionPermission(
   clis: CliStatus[],

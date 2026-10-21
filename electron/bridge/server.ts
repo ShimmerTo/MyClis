@@ -44,6 +44,14 @@ export interface BridgeHandlers {
   onComputerAction?: (request: unknown) => Promise<object>
   onComputerWindows?: () => Promise<object>
   onComputerStatus?: (request: unknown) => Promise<object>
+  onMemoryContext?: (workDir: string) => Promise<object>
+  onMemorySearch?: (workDir: string, query: string) => Promise<object>
+  onMemoryPitfall?: (payload: unknown) => Promise<object>
+  onMemoryCandidate?: (payload: unknown) => Promise<object>
+  onMemoryTask?: (payload: unknown) => Promise<object>
+  onMemorySessionStatus?: (payload: unknown) => Promise<object>
+  /** 编排节点上报：只接受当前 running 的总结节点，其余回 kept=false 不报错 */
+  onFlowNode?: (payload: unknown) => { ok: boolean; kept?: boolean; dropped?: string }
 }
 
 /** 子任务监督路由：全部是 GET + 路径参数，主 CLI 的 curl 不需要引号与 query 拼接 */
@@ -96,7 +104,7 @@ let starting: Promise<number> | null = null
 
 /**
  * 本地 bridge：仅监听 127.0.0.1。
- * 注入到主 CLI 的 skills 通过 `POST /trigger/{design|write|review}` 触发应用拉起子终端，
+ * 注入到主 CLI 的 skills 通过 `POST /trigger/{design|write|review|custom|team}` 触发应用拉起子终端，
  * 之后靠 `GET /status|/wait|/retry/{runId}` 盯着这些子任务直到全部出结果。
  */
 export function startBridge(handlers: BridgeHandlers): Promise<number> {
@@ -267,10 +275,11 @@ async function doStart(handlers: BridgeHandlers): Promise<number> {
       })
       return
     }
-    const m = url.pathname.match(/^\/trigger\/(design|write|review|custom)$/)
+    const m = url.pathname.match(/^\/trigger\/(design|write|review|custom|team)$/)
     if (req.method === 'POST' && m) {
-      if (m[1] === 'custom' && (req.headers.origin || req.headers['sec-fetch-site'])) {
-        sendJson(res, 403, { ok: false, error: '自定义命令调度不接受网页请求' })
+      // 自定义命令与团队调度都能让子 CLI 执行任意任务，只接 CLI 自己发的请求
+      if ((m[1] === 'custom' || m[1] === 'team') && (req.headers.origin || req.headers['sec-fetch-site'])) {
+        sendJson(res, 403, { ok: false, error: '自定义命令与团队调度不接受网页请求' })
         return
       }
       readBody(req, res, async (body) => {
@@ -288,6 +297,8 @@ async function doStart(handlers: BridgeHandlers): Promise<number> {
         if (!request.documentPath.trim()) throw new Error('缺少 documentPath')
         if (m[1] === 'custom' && !request.commandId) throw new Error('自定义命令缺少 commandId')
         if (m[1] === 'custom' && !request.targets?.length) throw new Error('自定义命令必须提供非空 targets 和任务指令')
+        // 团队没有固定名册顺序，拉起哪些成员必须由主 CLI 在 targets 里明确指定
+        if (m[1] === 'team' && !request.targets?.length) throw new Error('团队调度必须提供非空 targets 和任务指令')
         return handlers.onTrigger(m[1] as TriggerKind, request)
       })
       return
@@ -345,6 +356,108 @@ async function doStart(handlers: BridgeHandlers): Promise<number> {
       readBody(req, res, async (body) => {
         const parsed: unknown = body ? JSON.parse(body) : {}
         return handlers.onComputerStatus!(parsed)
+      })
+      return
+    }
+    if (url.pathname === '/memory/context' && req.method === 'GET' && handlers.onMemoryContext) {
+      if (req.headers.origin || req.headers['sec-fetch-site']) {
+        sendJson(res, 403, { ok: false, error: '记忆接口不接受网页请求' })
+        return
+      }
+      const rawWorkDir = url.searchParams.get('workDir') || ''
+      const workDir = rawWorkDir ? localPath(rawWorkDir) : ''
+      ;(async () => {
+        try {
+          const result = await handlers.onMemoryContext!(workDir)
+          sendJson(res, 200, result)
+        } catch (error) {
+          sendJson(res, 500, { ok: false, error: message(error) })
+        }
+      })()
+      return
+    }
+    if (url.pathname === '/memory/search' && req.method === 'GET' && handlers.onMemorySearch) {
+      if (req.headers.origin || req.headers['sec-fetch-site']) {
+        sendJson(res, 403, { ok: false, error: '记忆接口不接受网页请求' })
+        return
+      }
+      const rawWorkDir = url.searchParams.get('workDir') || ''
+      const workDir = rawWorkDir ? localPath(rawWorkDir) : ''
+      const q = url.searchParams.get('q') || ''
+      ;(async () => {
+        try {
+          const result = await handlers.onMemorySearch!(workDir, q)
+          sendJson(res, 200, result)
+        } catch (error) {
+          sendJson(res, 500, { ok: false, error: message(error) })
+        }
+      })()
+      return
+    }
+    if (url.pathname === '/memory/pitfall' && req.method === 'POST' && handlers.onMemoryPitfall) {
+      if (req.headers.origin || req.headers['sec-fetch-site']) {
+        sendJson(res, 403, { ok: false, error: '记忆接口不接受网页请求' })
+        return
+      }
+      readBody(req, res, async (body) => {
+        const parsed: unknown = body ? JSON.parse(body) : {}
+        if (parsed && typeof parsed === 'object' && typeof (parsed as Record<string, unknown>).workDir === 'string') {
+          ;(parsed as Record<string, unknown>).workDir = localPath((parsed as Record<string, unknown>).workDir as string)
+        }
+        return handlers.onMemoryPitfall!(parsed)
+      })
+      return
+    }
+    if (url.pathname === '/memory/candidate' && req.method === 'POST' && handlers.onMemoryCandidate) {
+      if (req.headers.origin || req.headers['sec-fetch-site']) {
+        sendJson(res, 403, { ok: false, error: '记忆接口不接受网页请求' })
+        return
+      }
+      readBody(req, res, async (body) => {
+        const parsed: unknown = body ? JSON.parse(body) : {}
+        if (parsed && typeof parsed === 'object' && typeof (parsed as Record<string, unknown>).workDir === 'string') {
+          ;(parsed as Record<string, unknown>).workDir = localPath((parsed as Record<string, unknown>).workDir as string)
+        }
+        return handlers.onMemoryCandidate!(parsed)
+      })
+      return
+    }
+    if (url.pathname === '/memory/task' && req.method === 'POST' && handlers.onMemoryTask) {
+      if (req.headers.origin || req.headers['sec-fetch-site']) {
+        sendJson(res, 403, { ok: false, error: '记忆接口不接受网页请求' })
+        return
+      }
+      readBody(req, res, async (body) => {
+        const parsed: unknown = body ? JSON.parse(body) : {}
+        if (parsed && typeof parsed === 'object' && typeof (parsed as Record<string, unknown>).workDir === 'string') {
+          ;(parsed as Record<string, unknown>).workDir = localPath((parsed as Record<string, unknown>).workDir as string)
+        }
+        return handlers.onMemoryTask!(parsed)
+      })
+      return
+    }
+    if (url.pathname === '/flow/node' && req.method === 'POST' && handlers.onFlowNode) {
+      if (req.headers.origin || req.headers['sec-fetch-site']) {
+        sendJson(res, 403, { ok: false, error: '编排上报不接受网页请求' })
+        return
+      }
+      readBody(req, res, async (body) => {
+        const parsed: unknown = body ? JSON.parse(body) : {}
+        return handlers.onFlowNode!(parsed)
+      })
+      return
+    }
+    if (url.pathname === '/memory/session-status' && req.method === 'POST' && handlers.onMemorySessionStatus) {
+      if (req.headers.origin || req.headers['sec-fetch-site']) {
+        sendJson(res, 403, { ok: false, error: '记忆接口不接受网页请求' })
+        return
+      }
+      readBody(req, res, async (body) => {
+        const parsed: unknown = body ? JSON.parse(body) : {}
+        if (parsed && typeof parsed === 'object' && typeof (parsed as Record<string, unknown>).workDir === 'string') {
+          ;(parsed as Record<string, unknown>).workDir = localPath((parsed as Record<string, unknown>).workDir as string)
+        }
+        return handlers.onMemorySessionStatus!(parsed)
       })
       return
     }

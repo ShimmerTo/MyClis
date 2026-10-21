@@ -52,10 +52,10 @@ export function NoteList(props: {
       <NoteItem note={note} autoEdit={props.freshId === note.id}
         leading={<>
           {props.checkedIds && props.onToggleSelection && <input type="checkbox" className="note-select"
-            aria-label={`选择便签：${note.title}`} title={note.status === 'todo' ? '选择便签' : '仅未处理便签可选择'}
-            checked={note.status === 'todo' && props.checkedIds.has(note.id)} disabled={note.status !== 'todo'}
+            aria-label={`选择便签：${note.title}`} title={note.kind !== 'remark' ? '选择便签' : '备注类便签不可直接执行'}
+            checked={note.kind !== 'remark' && props.checkedIds.has(note.id)} disabled={note.kind === 'remark'}
             onClick={(event) => event.stopPropagation()}
-            onChange={() => { if (note.status === 'todo') props.onToggleSelection?.(note.id) }} />}
+            onChange={() => { if (note.kind !== 'remark') props.onToggleSelection?.(note.id) }} />}
           <button type="button" className="note-drag" title="拖动排序" aria-label="拖动排序" draggable={!sorting}
             onDragStart={(event) => { event.dataTransfer.setData(NOTE_DRAG_TYPE, note.id); event.dataTransfer.effectAllowed = 'move' }}
             onDragEnd={() => setOver('')}>
@@ -64,9 +64,9 @@ export function NoteList(props: {
         </>}
         onSave={(patch) => props.onSave(note.id, patch)} onRemove={() => props.onRemove(note.id)}
         onExecute={props.onExecute ? () => props.onExecute?.(note) : undefined}
-        trailing={link ? <button type="button" className="note-execution" title={session ? '定位进行中的任务' : '定位历史会话并查看对话'}
+        trailing={link ? <button type="button" className="note-execution" title={session ? '定位进行中的任务' : record ? '定位历史会话并查看对话' : '关联会话已删除，可重新点击执行'}
           onClick={() => {
-            if (!session && !record) { toast('关联会话记录已不可用'); return }
+            if (!session && !record) { toast('关联会话已删除，可重新点击执行'); return }
             showNoteSession(link.workspaceSessionId)
           }}>{session?.profileLabel ?? record?.profileLabel ?? link.cli} · {state}</button> : undefined} />
     </div>

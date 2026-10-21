@@ -16,7 +16,8 @@ import {
 import { extname, isAbsolute, join, sep } from 'path'
 import { fileURLToPath } from 'url'
 import type { ClipboardPayload, Note, NoteAssetResult } from '../../shared/types'
-import { notesAssetsDir } from './paths'
+import { loadConfig } from '../config/store'
+import { noteFilePathOf, notesAssetsDir, resolveNotePath } from './paths'
 
 /** 自定义协议：只按 noteId 取路径，渲染层永远不向主进程传任意文件路径 */
 const NOTE_SCHEME = 'clichilds-note'
@@ -89,7 +90,9 @@ export function installNotesProtocol(lookup: (id: string) => Note | undefined): 
       const id = url.hostname === 'note' ? decodeURIComponent(url.pathname.replace(/^\//, '')) : ''
       const note = id ? lookup(id) : undefined
       if (!note || note.kind !== 'file') return notFound()
-      const file = note.content
+      const raw = noteFilePathOf(note)
+      const file = raw ? resolveNotePath(raw, { workDir: note.workDir, distro: loadConfig().wslDistro }) : ''
+      if (!file) return notFound()
       const stat = statSync(file)
       if (!stat.isFile() || stat.size > MAX_DOC_BYTES) return notFound()
       if (extname(file).toLowerCase() === '.docx') {
@@ -178,7 +181,16 @@ function readTextCapped(file: string, size: number): { text: string; truncated: 
 export function readNoteAsset(note: Note): NoteAssetResult {
   if (note.kind === 'url') return { media: 'url', url: note.content, path: note.content }
 
-  const file = note.content
+  const raw = noteFilePathOf(note)
+  if (!raw) return { media: 'binary', reason: 'missing' }
+  // remark 类可能关联网址；不能把网址当成本地路径去 stat
+  if (/^https?:\/\//i.test(raw.trim())) {
+    const url = raw.trim()
+    return { media: 'url', url, path: url }
+  }
+  // 与「打开/定位」共用同一套解析：换行、引号、file://、WSL 路径都先归一
+  const file = resolveNotePath(raw, { workDir: note.workDir, distro: loadConfig().wslDistro })
+  if (!file) return { media: 'binary', reason: 'missing' }
   let size = 0
   try {
     const stat = statSync(file)
@@ -346,3 +358,26 @@ export function cleanupUnusedAssets(notes: Note[], dryRun: boolean): { removed: 
   }
   return { removed, bytes }
 }
+
+/**
+ * 便签导出临时 Markdown 文件落盘：
+ * 落在数据目录的 notes-assets 下，供用户在终端以 @文件地址 引用。
+ * 标题非空且正文首行不是标题时自动补上一级标题。
+ */
+export function exportNoteTempFile(title: string | undefined, content: string): { path: string } {
+  const dir = notesAssetsDir()
+  if (!existsSync(dir)) mkdirSync(dir, { recursive: true })
+  const cleanTitle = (title ?? '')
+    .trim()
+    .replace(/[<>:"/\\|?*\u0000-\u001f\s]+/g, '_')
+    .slice(0, 30)
+    .replace(/^_+|_+$/g, '')
+  const stem = cleanTitle ? `note-${cleanTitle}` : 'note'
+  const fileName = `${stem}-${Date.now().toString(36)}-${randomUUID().slice(0, 6)}.md`
+  const filePath = join(dir, fileName)
+  const trimmed = content.trim()
+  const header = title?.trim() && !trimmed.startsWith('#') ? `# ${title.trim()}\n\n` : ''
+  writeFileSync(filePath, `${header}${content}`, 'utf-8')
+  return { path: filePath }
+}
+

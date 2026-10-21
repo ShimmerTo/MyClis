@@ -29,6 +29,8 @@ export interface HistoryCard {
   model?: string
   title?: string
   initialQuery?: string
+  /** 编排会话下发任务的首行：主 CLI 不接收正文，卡片名称靠它保住任务名 */
+  flowTask?: string
   /** 手动改过的会话名称（/myclis-rename），显示时压过 CLI 标题与首问 */
   manualName?: string
   mine: boolean
@@ -113,6 +115,7 @@ export function buildHistoryCards(
       model: running?.model ?? record.model,
       title: running?.title ?? record.title ?? found?.title,
       initialQuery: running?.initialQuery ?? record.initialQuery ?? found?.initialQuery,
+      flowTask: running?.flowTask ?? record.flowTask,
       manualName: running?.manualName ?? record.manualName,
       mine: true,
       record,
@@ -170,16 +173,35 @@ export function buildHistoryCards(
   return list
 }
 
-/** 恢复用哪个档案：本应用的记档案，回填的只能挑同 CLI 且已安装的第一个 */
+/**
+ * 恢复用哪个档案：继续会话时必须以此会话原本的 CLI (card.cli) 启动。
+ * 1. 优先使用原本记录的档案（若其存在且 CLI 与 card.cli 一致且已安装）；
+ * 2. 否则自动回退到与 card.cli 匹配且已安装的可用档案（优先匹配同模型，其次首个可用项）；
+ * 3. 绝不跨 CLI 错配其它不相干的 CLI 档案。
+ */
 export function targetOf(
   card: HistoryCard,
   cfg: AppConfig,
   clis: CliStatus[]
 ): CliConfig | undefined {
   const own = card.child?.profileId ?? card.record?.profileId
-  if (own !== undefined) return cfg.cliConfigs.find((p) => p.id === own)
-  if (card.record) return undefined
-  return cfg.cliConfigs.find((p) => p.cli === card.cli && clis.some((c) => c.id === p.cli && c.installed))
+  const candidateClis = clis.filter((c) => c.id === card.cli && c.installed)
+  if (candidateClis.length === 0) return undefined
+
+  // 1. 若原始记录的 profileId 仍存在，且 CLI 严格等于会话原本的 card.cli，优先使用
+  if (own !== undefined) {
+    const orig = cfg.cliConfigs.find((p) => p.id === own && p.cli === card.cli)
+    if (orig) return orig
+  }
+
+  // 2. 原始档案不存在或 CLI 不一致时，回退选择同 CLI 的其它已安装档案
+  // 优先匹配相同模型的档案，其次取第一个同 CLI 档案
+  const sameCliProfiles = cfg.cliConfigs.filter((p) => p.cli === card.cli)
+  if (card.model) {
+    const sameModel = sameCliProfiles.find((p) => p.model === card.model)
+    if (sameModel) return sameModel
+  }
+  return sameCliProfiles[0]
 }
 
 /** 能不能继续、不能的话为什么 */
@@ -197,8 +219,11 @@ export function reasonOf(
   }
   if (!card.nativeSessionId) return '未记录原生 session id'
   if (card.dirMissing) return '工作目录已不存在'
-  if (!target && card.record) return '记录里的 CLI 档案已被删除'
-  if (!target) return `没有 ${cliLabel(card.cli, clis)} 的 CLI 档案`
+  if (!target) {
+    const installed = clis.some((c) => c.id === card.cli && c.installed)
+    if (!installed) return `未检测到该会话原本的 CLI (${cliLabel(card.cli, clis)})，无法恢复`
+    return `没有找到可用于 ${cliLabel(card.cli, clis)} 的配置档案，请在设置中添加`
+  }
   return ''
 }
 

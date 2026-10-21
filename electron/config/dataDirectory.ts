@@ -6,7 +6,7 @@ import {
 } from 'node:fs'
 import { basename, dirname, isAbsolute, join, relative, resolve } from 'node:path'
 
-type DirectoryState = { currentDir?: string; pendingDir?: string; legacyBackupDir?: string }
+type DirectoryState = { currentDir?: string; pendingDir?: string; pendingMigrateData?: boolean; legacyBackupDir?: string }
 class DirectoryError extends Error {}
 let activeDir: string | undefined
 
@@ -65,6 +65,10 @@ function readState(): DirectoryState {
     const value = (state as DirectoryState)[key]
     if (value !== undefined) absoluteDirectory(value)
   }
+  const pendingMigrateData = (state as DirectoryState).pendingMigrateData
+  if (pendingMigrateData !== undefined && typeof pendingMigrateData !== 'boolean') {
+    throw new DirectoryError('数据目录定位文件损坏，请恢复该文件后重启')
+  }
   return state as DirectoryState
 }
 
@@ -93,7 +97,7 @@ function legacyNotesDirectory(dir: string): string {
   return notes?.storageDir ? canonicalDirectory(absoluteDirectory(notes.storageDir)) : dir
 }
 
-function validateTarget(source: string, value: unknown): string {
+function validateTarget(source: string, value: unknown, allowNonEmpty = false): string {
   const target = canonicalDirectory(absoluteDirectory(value))
   if (sameDirectory(source, target)) return source
   const notes = legacyNotesDirectory(source)
@@ -105,8 +109,11 @@ function validateTarget(source: string, value: unknown): string {
   if (containsDirectory(target, canonicalDirectory(app.getPath('userData')))) {
     throw new DirectoryError('不能使用应用的启动配置目录或它的父目录')
   }
-  if (existsSync(target) && (!lstatSync(target).isDirectory() || readdirSync(target).length)) {
+  if (!allowNonEmpty && existsSync(target) && (!lstatSync(target).isDirectory() || readdirSync(target).length)) {
     throw new DirectoryError('目标目录非空，请选择一个空目录；不会覆盖已有文件')
+  }
+  if (allowNonEmpty && existsSync(target) && !lstatSync(target).isDirectory()) {
+    throw new DirectoryError('目标路径已存在且不是目录，请选择一个有效目录')
   }
   return target
 }
@@ -176,13 +183,13 @@ export function getDataDirectory(): string {
   return activeDir ?? defaultDirectory()
 }
 
-export function prepareDataDirectoryMigration(value: unknown): boolean {
+export function prepareDataDirectoryMigration(value: unknown, migrateData = true): boolean {
   const source = canonicalDirectory(getDataDirectory())
-  const target = validateTarget(source, value)
+  const target = validateTarget(source, value, !migrateData)
   if (sameDirectory(source, target)) return false
   if (readState().pendingDir) throw new DirectoryError('已有数据目录迁移等待重启，请勿重复提交')
   mkdirSync(source, { recursive: true })
-  writeState({ currentDir: source, pendingDir: target })
+  writeState({ currentDir: source, pendingDir: target, ...(migrateData ? {} : { pendingMigrateData: false }) })
   return true
 }
 
@@ -211,14 +218,19 @@ export function initializeDataDirectory(): string | undefined {
   if (state.pendingDir) {
     let stage: string | undefined
     try {
-      const target = validateTarget(source, state.pendingDir)
+      const migrateData = state.pendingMigrateData !== false
+      const target = validateTarget(source, state.pendingDir, !migrateData)
       if (!sameDirectory(source, target)) {
-        stage = createStage(target)
-        prepareCopy(source, stage, target)
-        validateTarget(source, target)
-        if (existsSync(target)) rmdirSync(target)
-        renameSync(stage, target)
-        stage = undefined
+        if (migrateData) {
+          stage = createStage(target)
+          prepareCopy(source, stage, target)
+          validateTarget(source, target)
+          if (existsSync(target)) rmdirSync(target)
+          renameSync(stage, target)
+          stage = undefined
+        } else {
+          mkdirSync(target, { recursive: true })
+        }
         writeFileSync(join(app.getPath('userData'), 'data-directory.required'), '1')
         writeState({ currentDir: target })
         source = target

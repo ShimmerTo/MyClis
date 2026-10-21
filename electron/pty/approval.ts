@@ -9,7 +9,7 @@ interface Menu {
 }
 
 export function detectApproval(cli: CliId, screen: string): Menu | undefined {
-  if (!['codebuddy', 'qoder', 'codex'].includes(cli)) return undefined
+  if (!['codebuddy', 'qoder', 'codex', 'agy'].includes(cli)) return undefined
   const lines = screen.split('\n').map((line) => line.trim().replace(/^[│┃]\s?|\s?[│┃]$/g, '').trim())
   let question = -1
   lines.forEach((line, i) => {

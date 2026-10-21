@@ -148,6 +148,93 @@ export async function safeIsDir(path: string): Promise<boolean> {
   }
 }
 
+/** 预期会话文件路径（用于未找到会话文件时给出明确诊断提示） */
+export function expectedSessionPath(adapter: CliAdapter, sessionId: string, home: string): string {
+  const root = adapter.sessionRoot(home)
+  if (adapter.id === 'agy') {
+    return join(root, sessionId, '.system_generated', 'logs', 'transcript_full.jsonl')
+  }
+  if (adapter.id === 'codebuddy' || adapter.id === 'qoder') {
+    return join(root, '<project>', `${sessionId}.jsonl`)
+  }
+  if (adapter.id === 'pi') {
+    return join(root, `<timestamp>_${sessionId}.jsonl`)
+  }
+  return join(root, `${sessionId}.jsonl`)
+}
+
+/**
+ * 快速定向探测单个会话文件（Fast Path）。
+ * 针对各 CLI 会话目录结构进行 O(1) 或单层枚举定向命中，避免动辄扫描成百上千个文件：
+ * - agy: <brain>/<id>/.system_generated/logs/transcript_full.jsonl，回退 transcript.jsonl
+ * - codebuddy/qoder: <projects>/<project>/<id>.jsonl
+ * - pi: <sessions>/<ts>_<id>.jsonl
+ */
+async function probeSessionFileDirectly(
+  adapter: CliAdapter,
+  sessionId: string,
+  home: string,
+  minMtime = 0
+): Promise<SessionFile | undefined> {
+  const root = adapter.sessionRoot(home)
+  if (!(await safeIsDir(root))) return undefined
+
+  if (adapter.id === 'agy') {
+    const candidates = [
+      join(root, sessionId, '.system_generated', 'logs', 'transcript_full.jsonl'),
+      join(root, sessionId, '.system_generated', 'logs', 'transcript.jsonl'),
+      join(root, sessionId, 'transcript_full.jsonl'),
+      join(root, sessionId, 'transcript.jsonl')
+    ]
+    for (const p of candidates) {
+      try {
+        const st = await stat(p)
+        if (st.isFile() && st.mtimeMs >= minMtime) {
+          return { file: p, mtime: st.mtimeMs, bytes: st.size }
+        }
+      } catch {}
+    }
+    return undefined
+  }
+
+  if (adapter.id === 'codebuddy' || adapter.id === 'qoder') {
+    try {
+      const entries = await readdir(root, { withFileTypes: true })
+      for (const entry of entries) {
+        if (!entry.isDirectory()) continue
+        const p = join(root, entry.name, `${sessionId}.jsonl`)
+        try {
+          const st = await stat(p)
+          if (st.isFile() && st.mtimeMs >= minMtime) {
+            return { file: p, mtime: st.mtimeMs, bytes: st.size }
+          }
+        } catch {}
+      }
+    } catch {}
+    return undefined
+  }
+
+  if (adapter.id === 'pi') {
+    try {
+      const entries = await readdir(root, { withFileTypes: true })
+      for (const entry of entries) {
+        if (entry.isFile() && entry.name.endsWith(`_${sessionId}.jsonl`)) {
+          const p = join(root, entry.name)
+          try {
+            const st = await stat(p)
+            if (st.mtimeMs >= minMtime) {
+              return { file: p, mtime: st.mtimeMs, bytes: st.size }
+            }
+          } catch {}
+        }
+      }
+    } catch {}
+    return undefined
+  }
+
+  return undefined
+}
+
 /** 按原生 id 定位 transcript（同一 id 只会有一份，取最新的） */
 export async function locateSessionFile(
   adapter: CliAdapter,
@@ -155,10 +242,21 @@ export async function locateSessionFile(
   home: string,
   minMtime = 0
 ): Promise<SessionFile | undefined> {
+  // 1. 优先执行快速定向探测（Fast Path，避免在网络文件系统全盘深度递归导致几十秒卡死）
+  const direct = await probeSessionFileDirectly(adapter, sessionId, home, minMtime)
+  if (direct) return direct
+
+  // 2. 定向未命中时，安全降级到全量枚举兜底
   const { files } = await walkSessionFiles(adapter, home, minMtime)
-  return files
-    .filter((f) => sessionIdOfFile(adapter, f.file) === sessionId)
-    .sort((a, b) => b.mtime - a.mtime)[0]
+  const matched = files.filter((f) => sessionIdOfFile(adapter, f.file) === sessionId)
+  // 若有多个匹配项（例如同时存在 transcript_full.jsonl 与 transcript.jsonl），优先选择 full 版本
+  matched.sort((a, b) => {
+    const aFull = a.file.includes('transcript_full.jsonl') ? 1 : 0
+    const bFull = b.file.includes('transcript_full.jsonl') ? 1 : 0
+    if (aFull !== bFull) return bFull - aFull
+    return b.mtime - a.mtime
+  })
+  return matched[0]
 }
 
 /**

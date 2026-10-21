@@ -22,6 +22,7 @@ export type HookEvent =
   | 'Notification'
   | 'PreToolUse'
   | 'PostToolUse'
+  | 'PermissionRequest'
 
 interface HookCommand {
   type: 'command'
@@ -50,9 +51,19 @@ function hookDir(): string {
   return join(app.getPath('userData'), 'agent-hooks')
 }
 
+/**
+ * WSL 侧独立一份：Windows 的批处理与发行版的 bash 脚本不再挤在同一个目录里，
+ * endpoint 也各写各的，互不覆盖。
+ * 仍然放在 userData 下（发行版经 /mnt/c/… 访问），不放进发行版内部 ——
+ * 后者要靠 \\wsl.localhost\<发行版>\ 的 UNC 写入，发行版没启动或多发行版时都不稳。
+ */
+function wslHookDir(): string {
+  return join(app.getPath('userData'), 'agent-hooks-wsl')
+}
+
 /** WSL 侧那份：bash 脚本 */
 export function hookScriptPath(): string {
-  return join(hookDir(), 'report.sh')
+  return join(wslHookDir(), 'report.sh')
 }
 
 /** Windows 那份：批处理，靠系统自带的 curl.exe 提交 */
@@ -76,15 +87,18 @@ export function agyHookPostScriptPath(): string {
  * 反过来给（MSYS 的 /c/… 给 Windows Node）会读不到文件。
  */
 export function piExtensionPath(env: CliEnv): string {
-  const path = join(hookDir(), 'pi-report.ts')
+  const path = join(env.runtime === 'wsl' ? wslHookDir() : hookDir(), 'pi-report.ts')
   return env.runtime === 'wsl' ? shellPath(path, 'wsl') : path
 }
 
 /** bridge 端口变了就重写：hook 调用时现读，旧会话也能找到当前端口 */
 export function writeEndpoint(port: number): void {
   const dir = hookDir()
+  const wslDir = wslHookDir()
   mkdirSync(dir, { recursive: true })
-  const env = join(dir, 'endpoint.env')
+  mkdirSync(wslDir, { recursive: true })
+  // 两套目录各放一份端口文件：脚本靠 $0 自定位，只认自己目录里那份
+  const env = join(wslDir, 'endpoint.env')
   writeFileSync(env, `# clichilds 生成，勿手改\nMYCLIS_HOOK_URL=http://127.0.0.1:${port}\n`, 'utf-8')
   writeFileSync(join(dir, 'endpoint.cmd'), `@echo off\nset MYCLIS_HOOK_URL=http://127.0.0.1:${port}\n`, 'utf-8')
 }
@@ -99,10 +113,11 @@ export function writeEndpoint(port: number): void {
  * 少了这一位 bridge 就分不清这次是 Stop 还是 PreToolUse。
  *
  * endpoint 靠 `$0` 自定位，不烧绝对路径 —— 同一份脚本 Windows 的 Git Bash 里 `$0` 是 /c/…、
- * WSL 里是 /mnt/c/…，dirname 都落在同一个 agent-hooks 目录，省掉双份脚本和双套标记。
+ * WSL 里是 /mnt/c/…，dirname 都落在这份脚本自己所在的目录里。
+ * bash 这份写在 agent-hooks-wsl，与 Windows 的批处理分开，两套目录各有一份 endpoint。
  */
 function writeScript(): string {
-  const dir = hookDir()
+  const dir = wslHookDir()
   mkdirSync(dir, { recursive: true })
   writeCmdScript()
   writeAgyWindowsHookScripts()
@@ -364,7 +379,7 @@ function writeAgyWindowsHookScripts(): void {
  * 所以「自动同意」在 pi 上做不了，这里连裁决响应都不用回。
  */
 function writePiExtension(): string {
-  const dir = hookDir()
+  const dir = wslHookDir()
   mkdirSync(dir, { recursive: true })
   const path = join(dir, 'pi-report.ts')
   // 这里的路径是给 Node 用的：Windows 进程只认 C:/…，发行版里的 Linux Node 只认 /mnt/c/…，
@@ -476,7 +491,8 @@ interface Binding {
 }
 
 function bindingsFor(target: HookTarget, notification: boolean): Binding[] {
-  return wantedEvents(notification).flatMap(
+  const hasPermissionRequest = Boolean(target.events && 'PermissionRequest' in target.events)
+  return wantedEvents(notification, hasPermissionRequest).flatMap(
     ({ event, matcher }): Binding[] => {
       const map = target.events
       if (!map) return [{ cliEvent: event, matcher }]
@@ -600,11 +616,12 @@ function restoreTomlFeature(path: string, section: string, key: string): void {
 
 /**
  * 本应用要挂哪些事件。PreToolUse / PostToolUse 在这里**无条件挂**：
- * PreToolUse 是「停在审批」与「工具开始执行」的共同来源（codex 没有 permission_prompt 通知），
+ * PreToolUse 是「停在审批」、「提问工具（问号显示器）」与「常规工具开始执行」的共同来源，
  * PostToolUse 负责把「工具图标转圈」还原成普通转圈 —— 两家成对出现，摘掉哪一边状态都会卡在半路。
- * 至于要不要放行，是运行时按「每个 CLI 的自动同意开关」决定的，与挂不挂两码事。
+ * 至于要不要放行：认裁决的 CLI（agy 等）在未开自动同意时由 Bridge 回传 ask 维持原生问询，
+ * 绝不在配置侧摘除钩子，以确保问号执行显示器正常生效。
  */
-function wantedEvents(notification: boolean): { event: HookEvent; matcher?: string }[] {
+function wantedEvents(notification: boolean, hasPermissionRequest = false): { event: HookEvent; matcher?: string }[] {
   const list: { event: HookEvent; matcher?: string }[] = [
     { event: 'SessionStart' },
     { event: 'SessionEnd' },
@@ -614,9 +631,13 @@ function wantedEvents(notification: boolean): { event: HookEvent; matcher?: stri
     { event: 'PreToolUse' },
     { event: 'PostToolUse' }
   ]
-  // codex 没有 permission_prompt 这类通知：挂上去只会每次白跑一趟 POST
+  // codex 没有 permission_prompt 这类通知：挂上去只会每次白跑一趟 POST；
+  // 空闲通知（idle_prompt）已有 Stop 事件兜底，不再注册，防止每次响应结束产生无谓上报与误判
   if (notification) {
-    list.push({ event: 'Notification', matcher: 'permission_prompt' }, { event: 'Notification', matcher: 'idle_prompt' })
+    list.push({ event: 'Notification', matcher: 'permission_prompt' })
+  }
+  if (hasPermissionRequest) {
+    list.push({ event: 'PermissionRequest' })
   }
   return list
 }
@@ -695,6 +716,21 @@ function readRecord(value: unknown): Record<string, unknown> {
   return value && typeof value === 'object' ? { ...(value as Record<string, unknown>) } : {}
 }
 
+/** 撤掉历史版本由本应用写入的 Notification idle_prompt 监听，用户自建的 hook 原样保留 */
+function cleanManagedIdlePrompt(hooks: Record<string, unknown>): void {
+  const notifs = hooks['Notification']
+  if (!Array.isArray(notifs)) return
+  if (notifs.every((item) => asGroup(item))) {
+    const groups = notifs as MatcherGroup[]
+    const nextGroups = groups.flatMap((group) => {
+      if ((group.matcher ?? '') !== 'idle_prompt') return [group]
+      const keptHooks = (group.hooks ?? []).filter((h) => !isManaged(h))
+      return keptHooks.length > 0 ? [{ ...group, hooks: keptHooks }] : []
+    })
+    hooks['Notification'] = nextGroups
+  }
+}
+
 export function installManagedHooks(clis: Iterable<CliId> | undefined, env: CliEnv): void {
   const script = writeScript()
   // pi 走的是命令行扩展，不进任何用户配置文件，装的时候顺手生成即可
@@ -712,6 +748,7 @@ export function installManagedHooks(clis: Iterable<CliId> | undefined, env: CliE
     const hooks = (named
       ? { ...readRecord(root[name]) }
       : { ...readRecord(root.hooks) }) as Record<string, unknown>
+    cleanManagedIdlePrompt(hooks)
     for (const binding of bindings) {
       const script = named && env.runtime === 'windows' ? agyWinScriptPath() : marker
       const command = env.runtime === 'wsl'
@@ -759,5 +796,7 @@ export function uninstallManagedHooks(env: CliEnv): void {
 
 /** 脚本目录是所有环境共用的：每个环境都摘完才能收走，否则另一个发行版的 hook 会指向不存在的脚本 */
 export function clearHookScripts(): void {
-  if (existsSync(hookDir())) rmSync(hookDir(), { recursive: true, force: true })
+  for (const dir of [hookDir(), wslHookDir()]) {
+    if (existsSync(dir)) rmSync(dir, { recursive: true, force: true })
+  }
 }

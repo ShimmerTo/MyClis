@@ -1,6 +1,13 @@
 import { existsSync, mkdirSync, statSync } from 'fs'
 import { basename, extname, isAbsolute, join, relative, resolve, sep } from 'path'
-import { MAX_CHILD_RETRIES, POLL_INTERVAL_MIN_MINUTES, POLL_INTERVAL_MAX_MINUTES } from '../../shared/types'
+import {
+  MAX_CHILD_RETRIES,
+  POLL_INTERVAL_MIN_MINUTES,
+  POLL_INTERVAL_MAX_MINUTES,
+  WIN_DIALECT,
+  WSL_DIALECT,
+  WSL_HOST_DIALECT
+} from '../../shared/types'
 import type {
   ChildFailure,
   ChildControlEntry,
@@ -18,14 +25,17 @@ import type {
 } from '../../shared/types'
 import { permissionLabelOf, profileLabel } from '../../shared/profile'
 import { latestHistoryChildren } from '../../shared/children'
+import { buildMemoryReadInjection, memoryInjectionEnabled } from '../../shared/skillPrompts'
 import { getCliBin } from '../cli/detect'
 import { buildLaunch } from '../cli/launch'
-import { envForShell, envLabelOf, sameWorkDir, shellPath, type CliEnv } from '../cli/env'
+import { envForShell, envLabelOf, probeBridgeFromWsl, sameWorkDir, shellPath, type CliEnv } from '../cli/env'
+import type { CliAdapter } from '../cli/types'
 import { getAdapter } from '../cli/registry'
 import { loadConfig } from '../config/store'
 import { piExtensionPath } from '../hooks/managed'
 import { PROMPT_LEAD, removePromptFile, writePromptFile } from '../prompts/promptFile'
-import { ensureSessionWorkspace } from '../sessions/workspace'
+import { ensureSessionWorkspace, writeBootScript } from '../sessions/workspace'
+import { repairWorktreeGitDir } from '../git/worktree'
 import { toShellLine } from '../util'
 import { bridgePort } from '../bridge/server'
 import type { TerminalManager } from '../pty/terminals'
@@ -38,7 +48,7 @@ import type { ChildSpec, RunRecord, TargetRecord, WaitEnd } from './runs'
 const NUDGE_COOLDOWN_MS = 60_000
 
 /**
- * 触发执行器：bridge 收到 /trigger/{design|write|review} 后，
+ * 触发执行器：bridge 收到 /trigger/{design|write|review|custom|team} 后，
  * 按主会话启动时的任务分配快照打开右侧子终端，并一直盯着结果 md 落盘。
  *
  * 每个 run 是一本台账：/status 查快照、/wait 阻塞等变化、/retry 重开失败的子任务。
@@ -60,6 +70,34 @@ export class ReviewRunner {
    */
   private hookScript(env: CliEnv): string | undefined {
     return loadConfig().agentHooks.enabled ? piExtensionPath(env) : undefined
+  }
+
+  /**
+   * 子 CLI 的长期记忆检索注入：子任务开工前先读本项目与全局的防错规则，
+   * 归档则统一留给主 CLI 在总结步骤完成，避免多个子终端各写一份重复总结。
+   * 只给支持追加系统提示的 CLI —— agy 的注入点是全局 rules 文件，
+   * 子终端写进去会覆盖主 CLI 的编排协议，宁可不注入。
+   */
+  private async memoryPrompt(env: CliEnv, adapter: CliAdapter, workDir: string): Promise<string | undefined> {
+    // 与主 CLI 的写入引导、编排总结共用同一道双层门禁：总开关 + 默认注入里的 memory 项
+    if (!memoryInjectionEnabled(loadConfig())) return undefined
+    if (adapter.rulesFile) return undefined
+    const port = bridgePort()
+    if (!port) {
+      console.warn('子 CLI 记忆检索注入已跳过：bridge 尚未启动')
+      return undefined
+    }
+    let dialect = WIN_DIALECT
+    if (env.runtime === 'wsl') {
+      // 探测已经算好了失败原因：打不通就别再注入必然失败的 curl 指引
+      const probe = await probeBridgeFromWsl(env, port)
+      if (!probe.ok) {
+        console.warn(`子 CLI 记忆检索注入已跳过：${probe.reason ?? '发行版内访问不到本机 bridge'}`)
+        return undefined
+      }
+      dialect = probe.runner === 'curl.exe' ? WSL_HOST_DIALECT : WSL_DIALECT
+    }
+    return buildMemoryReadInjection(`http://127.0.0.1:${port}`, workDir, dialect)
   }
 
   /**
@@ -175,14 +213,14 @@ export class ReviewRunner {
         throw new Error('原生子会话已在其它终端启动，取消重复恢复')
       }
       const launch = buildLaunch(adapter, bin, profile.model ?? '', profile.permissionMode, child.nativeSessionId,
-        undefined, undefined, this.hookScript(env))
+        await this.memoryPrompt(env, adapter, main.workDir), undefined, this.hookScript(env))
       const info = await this.manager.create({
         role: 'child', cli: child.cli, profileId: profile.id, label: this.labelOf(profile),
         permissionMode: profile.permissionMode, model: profile.model,
         workDir: main.workDir, shell: main.shell, wslDistro: main.wslDistro, cliHome: env.home, parentTermId: sessionId,
         workspaceSessionId: main.workspaceSessionId ?? main.id,
         taskKind: child.taskKind, index: child.index, nativeSessionId: launch.nativeSessionId,
-        initialCommand: toShellLine(launch.args, main.shell), concealBoot: true,
+        initialCommand: writeBootScript(main.workDir, main.workspaceSessionId ?? main.id, toShellLine(launch.args, main.shell), main.shell, child.nativeSessionId?.slice(0, 8)), concealBoot: true,
         handshake: adapter.startupHandshake, delivery: adapter.delivery
       })
       this.history.recordChild(sessionId, {
@@ -201,9 +239,11 @@ export class ReviewRunner {
     const workDir = resolve(request.workDir.trim())
     const context = this.manager.taskContext(workDir, kind, request.session, request.commandId)
     if (!context) throw new Error(`未找到工作目录对应的主 CLI 会话：${workDir}`)
-    if (kind === 'custom') {
+    if (kind === 'custom' || kind === 'team') {
       if (!request.targets?.length || request.targets.some((target) => !target.task?.trim())) {
-        throw new Error('自定义命令必须提供非空 targets 和任务指令')
+        throw new Error(
+          kind === 'team' ? '团队调度必须提供非空 targets 和任务指令' : '自定义命令必须提供非空 targets 和任务指令'
+        )
       }
       assignTargets(context.profiles, request.targets)
     }
@@ -219,8 +259,12 @@ export class ReviewRunner {
       if (resume.profile.id !== target.profileId) throw new Error('历史子 CLI 与指定的 profileId 不一致')
       resumptions.set(target.profileId, resume)
       const index = profiles.findIndex((profile) => profile.id === target.profileId)
-      if (kind === 'custom' && profiles[index].cli !== resume.profile.cli) {
-        throw new Error('历史子 CLI 类型与自定义命令的会话分配不一致，请重新启动主会话')
+      if ((kind === 'custom' || kind === 'team') && profiles[index].cli !== resume.profile.cli) {
+        throw new Error(
+          kind === 'team'
+            ? '历史子 CLI 类型与团队名册的分配不一致，请重新启动主会话'
+            : '历史子 CLI 类型与自定义命令的会话分配不一致，请重新启动主会话'
+        )
       }
       if (index < 0) profiles.push(resume.profile)
       else if (kind !== 'custom') profiles[index] = resume.profile
@@ -232,7 +276,7 @@ export class ReviewRunner {
     const selected = assignTargets(profiles, request.targets)
     const taskName = sanitizeSegment(
       basename(documentPath, extname(documentPath)).replace(
-        /[-_ ]?(?:方案设计文档|代码开发任务|代码检查文档|自定义命令任务)(?:[-_ ]?总览)?$/u,
+        /[-_ ]?(?:方案设计文档|代码开发任务|代码检查文档|自定义命令任务|团队任务)(?:[-_ ]?总览)?$/u,
         ''
       )
     )
@@ -268,7 +312,7 @@ export class ReviewRunner {
       })
     })
 
-    const run = newRun({ kind, workDir, mainTermId: context.main.id, order, targets })
+    const run = newRun({ kind, workDir, mainTermId: context.main.id, order, targets, silent: request.silent === true })
     trackRun(this.runs, run)
     for (const resume of resumptions.values()) this.resuming.add(resume.key)
     try {
@@ -293,6 +337,19 @@ export class ReviewRunner {
   status(runId: string): RunSnapshot | null {
     const run = this.runs.get(runId)
     return run ? snapshot(run) : null
+  }
+
+  /**
+   * 编排引擎中断：作废整次 run 并停掉结果文件看护。
+   * 不杀子终端：现场与「续跑某个子 CLI」的能力都要留给用户排查。
+   */
+  abort(runId: string): RunSnapshot | null {
+    const run = this.runs.get(runId)
+    if (!run) return null
+    abortRun(run)
+    for (const target of run.targets.values()) this.stopWatch(target.termId)
+    this.nudgedAt.delete(run.runId)
+    return snapshot(run)
   }
 
   /** 无变化时按配置挂起，完成、失败或审批仍立即返回。 */
@@ -425,7 +482,7 @@ export class ReviewRunner {
       this.manager.kill(previous)
     }
     try {
-      const { info, resultFile } = await this.launchChild(target.spec, profile)
+      const { info, resultFile } = await this.launchChild(target.spec, profile, run.runId)
       if (run.abortedAt || !this.manager.get(run.mainTermId)) {
         this.manager.kill(info.id)
         return false
@@ -448,8 +505,10 @@ export class ReviewRunner {
   /** 拉起一个子终端；首拉与重试共用这一条路径 */
   private async launchChild(
     spec: ChildSpec,
-    profile: CliConfig
+    profile: CliConfig,
+    runId?: string
   ): Promise<{ info: TerminalInfo; resultFile: string }> {
+    repairWorktreeGitDir(spec.workDir)
     const adapter = getAdapter(profile.cli)
     if (!adapter) throw new Error('未注册 CLI 适配器')
     const env = await this.envOf(spec.shell, spec.wslDistro)
@@ -488,7 +547,7 @@ export class ReviewRunner {
       profile.model ?? '',
       profile.permissionMode,
       spec.resumeSessionId,
-      undefined,
+      await this.memoryPrompt(env, adapter, spec.workDir),
       promptFile ? { file: promptFile.rel, lead: PROMPT_LEAD } : undefined,
       this.hookScript(env)
     )
@@ -507,10 +566,11 @@ export class ReviewRunner {
         shell: spec.shell,
         wslDistro: spec.wslDistro,
         cliHome: env.home,
-        initialCommand: toShellLine(launch.args, spec.shell),
+        initialCommand: writeBootScript(spec.workDir, workspaceSessionId, toShellLine(launch.args, spec.shell), spec.shell, launch.nativeSessionId?.slice(0, 8)),
         concealBoot: true,
         nativeSessionId: launch.nativeSessionId,
         parentTermId: spec.parentTermId,
+        runId,
         workspaceSessionId,
         autoPrompt: prompt,
         handshake: adapter.startupHandshake,
@@ -544,7 +604,7 @@ export class ReviewRunner {
     if (!main) throw new Error('主会话已结束')
     const resultsDir = join(ensureSessionWorkspace(spec.workDir, main.workspaceSessionId ?? main.id), 'results')
     mkdirSync(resultsDir, { recursive: true })
-    const resultLabel = { design: '方案校验', write: '代码编写', review: '代码检查', custom: '自定义命令' }[spec.kind]
+    const resultLabel = { design: '方案校验', write: '代码编写', review: '代码检查', custom: '自定义命令', team: '团队任务' }[spec.kind]
     return join(
       resultsDir,
       `${spec.taskName}-${resultLabel}-${timestamp()}-${sanitizeSegment(label)}-${spec.index}.md`
@@ -674,6 +734,8 @@ export class ReviewRunner {
    */
   private nudgeMain(run: RunRecord): void {
     if (run.abortedAt) return
+    // 编排引擎的 run 由引擎自己轮询判定，不能让 runner 把无关的 runId 塞回主 CLI
+    if (run.silent) return
     const now = Date.now()
     if (now - (this.nudgedAt.get(run.runId) ?? 0) < NUDGE_COOLDOWN_MS) return
     if (this.mainIsWaiting(run.mainTermId)) return
@@ -773,7 +835,8 @@ const OUTPUT_RESULT_NAME: Record<TriggerKind, string> = {
   design: '校验结果',
   write: '开发结果',
   review: '检查结果',
-  custom: '执行结果'
+  custom: '执行结果',
+  team: '团队结果'
 }
 
 /** 产物第二行「CLI名 - 模型名」：CLI 名取适配器显示名，模型留空由渲染层显示「默认」 */
@@ -786,7 +849,8 @@ const DEFAULT_FOCUS: Record<TriggerKind, string> = {
   design: '结合当前代码库，检查方案的可行性、完整性、边界情况、风险与验证方法。',
   write: '按照任务文档直接修改当前工作区代码，完成必要测试与验证；不要只给建议或方案。',
   review: '结合文档与当前代码改动，检查正确性、遗漏、回归、安全性和测试覆盖。',
-  custom: '按照交付文档与任务指令完成工作，不超出授权范围，并说明结果与验证依据。'
+  custom: '按照交付文档与任务指令完成工作，不超出授权范围，并说明结果与验证依据。',
+  team: '按主 CLI 分配的任务指令执行：先完整读取交付文档，严格在指定范围内工作，完成后写出结果文件。'
 }
 
 /** 越界禁令必须留在主进程：子 CLI 看不到 SKILL.md，可信输入只有这段和喂给它的文档。 */
@@ -805,7 +869,8 @@ function childPrompt(
     design: '独立校验实现方案',
     write: '负责完成代码开发',
     review: '独立检查代码实现',
-    custom: '执行自定义命令交付的任务'
+    custom: '执行自定义命令交付的任务',
+    team: '作为团队成员完成分配的任务'
   }[kind]
   const docs = [`总览文档（只读参考）：${documentPath}`, ...ownDocs.map((p) => `本终端专属文档：${p}`)]
   const fallback = [query.trim() ? `用户原始指令：${query.trim()}` : '', DEFAULT_FOCUS[kind]].join('\n\n')
@@ -814,12 +879,14 @@ function childPrompt(
     `必须先完整读取主 CLI 交付的 Markdown 文档：\n${docs.join('\n')}`,
     // 主 CLI 逐终端写好 task 时不再塞完整用户指令：那是全部模块范围的并集，正是越界的来源。
     task?.trim() || fallback,
-    kind === 'write' || kind === 'custom' ? SCOPE_LOCK : '',
-    kind === 'custom'
-      ? '按照任务授权决定执行或只读分析，不擅自扩大范围。完成后在结果中说明完成内容、验证依据、未完成项与剩余风险。'
-      : kind === 'write'
-        ? '必须实际完成实现，不要只给建议或方案。完成后在结果中列出改动文件、实现摘要、验证命令与结果、剩余风险。'
-        : '只做审查，不修改业务代码。结果应给出明确问题、证据、严重程度和可执行建议；没有问题也要写明检查范围和结论。',
+    kind === 'write' || kind === 'custom' || kind === 'team' ? SCOPE_LOCK : '',
+    kind === 'team'
+      ? '严格按任务指令执行，可能包含开发、测试或只读检查；不要擅自扩大范围。完成后在结果中说明完成内容、改动文件与验证结果（如有）、未完成项和剩余风险。'
+      : kind === 'custom'
+        ? '按照任务授权决定执行或只读分析，不擅自扩大范围。完成后在结果中说明完成内容、验证依据、未完成项与剩余风险。'
+        : kind === 'write'
+          ? '必须实际完成实现，不要只给建议或方案。完成后在结果中列出改动文件、实现摘要、验证命令与结果、剩余风险。'
+          : '只做审查，不修改业务代码。结果应给出明确问题、证据、严重程度和可执行建议；没有问题也要写明检查范围和结论。',
     `完成后必须用文件写入工具将完整 Markdown 结果写入下面的精确路径，不得改名：${resultFile}。写入后立即停止，不要等待主 CLI 继续指示。`
   ]
     .filter(Boolean)

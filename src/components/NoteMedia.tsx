@@ -95,7 +95,24 @@ export function NoteMedia({ note }: { note: Note }): JSX.Element {
   if (asset.media === 'image' && asset.dataUrl) {
     return (
       <div className="note-media">
-        <img src={asset.dataUrl} alt={note.title} />
+        <button
+          type="button"
+          className="note-media-image"
+          title="点击在资源管理器中定位该文件"
+          onClick={() => open(true)}
+        >
+          <img src={asset.dataUrl} alt={note.title} />
+        </button>
+        <div className="note-media-facts">
+          <span className="note-media-path" title={asset.path}>
+            {asset.path}
+          </span>
+          {asset.size !== undefined ? <span>{bytesText(asset.size)}</span> : null}
+          <span className="spacer" />
+          <button type="button" onClick={() => open(true)}>
+            在资源管理器中定位
+          </button>
+        </div>
       </div>
     )
   }

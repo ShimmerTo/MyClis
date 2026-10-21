@@ -407,10 +407,18 @@ async function doProbeBridge(env: CliEnv, port: number): Promise<BridgeProbe> {
     const out = decodeWslText(
       await wslExec(
         env.distro || undefined,
-        'runner=$(command -v curl.exe 2>/dev/null || command -v curl 2>/dev/null || true); ' +
-          '[ -n "$runner" ] || { echo no-curl; exit 0; }; ' +
-          'code=$("$runner" -sS --max-time 3 -o /dev/null -w \'%{http_code}\' "http://127.0.0.1:$1/hooks/ping" 2>/dev/null) || code=fail; ' +
-          'echo "$code $(basename "$runner")"',
+        'port="$1"; ' +
+          // curl.exe 写 /dev/null 会以 23 退出（Windows 认不出 POSIX 路径），但 -w 照旧把状态码
+          // 打到 stdout —— 早先按退出码判失败，把这条探测永久判成了「不通」，这里只看取到的码。
+          'probe() { "$1" -sS --max-time 3 -o /dev/null -w \'%{http_code}\' "http://127.0.0.1:$port/hooks/ping" 2>/dev/null || true; }; ' +
+          'runner=""; last=""; code=""; ' +
+          'for cand in curl curl.exe; do ' +
+            'command -v "$cand" >/dev/null 2>&1 || continue; ' +
+            'last="$cand"; code=$(probe "$cand"); ' +
+            '[ "$code" = \'200\' ] && { runner="$cand"; break; }; ' +
+          'done; ' +
+          '[ -n "$last" ] || { echo no-curl; exit 0; }; ' +
+          'if [ -n "$runner" ]; then echo "200 $(basename "$runner")"; else echo "$code $(basename "$last")"; fi',
         [String(port)],
         10000
       )

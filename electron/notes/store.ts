@@ -157,7 +157,6 @@ export class NotesStore {
   validateSelection(workDir: string, ids: string[], allowCrossDir = false): Note[] {
     const selected = this.validateIds(ids)
     if (allowCrossDir) {
-      if (selected.some((note) => note.status !== 'todo')) throw new Error('只能发送未处理的便签，请重新选择')
       return selected
     }
     if (selected.some((note) => resolve(note.workDir).toLowerCase() !== resolve(workDir).toLowerCase())) {
@@ -180,6 +179,24 @@ export class NotesStore {
   bindExecution(ids: string[], execution: NonNullable<Note['execution']>): void {
     this.ensure()
     this.commit(this.items.map((item) => ids.includes(item.id) ? { ...item, status: 'doing' as const, execution: { ...execution } } : item))
+  }
+
+  /** 会话记录被删除时，清理关联该 workspaceSessionId 的便签；若处于 doing 状态则重置为 todo */
+  unbindSession(workspaceSessionId: string): void {
+    if (!workspaceSessionId) return
+    this.ensure()
+    const affected = this.items.some((item) => item.execution?.workspaceSessionId === workspaceSessionId)
+    if (!affected) return
+    this.commit(
+      this.items.map((item) => {
+        if (item.execution?.workspaceSessionId !== workspaceSessionId) return item
+        return {
+          ...item,
+          execution: undefined,
+          status: item.status === 'doing' ? ('todo' as const) : item.status
+        }
+      })
+    )
   }
 
   reorder(workDir: string, ids: string[]): void {

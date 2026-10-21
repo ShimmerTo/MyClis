@@ -23,6 +23,7 @@ import { getAdapter } from '../cli/registry'
 import type { DeliveryProfile } from '../cli/types'
 import { removePromptFile } from '../prompts/promptFile'
 import { UsageWatcher } from '../metrics/watcher'
+import type { HookEventPayload } from '../hooks/report'
 import {
   initialQueryOf,
   lastUserMessageOf,
@@ -52,12 +53,13 @@ const ECHO_WINDOW = 65536
 const READY_WINDOW = 8192
 /** 层1 投递确认的轮询间隔 */
 const DELIVERY_POLL_MS = 1500
-/** 确认后再留一会儿才删临时文件，给模型读取留一轮时间 */
-const PROMPT_FILE_KEEP_MS = 60_000
 /** 首问已读到、标题还没挖到时，头部放宽到这么多字节再试 */
 const HEAD_DEEP_BYTES = 1024 * 1024
 /** 深挖次数上限：最多多读 6MB 就该断定这个会话不写标题，不能常驻大窗口 */
 const HEAD_DEEP_TRIES = 6
+/** 预览最多回给界面几行、多长，避免每轮轮询搬运整屏 TUI */
+const PREVIEW_LINES = 5
+const PREVIEW_MAX_CHARS = 600
 export type TaskAssignments = Record<Exclude<TriggerKind, 'custom'>, CliConfig[]> & {
   custom?: Record<string, CliConfig[]>
 }
@@ -67,6 +69,7 @@ function cloneTaskAssignments(assignments: TaskAssignments): TaskAssignments {
     design: assignments.design.map((profile) => ({ ...profile })),
     write: assignments.write.map((profile) => ({ ...profile })),
     review: assignments.review.map((profile) => ({ ...profile })),
+    team: (assignments.team ?? []).map((profile) => ({ ...profile })),
     custom: Object.fromEntries(Object.entries(assignments.custom ?? {}).map(([id, profiles]) =>
       [id, profiles.map((profile) => ({ ...profile }))]))
   }
@@ -105,8 +108,16 @@ interface TerminalOptionsBase {
   promptFile?: string
   /** 该 CLI 的原生 session id（能预分配的在 spawn 前就定下来了） */
   nativeSessionId?: string
-  /** 子终端指回主终端 */
+  /** 该终端所属的 CLI 编排 id；非编排会话为 undefined */
+  flowId?: string
+  /** 编排会话的任务名：主 CLI 不接收正文，任务栏与历史靠它显示本次下发内容 */
+  flowTask?: string
+  /** 该终端所属的 CLI 团队 id；非团队会话为 undefined */
+  teamId?: string
+  /** 父终端 id；仅子终端有 */
   parentTermId?: string
+  /** 所属编排子任务批次 runId；仅编排拉起的子终端有 */
+  runId?: string
   /** 仅主会话保存：启动时的任务分配快照 */
   taskAssignments?: TaskAssignments
   /**
@@ -140,6 +151,40 @@ const ANSI_RE = /\x1b\[[0-9;?]*[ -/]*[@-~]|\x1b\][^\x07\x1b]*(?:\x07|\x1b\\)|\x1
 
 function stripAnsi(s: string): string {
   return s.replace(ANSI_RE, '')
+}
+
+/**
+ * 把终端尾部压成可读的几行预览：
+ * TUI 常用 \r 原地刷新同一行，直接拼接会出现大量重复；这里每行只取 \r 覆盖后的最后一段，
+ * 再滤掉控制字符与空行，只回最后几行。
+ */
+function previewText(raw: string): string {
+  const lines: string[] = []
+  for (const line of raw.split('\n')) {
+    const parts = line.split('\r').filter((part) => part.trim().length > 0)
+    if (parts.length === 0) continue
+    const text = parts[parts.length - 1]
+      .replace(/[\x00-\x08\x0b\x0c\x0e-\x1f\x7f]/g, '')
+      .trimEnd()
+    if (text.trim().length > 0) lines.push(text)
+  }
+  // 从最后一行往前按整行装字符预算：预算不足时只裁这一行的开头，
+  // 不再对拼好的整段做 slice，避免第一行从中间断字。
+  const picked = lines.slice(-PREVIEW_LINES)
+  const out: string[] = []
+  let budget = PREVIEW_MAX_CHARS
+  for (let i = picked.length - 1; i >= 0; i -= 1) {
+    const line = picked[i]
+    if (budget <= 0) break
+    if (line.length + 1 <= budget) {
+      out.unshift(line)
+      budget -= line.length + 1
+    } else {
+      out.unshift(line.slice(-(budget - 1)))
+      budget = 0
+    }
+  }
+  return out.join('\n')
 }
 
 /** 去掉所有空白后的文本：终端换行不会打断回显匹配 */
@@ -182,6 +227,22 @@ function utf8Prelude(shell: TerminalInfo['shell']): string | null {
   return null
 }
 
+/**
+ * 把 adapter 声明的启动环境拼成命令行前缀。
+ * wsl.exe 只把 WSLENV 白名单里的变量带进发行版，pty.spawn 传的 Windows 环境到不了 Linux 侧；
+ * 而 codebuddy 拿不到 SERVER__PORT 就会退回自己的 web-ui 端口池，多个实例同时启动时撞端口，
+ * 结果是 unhandledRejection 把启动链路打断 —— 进程活着、终端没有任何输出、永远不接收任务。
+ */
+function launchEnvPrefix(shell: TerminalInfo['shell'], env?: Record<string, string>): string {
+  if (shell !== 'wsl' || !env) return ''
+  const parts: string[] = []
+  for (const [key, value] of Object.entries(env)) {
+    if (!/^[A-Za-z_][A-Za-z0-9_]*$/.test(key)) continue
+    parts.push(`export ${key}='${String(value).replace(/'/g, `'\\''`)}'`)
+  }
+  return parts.length > 0 ? `${parts.join('; ')}; ` : ''
+}
+
 interface Managed {
   info: TerminalInfo
   proc: IPty
@@ -217,7 +278,7 @@ interface Managed {
   hadOutput?: boolean
   /** 本轮静默是否已通知过；出新的输出后复位 */
   idleNotified?: boolean
-  /** 剥离 ANSI 后的屏幕尾部：nudge 判断主 CLI 是不是停在输入框 */
+  /** 剥离 ANSI 后的屏幕尾部：nudge 判断主 CLI 是不是停在输入框，画布预览也复用它 */
   plainTail: string
   approvalScreen?: ApprovalScreen
   /**
@@ -233,12 +294,18 @@ interface Managed {
   promptFile?: string
   /** 该会话的 CLI 家目录（Windows 或某个发行版），所有 transcript 读取都以它为根 */
   home: string
-  /**
-   * 手动改过的会话名称（/myclis-rename 提交）。一旦有值就永久压过 CLI 自己生成的标题，
+  /** 手动改过的会话名称（/myclis-rename 提交）。一旦有值就永久压过 CLI 自己生成的标题，
    * 存这里而不是 info：info 是启动时固定的身份，名称是运行期可改的展示字段。
    */
   manualName?: string
+  /** 用户最近按下中断键（ESC 或 Ctrl+C）的时间戳 */
+  interruptedAt?: number
+  /** 中断后延迟确认就绪的兜底定时器 */
+  interruptTimer?: NodeJS.Timeout
 }
+
+/** 终端中断/取消回显的特征模式（匹配 agy 交互中断提示、通用 Ctrl+C 回显等） */
+const INTERRUPT_ECHO = /(?:⎿\s*Interrupted|Interrupted\s*·|What should (?:[A-Za-z0-9_-]+ )?CLI do instead|\^C)/i
 
 /** 「有过输出 → 持续静默」多久算停止输出（毫秒） */
 /**
@@ -372,25 +439,24 @@ export class TerminalManager {
    * SessionStart → 把 /clear 或 pi 会话切换误伤的 ended 拉回就绪。
    * booting / delivering / error 仍归投递流程管，hook 不抢。
    */
-  applyHookEvent(event: {
-    sessionId?: string
-    name: string
-    cwd?: string
-    prompt?: string
-    message?: string
-    tool?: string
-    input?: string
-  }): CliId | undefined {
-    const m = this.locateHookTarget(event.sessionId, event.cwd)
-    if (!m) {
-      // 认不到终端此前也是纯静默：与「CLI 没发事件」表现完全一样，只能靠猜。
-      // 只记标识与目录，不记正文内容。
-      hookMissWarn(`hook-no-target:${event.name}`, 'hook 上报没认领到任何终端，已丢弃', {
-        name: event.name,
-        hasSessionId: Boolean(event.sessionId),
-        cwd: event.cwd ?? ''
-      })
-      return undefined
+  /**
+   * 处理一条 hook 上报。返回认领到的 CLI 与命中方式：
+   * byId=false 表示只是按工作目录猜的，调用方不能拿它做权限裁决。
+   */
+  applyHookEvent(event: HookEventPayload): { cli?: CliId; byId: boolean } {
+    const found = this.locateHookTarget(event.sessionId, event.cwd)
+    const m = found.managed
+    if (!m || m.info.cli === 'shell' || m.info.role === 'shell') {
+      if (!m) {
+        // 认不到终端此前也是纯静默：与「CLI 没发事件」表现完全一样，只能靠猜。
+        // 只记标识与目录，不记正文内容。
+        hookMissWarn(`hook-no-target:${event.name}`, 'hook 上报没认领到任何终端，已丢弃', {
+          name: event.name,
+          hasSessionId: Boolean(event.sessionId),
+          cwd: event.cwd ?? ''
+        })
+      }
+      return { byId: false }
     }
     // 若此前尚未绑定原生 session id，而本次 hook 上报带来了原生 id（如 agy 的 conversationId）：
     // 立即为该终端补齐原生 id，并解除 nativeWatch 轮询，避免后台无谓巡检
@@ -414,6 +480,7 @@ export class TerminalManager {
       next.hookTool = last ? { ...last } : undefined
     }
     if (event.name === 'UserPromptSubmit') {
+      this.clearInterrupt(m)
       if (event.prompt?.trim()) next.hookPrompt = event.prompt.trim()
       // 用户又开口了：上一轮要是停在提问上，说明已经答过了
       if (next.hookApproval?.kind === 'question') next.hookApproval = undefined
@@ -423,6 +490,7 @@ export class TerminalManager {
         next.changedAt = now
       }
     } else if (event.name === 'PreToolUse') {
+      this.clearInterrupt(m)
       const isQuestion = isQuestionTool(m.info.cli, event.tool)
       if (isQuestion) {
         // 提问工具：保留待选择标识供等待输入时兜底展示
@@ -467,12 +535,30 @@ export class TerminalManager {
         next.hookApproval = undefined
       }
     } else if (event.name === 'Notification') {
-      next.hookApproval = { kind: 'permission', tool: '权限', detail: event.message ?? '', since: now }
+      const isIdle =
+        event.notificationType === 'idle_prompt' ||
+        /finished\s+responding\s+and\s+is\s+awaiting\s+input/i.test(event.message ?? '')
+      if (isIdle) {
+        // 空闲通知：CLI 任务响应结束回到等待输入状态，清理残留工具与非提问审批标记
+        this.clearToolFlash(m)
+        m.hookTools = []
+        if (next.hookApproval?.kind !== 'question') next.hookApproval = undefined
+        next.hookTool = undefined
+        if (!m.done && next.phase === 'running') {
+          next.phase = 'ready'
+          next.message = '等待输入'
+          next.changedAt = now
+        }
+      } else if (!event.notificationType || event.notificationType === 'permission_prompt') {
+        // 权限审批通知：仅限明确是 permission_prompt 或未标明类型的通知
+        next.hookApproval = { kind: 'permission', tool: '权限', detail: event.message ?? '', since: now }
+      }
     } else if (event.name === 'Stop') {
       // 一轮结束：清掉这轮的工具栈与残留审批，转回就绪（转圈停）。
       // 只有「停在提问上等你点」要留着 —— 这轮确实结束了，但用户还没选，
       // 跟着清掉就等于把「等你点」画成「已就绪」，任务栏上再也看不出它卡住了。
       this.clearToolFlash(m)
+      this.clearInterrupt(m)
       m.hookTools = []
       if (next.hookApproval?.kind !== 'question') next.hookApproval = undefined
       next.hookTool = undefined
@@ -497,6 +583,7 @@ export class TerminalManager {
     } else if (event.name === 'SessionEnd') {
       // CLI 会话终止：pty 里只剩 shell 提示符，不会再有输出静默可等
       this.clearToolFlash(m)
+      this.clearInterrupt(m)
       m.hookTools = []
       next.hookApproval = undefined
       next.hookTool = undefined
@@ -507,6 +594,7 @@ export class TerminalManager {
         next.changedAt = now
       }
     } else if (event.name === 'SessionStart') {
+      this.clearInterrupt(m)
       // /clear 或 pi 的会话切换会先发 SessionEnd 再发 SessionStart：把 ended 拉回就绪
       if (!m.done && next.phase === 'ended') {
         next.phase = 'ready'
@@ -517,7 +605,7 @@ export class TerminalManager {
     m.runtime = next
     this.notify()
     // 认领到的 CLI 交回调用方：裁决能不能回话由各家自己的能力决定
-    return m.info.cli === 'shell' ? undefined : m.info.cli
+    return { cli: m.info.cli, byId: found.byId }
   }
 
   /**
@@ -546,20 +634,57 @@ export class TerminalManager {
     m.toolFlashTimer = undefined
   }
 
-  /** 先按原生 session id 命中（最准），再退回工作目录匹配 */
-  private locateHookTarget(sessionId?: string, cwd?: string): Managed | undefined {
+  /** 清理中断按键相关的标记与兜底定时器 */
+  private clearInterrupt(m: Managed): void {
+    if (m.interruptTimer) {
+      clearTimeout(m.interruptTimer)
+      m.interruptTimer = undefined
+    }
+    m.interruptedAt = undefined
+  }
+
+  /** 将正在执行的终端重置回就绪态（等待输入），清空工具旋转与残留审批 */
+  private resetToReady(m: Managed, message = '等待输入'): void {
+    if (m.done) return
+    this.clearToolFlash(m)
+    this.clearInterrupt(m)
+    m.hookTools = []
+    const now = Date.now()
+    m.runtime = {
+      ...m.runtime,
+      phase: 'ready',
+      message,
+      changedAt: now,
+      hookTool: undefined,
+      hookApproval: undefined
+    }
+    this.notify()
+  }
+
+  /** 先按原生 session id 命中（最准），再退回工作目录匹配；纯 shell 终端绝不认领 CLI 的 hook 事件 */
+  /**
+   * hook 上报该落到哪个终端。
+   * byId = 拿 sessionId 精确命中的；false = 只按工作目录兜底猜的。
+   * 猜出来的只能用来刷新状态，绝不能拿去做权限裁决 —— 同目录跑着另一家 CLI 时，
+   * 会把别家的裁决格式回给这一家（agy 的 auto_approve 回给 qodercli 就是这么来的）。
+   */
+  private locateHookTarget(sessionId?: string, cwd?: string): { managed?: Managed; byId: boolean } {
+    const isCliTarget = (m: Managed): boolean => m.info.cli !== 'shell' && m.info.role !== 'shell'
     const id = sessionId?.trim()
     if (id) {
       const direct = this.map.get(id)
-      if (direct) return direct
-      for (const m of this.map.values()) if (m.info.nativeSessionId === id) return m
+      if (direct && isCliTarget(direct)) return { managed: direct, byId: true }
+      for (const m of this.map.values()) {
+        if (m.info.nativeSessionId === id && isCliTarget(m)) return { managed: m, byId: true }
+      }
     }
     const dir = cwd?.trim()
-    if (!dir) return undefined
+    if (!dir) return { byId: false }
     // 发行版里的 CLI 上报的 cwd 是 /mnt/d/…，会话记的是 D:\…，必须跨系统判等才认领得到
-    return [...this.map.values()]
-      .filter((m) => sameWorkDir(m.info.workDir, dir))
+    const guess = [...this.map.values()]
+      .filter((m) => isCliTarget(m) && sameWorkDir(m.info.workDir, dir))
       .sort((a, b) => b.lastOutputAt - a.lastOutputAt)[0]
+    return guess ? { managed: guess, byId: false } : { byId: false }
   }
 
   /** 终端挂载：取回未挂载期间攒下的输出，此后改为实时转发 */
@@ -579,6 +704,20 @@ export class TerminalManager {
   detach(id: string): void {
     const m = this.map.get(id)
     if (m) m.attached = false
+  }
+
+  /**
+   * 批量取终端输出预览（执行画布的实时显示器用）。
+   * 轮询而不是推送：画布只在有运行中节点时才问，避免给所有会话加持续事件开销。
+   */
+  preview(ids: string[]): Record<string, string> {
+    const out: Record<string, string> = {}
+    for (const id of ids) {
+      const m = this.map.get(id)
+      if (!m) continue
+      out[id] = previewText(m.plainTail)
+    }
+    return out
   }
 
   /** 最近启动的主会话。 */
@@ -860,14 +999,8 @@ export class TerminalManager {
           if (this.map.get(id) !== managed || managed.done || managed.runtime.phase === 'error') return
           if (hit) {
             stop()
-            // 确认后也不立刻删：tool-read 那两家是「先记用户消息、再由模型读文件」。
-            // 给足一轮读取的时间再删，避免任务正文凭空消失。
-            const target = managed.promptFile
-            setTimeout(() => {
-              if (this.map.get(id) !== managed) return
-              removePromptFile(target)
-              managed.promptFile = undefined
-            }, PROMPT_FILE_KEEP_MS).unref?.()
+            // 终端存活期间始终保留任务文件，供用户查阅与模型复读，不设定时器提前删除；
+            // 文件由终端关闭（remove）或 24 小时过期兜底清理，防止运行中文件凭空消失。
             managed.promptSubmitted = true
             setRuntime('running', '任务已投递（transcript 确认）')
             return
@@ -929,7 +1062,8 @@ export class TerminalManager {
     // CLI 自己声明要带的启动环境（codebuddy 的 SERVER__PORT 之类）：通用层不认具体 CLI。
     // 没有声明的 CLI 一次都不 await，启动时序与原来完全一致。
     const hook = opts.cli === 'shell' ? undefined : getAdapter(opts.cli)?.launchEnv
-    if (hook) Object.assign(env, await hook())
+    const launchEnv = hook ? await hook() : undefined
+    if (launchEnv) Object.assign(env, launchEnv)
     const proc = pty.spawn(shell.file, shell.args, {
       name: 'xterm-256color',
       cols: 120,
@@ -953,7 +1087,11 @@ export class TerminalManager {
       shell: opts.shell,
       wslDistro: opts.shell === 'wsl' ? opts.wslDistro : undefined,
       nativeSessionId: opts.nativeSessionId,
-      parentTermId: opts.parentTermId
+      flowId: opts.flowId,
+      flowTask: opts.flowTask,
+      teamId: opts.teamId,
+      parentTermId: opts.parentTermId,
+      runId: opts.runId
     }
     const startedAt = Date.now()
     const managed: Managed = {
@@ -1011,9 +1149,9 @@ export class TerminalManager {
     ): void => {
       if (this.map.get(id) !== managed || managed.done) return
       managed.runtime = { phase, message, changedAt: Date.now(), deliveryAttempt: attempt, submissionUncertain }
-      // 界面先显示加载层、等就绪才挂载终端：启动期攒下的回显（chcp、CLI 启动行）离开 booting 时丢弃；
+      // 界面先显示加载层、等就绪才挂载终端：启动期（booting 与 delivering）攒下的回显（chcp、CLI 启动行）离开时丢弃；
       // 异常则保留原始输出，「查看终端」还能看到 CLI 自己报的错
-      if (managed.concealBoot && phase !== 'booting' && phase !== 'error') {
+      if (managed.concealBoot && phase !== 'booting' && phase !== 'delivering' && phase !== 'error') {
         managed.concealBoot = false
         managed.raw = ''
       }
@@ -1033,7 +1171,9 @@ export class TerminalManager {
       // 层1 的确认轮询也归启动流程管，会话结束时一起停
       if (managed.deliveryTimer) clearInterval(managed.deliveryTimer)
       managed.deliveryTimer = undefined
+      this.clearInterrupt(managed)
     }
+    let onWslData: (() => void) | undefined
     proc.onData((data) => {
       if (this.map.get(id) !== managed) return
       managed.approvalScreen?.write(data)
@@ -1044,12 +1184,22 @@ export class TerminalManager {
       managed.plainTail = plain.slice(-NUDGE_TAIL)
       lastDataAt = Date.now()
       this.touch(managed)
+      if (onWslData) onWslData()
       if (opts.cli === 'codebuddy' && codebuddyModuleMissing(stripAnsi(screen))) {
         managed.stopStartup?.()
         setRuntime('error', 'CodeBuddy 工具模块缺失；请在设置页复制诊断并检查当前 Node/NVM 安装')
       }
       if (!opts.autoPrompt && managed.runtime.phase === 'booting' && opts.delivery?.ready?.test(plain)) {
         setRuntime('ready', '输入框已就绪')
+      }
+      if (managed.runtime.phase === 'running') {
+        const isInterruptedEcho = INTERRUPT_ECHO.test(data) || INTERRUPT_ECHO.test(plain)
+        const isRecentInterrupt = Boolean(managed.interruptedAt && Date.now() - managed.interruptedAt < 4000)
+        const isDeliveryReady = Boolean(opts.delivery?.ready?.test(plain))
+        // 显式打断回显（如 agy 的 ⎿ Interrupted）或近期按过中断键后提示符重新出现，均复位回就绪
+        if (isInterruptedEcho || (isRecentInterrupt && isDeliveryReady)) {
+          this.resetToReady(managed, '等待输入')
+        }
       }
       if (!handshakeActive || !opts.handshake) return
       // 等界面稳定后再判定，避免启动过程中连按回车
@@ -1067,17 +1217,45 @@ export class TerminalManager {
     })
     proc.onExit(() => this.remove(id))
 
+    // WSL 侧拿不到 Windows 进程环境，启动环境得跟着命令行一起 export 进去
+    const initialLine = opts.initialCommand
+      ? `${launchEnvPrefix(opts.shell, launchEnv)}${opts.initialCommand}`
+      : undefined
+    let initialCommandSent = false
+    const sendInitialCommand = (): void => {
+      if (initialCommandSent || !this.map.has(id) || !initialLine) return
+      initialCommandSent = true
+      proc.write(`${initialLine}\r`)
+    }
+
     const prelude = utf8Prelude(opts.shell)
     if (opts.initialCommand) {
-      // 先把控制台切到 UTF-8（否则中文指令会被 GBK 码页吃掉），再键入 CLI 启动命令
-      if (prelude) {
-        setTimeout(() => {
-          if (this.map.has(id)) proc.write(`${prelude}\r`)
-        }, 500)
+      if (opts.shell === 'wsl') {
+        // WSL bash 启动探测：监听 shell 提示符特征（[$#%]\s*$ 或 >\s*$）且输出静默 200ms；
+        // 配合最短 600ms（防冷启动初始假阳性）与最长 3500ms 强行兜底，彻底解决冷启动或插件加载慢导致命令抢发丢失。
+        let promptTimer: NodeJS.Timeout | null = null
+        const minTime = startedAt + 600
+        const maxTimer = setTimeout(sendInitialCommand, 3500)
+        onWslData = (): void => {
+          if (initialCommandSent) return
+          if (Date.now() < minTime) return
+          if (/(?:[$#%]|>)\s*$/.test(plain.trimEnd())) {
+            if (promptTimer) clearTimeout(promptTimer)
+            promptTimer = setTimeout(() => {
+              clearTimeout(maxTimer)
+              sendInitialCommand()
+            }, 200)
+          }
+        }
+      } else {
+        // 先把控制台切到 UTF-8（否则中文指令会被 GBK 码页吃掉），再键入 CLI 启动命令
+        if (prelude) {
+          setTimeout(() => {
+            if (this.map.has(id)) proc.write(`${prelude}\r`)
+          }, 500)
+        }
+        setTimeout(sendInitialCommand, prelude ? 1600 : 600)
       }
-      setTimeout(() => {
-        if (this.map.has(id)) proc.write(`${opts.initialCommand}\r`)
-      }, prelude ? 1600 : 600)
     }
     if (opts.promptFile) {
       // 层1：任务正文在启动行里就交给 CLI 了，这里只等它把这次的用户消息写进 transcript
@@ -1235,7 +1413,7 @@ export class TerminalManager {
       // 没有稳定 placeholder 的 CLI（如 Pi）用静默作为主终端 ready 的兜底。
       setTimeout(() => {
         if (this.map.has(id) && managed.runtime.phase === 'booting') setRuntime('ready', '终端已就绪')
-      }, 5000)
+      }, 15000)
     }
     return info
   }
@@ -1257,7 +1435,40 @@ export class TerminalManager {
         managed.runtime = { phase: 'running', message: '已开始交互', changedAt: Date.now() }
         this.notify()
       }
+    } else if (managed.runtime.phase === 'running') {
+      // 运行中捕获用户明确的中断键输入（单独按 ESC 或 Ctrl+C）
+      // 严格排除 ANSI 控制序列（\x1b[... / \x1bO... 等方向键、鼠标和功能键序列）
+      const isInterruptKey =
+        data === '\x03' ||
+        data === '\x1b' ||
+        (/^\x1b+$/.test(data) && !/^\x1b(?:\[|\]|O)/.test(data))
+      if (isInterruptKey) {
+        this.clearInterrupt(managed)
+        managed.interruptedAt = Date.now()
+        // 兜底定时器：若 600ms 内终端进入静默且未再有正在执行的后台工具栈，自动复位为就绪
+        managed.interruptTimer = setTimeout(() => {
+          managed.interruptTimer = undefined
+          if (this.map.get(id) !== managed || managed.done) return
+          if (managed.runtime.phase !== 'running') return
+          if (managed.hookTools.length === 0) {
+            this.resetToReady(managed, '等待输入')
+          }
+        }, 600)
+        managed.interruptTimer.unref?.()
+      }
     }
+  }
+
+  /**
+   * 从进程内给终端发 Ctrl+C（编排中断用）。
+   * 终端不存在、已结束或已完成时返回 false；子终端归各自 CLI 管，调用方只应传主终端。
+   */
+  interrupt(id: string): boolean {
+    const managed = this.map.get(id)
+    if (!managed || managed.done) return false
+    if (managed.runtime.phase === 'ended' || managed.runtime.phase === 'done') return false
+    managed.proc.write('\x03')
+    return true
   }
 
   resize(id: string, cols: number, rows: number): void {
@@ -1284,6 +1495,7 @@ export class TerminalManager {
     managed.promptFile = undefined
     if (managed.queryTimer) clearTimeout(managed.queryTimer)
     if (managed.toolFlashTimer) clearTimeout(managed.toolFlashTimer)
+    this.clearInterrupt(managed)
     this.emit(CH.termExit, { id })
     for (const cb of this.exitListeners) cb(managed.info, managed.runtime)
     if (managed.info.role === 'main') {

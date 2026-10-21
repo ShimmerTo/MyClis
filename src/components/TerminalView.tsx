@@ -3,6 +3,7 @@ import type { MouseEvent as ReactMouseEvent, ReactNode } from 'react'
 import type { SessionSummary, TokenUsage } from '@shared/types'
 import {
   attachTerminal,
+  bindTerminalWorkDir,
   detachTerminal,
   scrollTerminalToBottom,
   scrollTerminalToTop
@@ -19,6 +20,7 @@ const HINT_ZONE_HEIGHT = 36
 
 interface TerminalViewProps {
   termId: string
+  workDir?: string
 }
 
 interface TerminalStatusProps {
@@ -62,7 +64,7 @@ function usageLine(usage: TokenUsage): string {
 }
 
 /** 终端视图：xterm 实例由 terminalPool 常驻持有，这里只负责挂载/卸载 */
-export default function TerminalView({ termId }: TerminalViewProps): JSX.Element {
+export default function TerminalView({ termId, workDir }: TerminalViewProps): JSX.Element {
   const hostRef = useRef<HTMLDivElement>(null)
   const shellRef = useRef<HTMLDivElement>(null)
   /** 当前该浮出哪个图标；鼠标不在滚动条两端时为 null */
@@ -71,9 +73,10 @@ export default function TerminalView({ termId }: TerminalViewProps): JSX.Element
   useEffect(() => {
     const host = hostRef.current
     if (!host || !termId) return
+    if (workDir) bindTerminalWorkDir(termId, workDir)
     attachTerminal(termId, host)
     return () => detachTerminal(termId)
-  }, [termId])
+  }, [termId, workDir])
 
   // 图标只在贴住滚动条两端时显形：热区跟着鼠标走，平时不占位也不挡终端的点击
   const onMove = (e: ReactMouseEvent<HTMLDivElement>): void => {
@@ -178,6 +181,7 @@ export function TerminalStatus({ info, statusExtra, gitBranch }: TerminalStatusP
       .catch(() => undefined)
   }
 
+  const isPlainShell = info?.cli === 'shell' || info?.role === 'shell'
   useSessionEndTick()
   const isEndDot = isSessionEndDot(info)
   const usage = info?.usage
@@ -185,8 +189,11 @@ export function TerminalStatus({ info, statusExtra, gitBranch }: TerminalStatusP
   const showToken = !!tokenLine
   const phase = info?.runtime.phase
   const phaseLabel = isEndDot ? '会话已结束' : phase ? PHASE_LABEL[phase] : '连接中'
-  // 已就绪 = 空闲常态，异常只在顶部主会话卡片与加载层里给（状态栏这格留着是噪音），两者都不占位；SessionEnd 红点时始终展示
-  const showPhase = !info || (phase !== 'ready' && phase !== 'error') || isEndDot
+  // 已就绪 = 空闲常态，异常只在顶部主会话卡片与加载层里给（状态栏这格留着是噪音），两者都不占位；SessionEnd 红点时始终展示。
+  // 纯终端不展示连接中/就绪等中间状态与状态点，仅在会话真正结束时亮红点。
+  const showPhase = isPlainShell
+    ? isEndDot
+    : (!info || (phase !== 'ready' && phase !== 'error') || isEndDot)
   const bar = (floating: boolean): JSX.Element => (
     <div
       className={`terminal-status${floating ? ' terminal-status-float' : ''}`}
@@ -202,9 +209,9 @@ export function TerminalStatus({ info, statusExtra, gitBranch }: TerminalStatusP
           </span>
         </>
       ) : null}
-      {info?.runtime.deliveryAttempt ? <span>· 第 {info.runtime.deliveryAttempt} 次投递</span> : null}
-      {/* hook 报上来的工具执行中：不用翻终端就能看到 CLI 正在跑哪个工具 */}
-      {info?.runtime.hookTool ? (
+      {!isPlainShell && info?.runtime.deliveryAttempt ? <span>· 第 {info.runtime.deliveryAttempt} 次投递</span> : null}
+      {/* hook 报上来的工具执行中：不用翻终端就能看到 CLI 正在跑哪个工具；纯终端绝不显示执行显示器与转圈 */}
+      {!isPlainShell && info?.runtime.hookTool ? (
         <span className="status-tool" title={info.runtime.hookTool.detail}>
           <ToolIcon
             spin
@@ -214,8 +221,8 @@ export function TerminalStatus({ info, statusExtra, gitBranch }: TerminalStatusP
           执行 {info.runtime.hookTool.tool}
         </span>
       ) : null}
-      {/* hook 报上来的待审批（permission_prompt 通知）：CLI 停在权限确认上时这行是唯一不用翻终端就能看到的信号 */}
-      {info?.runtime.hookApproval ? (
+      {/* hook 报上来的待审批（permission_prompt 通知）：纯终端不参与 CLI 审批 */}
+      {!isPlainShell && info?.runtime.hookApproval ? (
         <span className="status-approval" title={info.runtime.hookApproval.detail}>
           {info.runtime.hookApproval.kind === 'question' ? '待选择' : '待审批'} ·{' '}
           {info.runtime.hookApproval.tool}

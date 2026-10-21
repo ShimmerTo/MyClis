@@ -22,6 +22,7 @@ import { OutputDrawer, OutputMaxDrawer, OutputTrigger, forgetOutputSession, useO
 import { ChangesDrawer, ChangesMaxDrawer, ChangesTrigger, useChanges } from '../components/ChangesDrawer'
 import { NewTabModal } from '../components/NewTabModal'
 import { NotesTrigger } from '../components/NotesPanel'
+import { ExplorerDrawer, ExplorerTrigger, useExplorer } from '../components/explorer'
 import { toast } from '../components/ToastHost'
 import { sameDir } from '../notes'
 import { focusTerminal } from '../terminalPool'
@@ -36,6 +37,8 @@ import { setSshUi, useSshStore } from '../ssh/store'
 import { DatabaseBadge, DatabaseStatusTrigger } from '../database/DatabaseHost'
 import { sshRequestKey } from '../ssh/ui'
 import { clearDismissedSessionEnd, dismissSessionEnd, isSessionEndDot, useSessionEndTick } from '../sessionEndState'
+import { requestRailLocate } from '../railState'
+import { FlowRunner } from '../components/flow'
 
 interface Props {
   workDir: string
@@ -49,10 +52,16 @@ interface Props {
   resumeSessionId?: string
   /** 启动就绪后自动投递的初始提示词（「用其他 CLI 继续」时带入） */
   initialPrompt?: string
+  /** 编排任务名：便签启动时结构化传入，历史列表不显示通用表头 */
+  flowTask?: string
   /** 初始提示词所含便签：启动时关联到主会话 */
   noteIds?: string[]
   /** 子项目目录：不在其中执行，只写进提示词并在任务栏并列展示 */
   extraWorkDirs?: string[]
+  /** CLI 编排流程 id（非空表示编排会话） */
+  flowId?: string
+  /** CLI 团队 id（非空表示团队会话） */
+  teamId?: string
   onBack: () => void
   onApprovalTargetChange: (target: { sessionId: string; container: HTMLDivElement } | null) => void
   /** 当前页卡对应的主会话变了（切页卡 / 新会话就绪）：左侧导轨据此定位并选中它 */
@@ -93,6 +102,8 @@ const DEFAULT_SIDE_W = 480
  * 按展示形式分桶 —— 纵向拖出来的右栏宽度不该被横向/窗格拿去用，切形式各用各的。
  */
 const layoutBySession = new Map<string, Partial<Record<ReviewerLayout, LayoutSizing>>>()
+/** 编排会话的展示模式：'flow' 画布执行模式 / 'term' 终端模式，按会话 id 记忆 */
+const flowModeBySession = new Map<string, 'flow' | 'term'>()
 
 /** 标签最小描述：会话刚启动、还没出现在会话列表时也要能画出标签本身 */
 interface TabDesc {
@@ -105,6 +116,8 @@ interface TabDesc {
   plainLabel?: string
   /** 托管 SSH 终端页卡：值是 SSH 服务的 terminalId，主区渲染远程终端视图而非 pty */
   sshTerminalId?: string
+  /** CLI 编排流程 id */
+  flowId?: string
   /** 已在会话列表里见过一次：只有“确认过的”标签才会因为会话消失而被摘掉 */
   confirmed?: boolean
 }
@@ -121,6 +134,7 @@ function forgetTab(id: string): void {
   tabDesc.delete(id)
   hiddenBySession.delete(id)
   layoutBySession.delete(id)
+  flowModeBySession.delete(id)
   forgetOutputSession(id)
 }
 
@@ -136,8 +150,11 @@ export default function WorkbenchPage({
   sessionId,
   resumeSessionId,
   initialPrompt,
+  flowTask,
   noteIds,
   extraWorkDirs,
+  flowId,
+  teamId,
   onBack,
   onApprovalTargetChange,
   onMainSessionChange
@@ -242,10 +259,19 @@ export default function WorkbenchPage({
   const main = sessions.find((s) => s.id === mainId)
   const mains = sessions.filter((s) => s.role === 'main')
   const activeWorkDir = main?.workDir ?? workDir
+  const currentFlowId = main?.flowId || tabDesc.get(mainId ?? '')?.flowId || flowId
+  const flowMode = mainId ? (flowModeBySession.get(mainId) ?? (currentFlowId ? 'flow' : 'term')) : 'term'
+  const toggleFlowMode = (mode?: 'flow' | 'term'): void => {
+    if (!mainId) return
+    const next = mode ?? (flowMode === 'flow' ? 'term' : 'flow')
+    flowModeBySession.set(mainId, next)
+    setTabTick((v) => v + 1)
+  }
   // 变更清单跟着当前标签的工作目录走（主进程已按会话拉起时的目录开始监听）
   const changes = useChanges(activeWorkDir, ui.diffMode === 'split', (v) =>
     patchUi({ diffMode: v ? 'split' : 'unified' })
   )
+  const explorer = useExplorer(activeWorkDir)
   // 当工作目录变化时异步查 Git 分支（不必阻塞）
   useEffect(() => {
     setGitBranch(null)
@@ -314,10 +340,12 @@ export default function WorkbenchPage({
         cli,
         profileId,
         plainLabel: plainLabel ?? (cli === 'shell' ? 'PowerShell' : undefined),
+        flowId,
         confirmed: true
       })
       setMainId(sessionId)
       setTabTick((v) => v + 1)
+      requestRailLocate(sessionId)
       return
     }
     if (!profileId) {
@@ -325,20 +353,21 @@ export default function WorkbenchPage({
       return
     }
     let alive = true
-    startMainSession({ workDir, profileId, resumeSessionId, initialPrompt, noteIds, extraWorkDirs })
+    startMainSession({ workDir, profileId, resumeSessionId, initialPrompt, flowTask, noteIds, extraWorkDirs, flowId, teamId })
       .then((id) => {
         if (!alive) return
         startedRef.current = true
-        rememberTab({ id, workDir, cli, profileId })
+        rememberTab({ id, workDir, cli, profileId, flowId })
         setMainId(id)
         setTabTick((v) => v + 1)
+        requestRailLocate(id)
       })
       .catch((e: unknown) => alive && setError(e instanceof Error ? e.message : String(e)))
     // 离开本页不再杀终端：会话留在后台，启动页任务面板可继续进入
     return () => {
       alive = false
     }
-  }, [workDir, profileId, sessionId, resumeSessionId, initialPrompt, noteIds, extraWorkDirs, cli, plainLabel])
+  }, [workDir, profileId, sessionId, resumeSessionId, initialPrompt, flowTask, noteIds, extraWorkDirs, flowId, teamId, cli, plainLabel])
 
   // 后台还在跑的主会话也补成标签，并对齐目录/档案；手动开的终端页卡一并补齐；已退出的摘掉
   useEffect(() => {
@@ -369,14 +398,15 @@ export default function WorkbenchPage({
       alive.add(s.id)
       const cur = tabDesc.get(s.id)
       if (!cur) {
-        rememberTab({ id: s.id, workDir: s.workDir, cli: s.cli, profileId: s.profileId, confirmed: true })
+        rememberTab({ id: s.id, workDir: s.workDir, cli: s.cli, profileId: s.profileId, flowId: s.flowId, confirmed: true })
         changed = true
-      } else if (!cur.confirmed || cur.workDir !== s.workDir || cur.cli !== s.cli) {
+      } else if (!cur.confirmed || cur.workDir !== s.workDir || cur.cli !== s.cli || cur.flowId !== s.flowId) {
         tabDesc.set(s.id, {
           id: s.id,
           workDir: s.workDir,
           cli: s.cli,
           profileId: s.profileId ?? cur.profileId,
+          flowId: s.flowId ?? cur.flowId,
           confirmed: true
         })
         changed = true
@@ -425,8 +455,12 @@ export default function WorkbenchPage({
     setClosingId(null)
     if (id === mainId) {
       const next = tabOrder[idx] ?? tabOrder[idx - 1] ?? tabOrder[0] ?? null
-      if (next) activate(next, id)
-      else setMainId(null)
+      if (next) {
+        activate(next, id)
+        requestRailLocate(next)
+      } else {
+        setMainId(null)
+      }
     }
     setTabTick((v) => v + 1)
   }
@@ -437,11 +471,15 @@ export default function WorkbenchPage({
     pid: string,
     cliId: CliId,
     initialPrompt?: string,
-    noteIds?: string[]
+    noteIds?: string[],
+    _flowId?: string,
+    _teamId?: string,
+    flowTask?: string
   ): Promise<void> => {
-    const id = await startMainSession({ workDir: dir, profileId: pid, fresh: true, initialPrompt, noteIds })
+    const id = await startMainSession({ workDir: dir, profileId: pid, fresh: true, initialPrompt, flowTask, noteIds })
     rememberTab({ id, workDir: dir, cli: cliId, profileId: pid })
     activate(id)
+    requestRailLocate(id)
     setTabTick((v) => v + 1)
     setPickOpen(false)
     setPickNote(null)
@@ -542,6 +580,7 @@ export default function WorkbenchPage({
       .then((id) => {
         rememberTab({ id, workDir: activeWorkDir, cli: 'shell', plainLabel: shellLabel(kind ?? cfg?.terminal ?? 'powershell') })
         activate(id)
+        requestRailLocate(id)
         setTabTick((v) => v + 1)
       })
       .catch((e: unknown) => setStripErr(e instanceof Error ? e.message : String(e)))
@@ -581,15 +620,21 @@ export default function WorkbenchPage({
       const id = `ssh-${connection.id}-${Date.now()}`
       rememberTab({ id, workDir: activeWorkDir, cli: 'shell', plainLabel: `SSH·${connection.name}`, sshTerminalId: terminal.id })
       activate(id)
+      requestRailLocate(id)
       setTabTick((v) => v + 1)
     })().catch((e: unknown) => setStripErr(`SSH 连接失败：${e instanceof Error ? e.message : String(e)}`))
   }
 
   const doneCount = children.filter((child) => child.done).length
   const mainLabel = main?.profileLabel ?? cli
-  // 主终端在 CLI 就绪前先显示加载层：此时不挂载 xterm，启动命令行不会出现在界面里
+  const isPlainMain = tabDesc.get(mainId ?? '')?.cli === 'shell' || main?.cli === 'shell' || main?.role === 'shell'
+  // 主终端在 CLI 就绪前先显示加载层：此时不挂载 xterm，启动命令行不会出现在界面里。纯终端页卡无需遮罩。
   const mainConcealed =
-    !!main && (main.runtime.phase === 'booting' || (main.runtime.phase === 'error' && !revealed.includes(main.id)))
+    !isPlainMain &&
+    !!main &&
+    (main.runtime.phase === 'booting' ||
+      main.runtime.phase === 'delivering' ||
+      (main.runtime.phase === 'error' && !revealed.includes(main.id)))
   const horizontal = layout === 'horizontal'
   const pane = layout === 'pane'
   const paneColumns = Math.round(ui.paneColumns)
@@ -679,17 +724,17 @@ export default function WorkbenchPage({
       <div className="wb-tabstrip">
         <div className="wb-tabs">
           {tabs.map((t) => {
-            const plain = t.desc.cli === 'shell'
+            const plain = t.desc.cli === 'shell' || t.info?.cli === 'shell' || t.info?.role === 'shell'
             const label = plain
               ? t.info?.profileLabel ?? t.desc.plainLabel ?? '终端'
               : t.info?.profileLabel ?? t.desc.cli
-            const phase = t.info?.runtime.phase ?? 'booting'
+            const phase = t.info?.runtime.phase ?? (plain ? 'ready' : 'booting')
             const approvals = plain ? [] : sshSnapshot?.requests.filter((request) => request.sessionId === t.id && request.state === 'pending_approval') ?? []
-            const busy = phase === 'delivering' || phase === 'running'
-            // 干活中（投递/运行）却 30 秒没输出：页卡文字加粗；启动中与已完成不算
-            const quiet = !!t.info && busy && now - t.info.lastOutputAt >= 30_000
-            // 只要干活中（投递/运行），始终显示转圈/贪吃蛇指示器，绝不因静默变为空白
-            const spinning = busy
+            const busy = !plain && (phase === 'delivering' || phase === 'running')
+            // 干活中（投递/运行）却 30 秒没输出：页卡文字加粗；启动中与已完成不算；纯终端不加粗
+            const quiet = !plain && !!t.info && busy && now - t.info.lastOutputAt >= 30_000
+            // 只要干活中（投递/运行）或编排还有节点在推进，始终显示转圈/贪吃蛇指示器；纯终端绝不转圈
+            const spinning = busy || (!plain && !!t.info?.flowRunning)
             const detail = t.info
               ? `${PHASE_LABEL[phase]} · 已运行 ${runTime(t.info.startedAt)} · ${outputState(t.info.lastOutputAt)}`
               : '正在启动…'
@@ -707,12 +752,14 @@ export default function WorkbenchPage({
                 onClick={() => {
                   dismissSessionEnd(t.id, t.info?.runtime.sessionEndedAt)
                   activate(t.id)
+                  requestRailLocate(t.id)
                 }}
                 onKeyDown={(e) => {
                   if (e.key === 'Enter' || e.key === ' ') {
                     e.preventDefault()
                     dismissSessionEnd(t.id, t.info?.runtime.sessionEndedAt)
                     activate(t.id)
+                    requestRailLocate(t.id)
                   }
                 }}
                 onAuxClick={(e) => {
@@ -728,10 +775,11 @@ export default function WorkbenchPage({
                     onClick={() => {
                       dismissSessionEnd(t.id, t.info?.runtime.sessionEndedAt)
                       activate(t.id)
+                      requestRailLocate(t.id)
                       setSshUi({ approvalId: sshRequestKey(approvals[0]) })
                     }}
                   />
-                ) : spinning ? (
+                ) : !plain && spinning ? (
                   t.info?.runtime.hookTool ? (
                     <ToolIcon
                       spin
@@ -849,7 +897,14 @@ export default function WorkbenchPage({
                 ＋ 新会话
               </button>
             </div>
-            <MainsCards mains={mains} mainId={mainId} onSwitch={activate} />
+            <MainsCards
+              mains={mains}
+              mainId={mainId}
+              onSwitch={(id) => {
+                activate(id)
+                requestRailLocate(id)
+              }}
+            />
           </div>
         </div>
       )}
@@ -861,12 +916,26 @@ export default function WorkbenchPage({
         </div>
       ) : (
         <>
+        {currentFlowId && flowMode === 'flow' && mainId && (
+          <div className="wb-flow-view">
+            {/* key 跟着会话走：换任务时重建，选中态从 FlowRunner 里按会话存的记忆恢复 */}
+            <FlowRunner
+              key={mainId}
+              sessionId={mainId}
+              mainSession={main}
+              sessions={sessions}
+              onSwitchToTerminal={() => toggleFlowMode('term')}
+            />
+          </div>
+        )}
+        {/* 画布模式下卸载终端视图：终端实例留在池子里，抽屉复用同一 termId 时不会抢 DOM */}
+        {!(currentFlowId && flowMode === 'flow') && (
         <div className={`wb-body${horizontal ? ' horizontal' : ''}${pane ? ' pane' : ''}`}>
           <div className="wb-main">
             {mainId && tabDesc.get(mainId)?.sshTerminalId ? (
               <SshTerminalPane terminalId={tabDesc.get(mainId)!.sshTerminalId!} />
-            ) : mainId && main ? (
-              mainConcealed ? (
+            ) : mainId && (main || isPlainMain) ? (
+              mainConcealed && main ? (
                 <BootOverlay
                   info={main}
                   label={mainLabel}
@@ -874,7 +943,7 @@ export default function WorkbenchPage({
                   onRetryPrompt={() => window.clichilds.termRetryPrompt(mainId)}
                 />
               ) : (
-                <TerminalView termId={mainId} />
+                <TerminalView termId={mainId} workDir={activeWorkDir} />
               )
             ) : tabOrder.length === 0 && runningChildren > 0 ? (
               <div className="workbench-placeholder">
@@ -883,7 +952,11 @@ export default function WorkbenchPage({
                 <button onClick={goBack}>← 返回</button>
               </div>
             ) : (
-              <p className="hint">终端启动中…</p>
+              <div className="term-boot">
+                <span className="term-boot-spin" />
+                <span className="term-boot-title">正在启动 {mainLabel}</span>
+                <span className="term-boot-msg">终端初始化中…</span>
+              </div>
             )}
             <div className="approval-slot" ref={setApprovalContainer} />
           </div>
@@ -909,6 +982,7 @@ export default function WorkbenchPage({
             </div>
           )}
         </div>
+        )}
         {mainId ? (
           <ChangesDrawer
             session={changes}
@@ -926,6 +1000,7 @@ export default function WorkbenchPage({
           />
         ) : null}
         {mainId ? <OutputMaxDrawer session={output} /> : null}
+        <ExplorerDrawer workDir={activeWorkDir} session={explorer} />
         {/* 状态栏压在整个窗口最底部：输出栏/变更栏打开时也从它下面顶出来，不再被挤到抽屉上方。
             SSH 页卡不是 pty 会话，没有 CLI 阶段/用量可言，不渲染这条 */}
         {mainId && !tabDesc.get(mainId)?.sshTerminalId ? (
@@ -933,6 +1008,22 @@ export default function WorkbenchPage({
             info={main}
             statusExtra={
               <>
+                {currentFlowId && flowMode === 'term' && (
+                  <button
+                    type="button"
+                    className="status-flow-btn"
+                    onClick={() => toggleFlowMode('flow')}
+                    title="切换到 CLI 编排执行视图"
+                  >
+                    <svg viewBox="0 0 16 16" width="13" height="13" fill="none" stroke="currentColor" strokeWidth="1.6" strokeLinecap="round" strokeLinejoin="round">
+                      <rect x="2" y="2" width="4" height="4" rx="1" />
+                      <rect x="10" y="2" width="4" height="4" rx="1" />
+                      <rect x="6" y="10" width="4" height="4" rx="1" />
+                      <path d="M4 6v2a2 2 0 0 0 2 2h2m4-4v2a2 2 0 0 1-2 2" />
+                    </svg>
+                    <span>编排画布</span>
+                  </button>
+                )}
                 <ChildClisTrigger
                   key={mainId}
                   children={children}
@@ -952,6 +1043,7 @@ export default function WorkbenchPage({
                 />
                 <ChangesTrigger session={changes} />
                 <OutputTrigger session={output} />
+                <ExplorerTrigger session={explorer} />
                 <SshStatusTrigger workDir={activeWorkDir} />
                 <DatabaseStatusTrigger workDir={activeWorkDir} />
                 <DatabaseBadge sessionId={mainId ?? undefined} />
@@ -1243,6 +1335,12 @@ function MainsCards(props: {
           >
             <span className="wb-mcard-head">
               <span className={`status-dot ${endDot ? 'error' : m.runtime.phase}`} />
+              {m.flowRunning && (
+                <svg className="wb-tab-snake" viewBox="0 0 14 14" width="12" height="12" aria-hidden="true">
+                  <rect className="wb-tab-snake-base" x="1" y="1" width="12" height="12" rx="2" pathLength={100} />
+                  <rect className="wb-tab-snake-run" x="1" y="1" width="12" height="12" rx="2" pathLength={100} />
+                </svg>
+              )}
               <span className="wb-mcard-name">
                 <b>{dirBase(m.workDir)}</b>
                 <span className="wb-mcard-label"> · {m.profileLabel ?? m.cli}</span>
@@ -1269,7 +1367,7 @@ function MainsCards(props: {
   )
 }
 
-const CHILD_TASK_LABEL = { design: '方案校验', write: '代码编写', review: '代码检查', custom: '自定义命令' } as const
+const CHILD_TASK_LABEL = { design: '方案校验', write: '代码编写', review: '代码检查', custom: '自定义命令', team: '团队任务' } as const
 
 /**
  * 状态栏上的子 CLI 入口：图标 + 存活与历史去重总数，点击向上弹出本会话的全部子终端。

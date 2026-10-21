@@ -9,6 +9,13 @@ import type {
   CliId,
   CliStatus,
   DiscoverReq,
+  ExplorerFileContent,
+  ExplorerItem,
+  ExplorerLocateResult,
+  ExternalEditorId,
+  ExternalEditorStatus,
+  FlowControlAction,
+  FlowRunState,
   GitActResult,
   GitChangeAction,
   GitDiffResult,
@@ -18,12 +25,14 @@ import type {
   NoteKind,
   NoteRemarkLink,
   NoteStatus,
+  NoteWindowDraftPayload,
   OutputBundle,
   SessionSummary,
   TermMenuAction,
   TerminalKind,
   TranscriptReq,
   UpdateState,
+  WorkDirInitSnapshot,
   WslStatus
 } from '../shared/types'
 
@@ -81,8 +90,12 @@ const api: ClichildsApi = {
   cliNodeInstall: (req) => ipcRenderer.invoke(CH.cliNodeInstall, req),
   notesReorder: (req) => ipcRenderer.invoke(CH.notesReorder, req),
   cliModelTest: (req: { cli: CliId; model: string }) => ipcRenderer.invoke(CH.cliModelTest, req),
+  cliDetectModels: (cli: CliId) => ipcRenderer.invoke(CH.cliDetectModels, cli),
   dirPick: (opts?: { create?: boolean }) => ipcRenderer.invoke(CH.dirPick, opts),
   dirOpen: (dir: string) => ipcRenderer.invoke(CH.dirOpen, dir),
+  editorsDetect: (): Promise<ExternalEditorStatus[]> => ipcRenderer.invoke(CH.editorsDetect),
+  editorOpen: (payload: { editor: ExternalEditorId; dir: string }): Promise<void> =>
+    ipcRenderer.invoke(CH.editorOpen, payload),
   dirTimes: (dirs: string[]) => ipcRenderer.invoke(CH.dirTimes, { dirs }),
   pasteFiles: (): Promise<string[]> => ipcRenderer.invoke(CH.pasteFiles),
   bridgeInfo: () => ipcRenderer.invoke(CH.bridgeInfo),
@@ -91,9 +104,13 @@ const api: ClichildsApi = {
     workDir: string
     profileId: string
     resumeSessionId?: string
+    flowId?: string
+    teamId?: string
     initialPrompt?: string
+    flowTask?: string
     noteIds?: string[]
     allowCrossDirNotes?: boolean
+    isMemorySummary?: boolean
   }) => ipcRenderer.invoke(CH.sessionStart, payload),
   sessionList: () => ipcRenderer.invoke(CH.sessionList),
   historyList: () => ipcRenderer.invoke(CH.historyList),
@@ -101,6 +118,14 @@ const api: ClichildsApi = {
   sessionRename: (payload: { sessionId: string; name: string }) => ipcRenderer.invoke(CH.sessionRename, payload),
   sessionDiscover: (req: DiscoverReq) => ipcRenderer.invoke(CH.sessionDiscover, req),
   transcriptRead: (req: TranscriptReq) => ipcRenderer.invoke(CH.transcriptRead, req),
+  flowRunGet: (payload: { sessionId?: string; workDir?: string; workspaceSessionId?: string }) =>
+    ipcRenderer.invoke(CH.flowRunGet, payload),
+  flowControl: (payload: { sessionId: string; action: FlowControlAction }) => ipcRenderer.invoke(CH.flowControl, payload),
+  flowUpdateNode: (payload: { sessionId: string; nodeId: string; profileIds: string[] }) =>
+    ipcRenderer.invoke(CH.flowUpdateNode, payload),
+  flowOpenOutput: (payload: { sessionId?: string; path: string; workDir?: string; workspaceSessionId?: string }) =>
+    ipcRenderer.invoke(CH.flowOpenOutput, payload),
+  onFlowRunChanged: (cb) => subscribe<FlowRunState>(CH.flowRunChanged, cb),
   termWrite: (id: string, data: string) => ipcRenderer.send(CH.termWrite, { id, data }),
   termResize: (id: string, cols: number, rows: number) =>
     ipcRenderer.send(CH.termResize, { id, cols, rows }),
@@ -110,6 +135,7 @@ const api: ClichildsApi = {
   termRetryPrompt: (id: string) => ipcRenderer.send(CH.termRetryPrompt, { id }),
   termAttach: (id: string) => ipcRenderer.invoke(CH.termAttach, id),
   termDetach: (id: string) => ipcRenderer.send(CH.termDetach, { id }),
+  termPreview: (ids: string[]) => ipcRenderer.invoke(CH.termPreview, ids),
   onSessionsChanged: (cb) => subscribe<SessionSummary[]>(CH.sessionsChanged, cb),
   onCliStatusChanged: (cb) => subscribe<CliStatus[]>(CH.cliStatusChanged, cb),
   onSessionFocus: (cb) => subscribe<{ sessionId: string; workDir: string; cli: CliId; profileId: string }>(CH.sessionFocus, cb),
@@ -134,9 +160,9 @@ const api: ClichildsApi = {
   onNotesChanged: (cb) => subscribe<Note[]>(CH.notesChanged, cb),
   notesSelection: (payload) => ipcRenderer.send(CH.notesSelection, payload),
   onNotesCaptureState: (cb) => subscribe<boolean>(CH.notesCaptureState, cb),
-  onNoteWindowDraft: (cb) => subscribe<{ text: string }>(CH.noteWindowDraft, cb),
+  onNoteWindowDraft: (cb) => subscribe<NoteWindowDraftPayload>(CH.noteWindowDraft, cb),
   openNoteWindow: (payload) => ipcRenderer.invoke(CH.noteWindowOpen, payload),
-  takeNoteDraft: (): Promise<{ text: string }> => ipcRenderer.invoke(CH.noteDraftTake),
+  takeNoteDraft: (): Promise<NoteWindowDraftPayload> => ipcRenderer.invoke(CH.noteDraftTake),
   noteWindowPin: (payload: { pinned: boolean }): Promise<boolean> => ipcRenderer.invoke(CH.noteWindowPin, payload),
   notesAsset: (payload: { noteId: string }): Promise<NoteAssetResult> =>
     ipcRenderer.invoke(CH.notesAsset, payload),
@@ -146,8 +172,18 @@ const api: ClichildsApi = {
     ipcRenderer.invoke(CH.notesOpenFile, payload),
   notesCleanupAssets: (payload: { dryRun: boolean }): Promise<{ removed: number; bytes: number }> =>
     ipcRenderer.invoke(CH.notesCleanupAssets, payload),
+  notesExportTempFile: (payload: { title?: string; content: string }): Promise<{ path: string }> =>
+    ipcRenderer.invoke(CH.notesExportTempFile, payload),
   pathResolve: (payload: { workDir: string; path: string }): Promise<string> =>
     ipcRenderer.invoke(CH.pathResolve, payload),
+  fsListDir: (payload: { workDir: string; dirPath?: string }): Promise<ExplorerItem[]> =>
+    ipcRenderer.invoke(CH.fsListDir, payload),
+  fsReadFile: (payload: { workDir: string; relativePath: string }): Promise<ExplorerFileContent> =>
+    ipcRenderer.invoke(CH.fsReadFile, payload),
+  fsLocateFile: (payload: { workDir: string; target: string }): Promise<ExplorerLocateResult> =>
+    ipcRenderer.invoke(CH.fsLocateFile, payload),
+  fsReveal: (payload: { workDir: string; relativePath: string }): Promise<void> =>
+    ipcRenderer.invoke(CH.fsReveal, payload),
   // 拖入文件取本地路径：这是渲染进程能力（不是 IPC），且必须在 preload 里调 ——
   // 渲染层 contextIsolation 下拿不到 webUtils。非本地文件（网页拖来的）返回空串。
   getPathForFile: (file: File): string => {
@@ -171,6 +207,10 @@ const api: ClichildsApi = {
   updateDismiss: (version: string): Promise<void> => ipcRenderer.invoke(CH.updateDismiss, version),
   onUpdateChanged: (cb) => subscribe<UpdateState>(CH.updateChanged, cb),
   gitBranch: (workDir: string) => ipcRenderer.invoke(CH.gitBranch, workDir),
+  workDirInitGet: (): Promise<WorkDirInitSnapshot> => ipcRenderer.invoke(CH.workDirInitGet),
+  workDirInitRefresh: (dirs: string[]): Promise<WorkDirInitSnapshot> =>
+    ipcRenderer.invoke(CH.workDirInitRefresh, dirs),
+  onWorkDirInitChanged: (cb) => subscribe<WorkDirInitSnapshot>(CH.workDirInitChanged, cb),
   gitChangesList: (workDir: string): Promise<ChangeFile[]> => ipcRenderer.invoke(CH.gitChangesList, workDir),
   gitDiff: (req: { workDir: string; path: string; origPath?: string }): Promise<GitDiffResult> =>
     ipcRenderer.invoke(CH.gitDiff, req),
@@ -194,7 +234,19 @@ const api: ClichildsApi = {
   onWindowMaximizedChange: (cb) => subscribe<boolean>(CH.windowMaximizedChange, cb),
   computerScreenshot: (options) => ipcRenderer.invoke(CH.computerScreenshot, options),
   computerResetEmergency: () => ipcRenderer.invoke(CH.computerResetEmergency),
-  computerGetEmergency: () => ipcRenderer.invoke(CH.computerGetEmergency)
+  computerGetEmergency: () => ipcRenderer.invoke(CH.computerGetEmergency),
+  memoryGetOverview: (workDir?: string) => ipcRenderer.invoke(CH.memoryGetOverview, { workDir }),
+  memoryGetGlobalPendingCount: () => ipcRenderer.invoke(CH.memoryGetGlobalPendingCount),
+  memoryGetDirPendingCount: (workDir: string) => ipcRenderer.invoke(CH.memoryGetDirPendingCount, { workDir }),
+  memorySetSessionStatus: (req) => ipcRenderer.invoke(CH.memorySetSessionStatus, req),
+  memoryRenameSession: (req) => ipcRenderer.invoke(CH.memoryRenameSession, req),
+  memorySavePitfalls: (req) => ipcRenderer.invoke(CH.memorySavePitfalls, req),
+  memoryAddPitfallRule: (req) => ipcRenderer.invoke(CH.memoryAddPitfallRule, req),
+  memorySaveUserProfile: (req) => ipcRenderer.invoke(CH.memorySaveUserProfile, req),
+  memoryResolveCandidate: (req) => ipcRenderer.invoke(CH.memoryResolveCandidate, req),
+  memoryIndexStatus: (workDir) => ipcRenderer.invoke(CH.memoryIndexStatus, workDir),
+  memoryRebuildIndex: (workDir) => ipcRenderer.invoke(CH.memoryRebuildIndex, workDir),
+  memorySearchTest: (req) => ipcRenderer.invoke(CH.memorySearchTest, req)
 }
 
 contextBridge.exposeInMainWorld('clichilds', api)

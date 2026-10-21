@@ -1,10 +1,13 @@
-import { useCallback, useEffect, useRef, useState } from 'react'
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import { DEFAULT_NOTES_DIR } from '@shared/types'
 import type { Note } from '@shared/types'
+import { validateFlow } from '@shared/flow'
+import { validateTeam } from '@shared/team'
 import { applyTheme, useSettings } from '../store'
 import { toast } from '../components/ToastHost'
 import { ProfileChoiceGrid } from '../components/ProfileChoiceGrid'
-import { buildNotesPrompt, sameDir } from '../notes'
+import { IconCopyPath } from '../components/NoteItem'
+import { buildNotesPrompt, noteTaskName, sameDir, sortWorkDirs } from '../notes'
 
 /** 便签窗口里的草稿：noteId 为空 = 还没落盘，Ctrl+S 时新建 */
 interface Draft {
@@ -56,12 +59,34 @@ function errorText(error: unknown): string {
  */
 function SendPanel(props: { note: Note; dirs: string[]; onClose: () => void }): JSX.Element {
   const { cfg, clis } = useSettings()
-  const workDirs = props.dirs.filter((dir) => dir.trim() && !sameDir(dir, DEFAULT_NOTES_DIR))
+  const workDirs = sortWorkDirs(props.dirs.filter((dir) => dir.trim() && !sameDir(dir, DEFAULT_NOTES_DIR)))
   const [workDir, setWorkDir] = useState(() =>
     workDirs.find((dir) => sameDir(dir, props.note.workDir)) ?? workDirs[0] ?? '')
   const [profileId, setProfileId] = useState('')
+  const [pickFlowId, setPickFlowId] = useState('')
+  const [pickTeamId, setPickTeamId] = useState('')
   const [busy, setBusy] = useState(false)
   const [err, setErr] = useState('')
+
+  const flows = useMemo(() => cfg?.flows ?? [], [cfg])
+  const teams = useMemo(() => cfg?.teams ?? [], [cfg])
+  const flowValidation = useMemo(() => {
+    const cliIds = cfg?.cliConfigs.map((item) => item.id) ?? []
+    return new Map(flows.map((flow) => [flow.id, validateFlow(flow, { cliIds })]))
+  }, [flows, cfg?.cliConfigs])
+  const teamValidation = useMemo(() => {
+    const profileIds = cfg?.cliConfigs.map((item) => item.id) ?? []
+    return new Map(teams.map((team) => [team.id, validateTeam(team, { profileIds })]))
+  }, [teams, cfg?.cliConfigs])
+  const selectedFlow = flows.find((flow) => flow.id === pickFlowId)
+  const selectedFlowErrors = selectedFlow ? flowValidation.get(selectedFlow.id) ?? [] : []
+  const isFlowActive = Boolean(selectedFlow && selectedFlowErrors.length === 0)
+  const selectedTeam = teams.find((team) => team.id === pickTeamId)
+  const selectedTeamErrors = selectedTeam ? teamValidation.get(selectedTeam.id) ?? [] : []
+  const isTeamActive = Boolean(selectedTeam && selectedTeamErrors.length === 0)
+  // 团队模式锁定主 CLI；普通会话与编排会话都用这里选中的档案
+  const effectiveProfileId =
+    isTeamActive && selectedTeam?.mainProfileId ? selectedTeam.mainProfileId : profileId
 
   // 配置与检测结果都是异步来的：两边都到齐（或确实没有）才定默认档案
   useEffect(() => {
@@ -70,7 +95,7 @@ function SendPanel(props: { note: Note; dirs: string[]; onClose: () => void }): 
     setProfileId(available.find((profile) => profile.id === cfg.launch.mainCliId)?.id ?? available[0]?.id ?? '')
   }, [cfg, clis, profileId])
 
-  const profile = cfg?.cliConfigs.find((item) => item.id === profileId)
+  const profile = cfg?.cliConfigs.find((item) => item.id === effectiveProfileId)
   const installed = !!profile && !!clis.find((cli) => cli.id === profile.cli)?.installed
   const ready = !!workDir.trim() && !!profile && installed && !busy
 
@@ -85,7 +110,15 @@ function SendPanel(props: { note: Note; dirs: string[]; onClose: () => void }): 
       const { text } = buildNotesPrompt([props.note], true)
       // 便签归属不在执行目录下时不能带 noteIds：主进程按归属校验，跨目录只放行主窗口发起的请求
       const noteIds = sameDir(props.note.workDir, workDir) ? [props.note.id] : undefined
-      await window.clichilds.sessionStart({ workDir, profileId: profile.id, initialPrompt: text, noteIds })
+      await window.clichilds.sessionStart({
+        workDir,
+        profileId: profile.id,
+        initialPrompt: text,
+        flowTask: isFlowActive ? noteTaskName(props.note) : undefined,
+        noteIds,
+        flowId: isFlowActive ? selectedFlow?.id : undefined,
+        teamId: isTeamActive ? selectedTeam?.id : undefined
+      })
       toast('已发送到 CLI，请到主窗口查看终端')
       props.onClose()
     } catch (error) {
@@ -105,6 +138,72 @@ function SendPanel(props: { note: Note; dirs: string[]; onClose: () => void }): 
       <div className="picker-body">
         <section className="section">
           <div className="section-head">
+            <h2>编排方式</h2>
+            <span className="hint">
+              {isTeamActive
+                ? `已启用 CLI 团队「${selectedTeam!.name}」`
+                : isFlowActive
+                  ? `已启用「${selectedFlow!.name}」，主 CLI 在下方选择`
+                  : '默认普通会话；也可直接按已保存的编排或 CLI 团队执行'}
+            </span>
+          </div>
+          <div className="launch-switch-group">
+            <button
+              type="button"
+              className={`launch-switch-pill ${!isFlowActive && !isTeamActive ? 'on' : ''}`}
+              disabled={busy}
+              onClick={() => {
+                setPickFlowId('')
+                setPickTeamId('')
+              }}
+            >
+              <b>普通会话</b>
+              <small>自由对话与分发</small>
+            </button>
+            {flows.map((flow) => {
+              const errors = flowValidation.get(flow.id) ?? []
+              const hasErr = errors.length > 0
+              return (
+                <button
+                  key={flow.id}
+                  type="button"
+                  className={`launch-switch-pill ${pickFlowId === flow.id && !hasErr ? 'on' : ''} ${hasErr ? 'missing' : ''}`}
+                  disabled={busy || hasErr}
+                  title={hasErr ? `不可用：${errors[0]}` : `启用编排「${flow.name}」`}
+                  onClick={() => {
+                    setPickTeamId('')
+                    setPickFlowId(flow.id)
+                  }}
+                >
+                  <b>{flow.name}</b>
+                  <small>{hasErr ? '校验未通过' : '自动编排'}</small>
+                </button>
+              )
+            })}
+            {teams.map((team) => {
+              const errors = teamValidation.get(team.id) ?? []
+              const hasErr = errors.length > 0
+              return (
+                <button
+                  key={team.id}
+                  type="button"
+                  className={`launch-switch-pill ${pickTeamId === team.id && !hasErr ? 'on' : ''} ${hasErr ? 'missing' : ''}`}
+                  disabled={busy || hasErr}
+                  title={hasErr ? `不可用：${errors[0]}` : `启用 CLI 团队「${team.name}」`}
+                  onClick={() => {
+                    setPickFlowId('')
+                    setPickTeamId(team.id)
+                  }}
+                >
+                  <b>{team.name}</b>
+                  <small>{hasErr ? '校验未通过' : 'CLI 团队'}</small>
+                </button>
+              )
+            })}
+          </div>
+        </section>
+        <section className="section">
+          <div className="section-head">
             <h2>工作目录</h2>
             <span className="hint">主终端在该目录运行</span>
           </div>
@@ -119,10 +218,16 @@ function SendPanel(props: { note: Note; dirs: string[]; onClose: () => void }): 
         <section className="section">
           <div className="section-head">
             <h2>主 CLI</h2>
-            <span className="hint">只选一个</span>
+            <span className="hint">
+              {isTeamActive ? '已按团队锁定' : isFlowActive ? '编排会话的主 CLI 由这里选择（负责总结与归档）' : '只选一个'}
+            </span>
           </div>
           {cfg ? <ProfileChoiceGrid profiles={cfg.cliConfigs} clis={clis}
-            selectedIds={profileId ? [profileId] : []} onChange={(ids) => setProfileId(ids[0] ?? '')} /> :
+            selectedIds={effectiveProfileId ? [effectiveProfileId] : []}
+            onChange={(ids) => {
+              if (isTeamActive) return
+              setProfileId(ids[0] ?? '')
+            }} /> :
             <div className="empty">正在读取 CLI 配置…</div>}
         </section>
         {props.note.workDir && !sameDir(props.note.workDir, workDir) && workDir &&
@@ -159,7 +264,8 @@ export default function NoteEditorPage(): JSX.Element {
     void window.clichilds.configGet()
       .then((cfg) => {
         applyTheme(cfg.theme)
-        const list = cfg.workDirs.filter((dir) => dir.trim())
+        setPinned(cfg.notes.windowPinned === true)
+        const list = sortWorkDirs(cfg.workDirs.filter((dir) => dir.trim()))
         setDirs(list)
         // 上次选的目录可能已经被删掉了：不在清单里就回到默认便签，不然下拉会选到空值
         const saved = readNoteDir()
@@ -171,16 +277,60 @@ export default function NoteEditorPage(): JSX.Element {
       .catch(() => undefined)
     // 主进程在页面就绪前攒着的正文：这里取走，取不到就是手动开的空窗口
     void window.clichilds.takeNoteDraft()
-      .then(({ text }) => {
-        if (!text) return
-        setDraft({ title: titleOf(text), content: text, workDir: readNoteDir(), noteId: null, saved: null })
+      .then(async (payload) => {
+        if (!payload || (!payload.text && !payload.workDir && !payload.noteId && !payload.title)) return
+        const targetDir = payload.workDir || readNoteDir()
+        let savedNote: Note | null = null
+        if (payload.noteId) {
+          try {
+            const list = await window.clichilds.notesList()
+            savedNote = list.find((n) => n.id === payload.noteId) ?? null
+          } catch {
+            savedNote = null
+          }
+        }
+        setDraft({
+          title: payload.title ?? (savedNote ? savedNote.title : titleOf(payload.text || '')),
+          content: payload.text ?? (savedNote ? savedNote.content : ''),
+          workDir: savedNote ? savedNote.workDir : targetDir,
+          noteId: payload.noteId ?? null,
+          saved: savedNote
+        })
       })
       .catch(() => undefined)
-    // 窗口已经开着时又收集到新的正文：接到现有草稿末尾，标题不动
-    const off = window.clichilds.onNoteWindowDraft(({ text }) => {
-      setDraft((current) => current
-        ? { ...current, content: current.content ? `${current.content}\n${text}` : text }
-        : { title: titleOf(text), content: text, workDir: readNoteDir(), noteId: null, saved: null })
+    // 窗口已经开着时又推过来新的草稿或打开新的便签
+    const off = window.clichilds.onNoteWindowDraft(async (payload) => {
+      if (payload.noteId) {
+        let savedNote: Note | null = null
+        try {
+          const list = await window.clichilds.notesList()
+          savedNote = list.find((n) => n.id === payload.noteId) ?? null
+        } catch {
+          savedNote = null
+        }
+        setDraft({
+          title: payload.title ?? (savedNote ? savedNote.title : titleOf(payload.text || '')),
+          content: payload.text ?? (savedNote ? savedNote.content : ''),
+          workDir: savedNote ? savedNote.workDir : (payload.workDir || readNoteDir()),
+          noteId: payload.noteId,
+          saved: savedNote
+        })
+        return
+      }
+      setDraft((current) => {
+        if (!current) {
+          return {
+            title: payload.title ?? titleOf(payload.text || ''),
+            content: payload.text || '',
+            workDir: payload.workDir || readNoteDir(),
+            noteId: null,
+            saved: null
+          }
+        }
+        const nextContent = payload.text ? (current.content ? `${current.content}\n${payload.text}` : payload.text) : current.content
+        const nextDir = !current.noteId && payload.workDir ? payload.workDir : current.workDir
+        return { ...current, content: nextContent, workDir: nextDir }
+      })
     })
     // 打开窗口就落在正文上：多数时候是直接往里贴内容或接着上一条写
     body.current?.focus()
@@ -197,9 +347,20 @@ export default function NoteEditorPage(): JSX.Element {
     }
     setSaving(true)
     try {
-      if (current.noteId && current.saved) {
+      if (current.noteId) {
         await window.clichilds.notesUpdate({ id: current.noteId, title: current.title, content: current.content })
-        const saved = { ...current.saved, title: current.title, content: current.content }
+        const saved: Note = current.saved
+          ? { ...current.saved, title: current.title, content: current.content, updatedAt: Date.now() }
+          : {
+              id: current.noteId,
+              title: current.title,
+              content: current.content,
+              workDir: current.workDir,
+              kind: 'text',
+              status: 'todo',
+              createdAt: Date.now(),
+              updatedAt: Date.now()
+            }
         setDraft({ ...current, saved })
         toast('已更新便签')
         return saved
@@ -233,6 +394,25 @@ export default function NoteEditorPage(): JSX.Element {
     if (note) setSend(note)
   }, [save, saving])
 
+  /** 复制文件地址：将便签导出临时 Markdown 文件并复制其绝对路径 */
+  const copyFilePath = useCallback(async (): Promise<void> => {
+    const current = latest.current
+    if (!current?.content?.trim() && !current?.title?.trim()) {
+      toast('标题和正文都空着，无法复制文件地址')
+      return
+    }
+    try {
+      const { path } = await window.clichilds.notesExportTempFile({
+        title: current.title,
+        content: current.content
+      })
+      await navigator.clipboard.writeText(path)
+      toast('已复制文件地址')
+    } catch {
+      toast('复制文件地址失败')
+    }
+  }, [])
+
   /** 固定在前台：开关状态由主进程记住，窗口关了再开还在 */
   const togglePin = (next: boolean): void => {
     setPinned(next)
@@ -243,6 +423,58 @@ export default function NoteEditorPage(): JSX.Element {
         toast('设置「固定在前台」失败')
       })
   }
+
+  /** 插入或追加图片路径到正文，前后以空格分隔 */
+  const insertImagePath = useCallback((imagePath: string) => {
+    const el = body.current
+    if (el && document.activeElement === el) {
+      const start = el.selectionStart ?? el.value.length
+      const end = el.selectionEnd ?? el.value.length
+      const val = el.value
+      const before = val.slice(0, start)
+      const after = val.slice(end)
+      const leadSpace = before.length > 0 && !/[\s\n]$/.test(before) ? ' ' : ''
+      const trailSpace = after.length > 0 && !/^[\s\n]/.test(after) ? ' ' : ''
+      const insert = `${leadSpace}${imagePath}${trailSpace}`
+      const nextContent = `${before}${insert}${after}`
+      setDraft((cur) => {
+        const base = cur ?? { title: '', content: '', workDir: readNoteDir(), noteId: null, saved: null }
+        const nextTitle = base.title.trim() ? base.title : '截图'
+        return { ...base, title: nextTitle, content: nextContent }
+      })
+      const newPos = start + insert.length
+      requestAnimationFrame(() => {
+        el.focus()
+        el.setSelectionRange(newPos, newPos)
+      })
+    } else {
+      setDraft((cur) => {
+        const base = cur ?? { title: '', content: '', workDir: readNoteDir(), noteId: null, saved: null }
+        const prev = base.content.trim()
+        const nextContent = prev ? `${prev}\n${imagePath}` : imagePath
+        const nextTitle = base.title.trim() ? base.title : '截图'
+        return { ...base, title: nextTitle, content: nextContent }
+      })
+      requestAnimationFrame(() => {
+        body.current?.focus()
+      })
+    }
+    toast('已保存截图并粘贴路径')
+  }, [])
+
+  /** 监听粘贴事件：若剪贴板内有图片，优先自动存盘并把绝对路径填入正文框 */
+  useEffect(() => {
+    const onPaste = (event: ClipboardEvent): void => {
+      void window.clichilds.notesSaveImage().then((imagePath) => {
+        if (!imagePath) return
+        event.preventDefault()
+        event.stopPropagation()
+        insertImagePath(imagePath)
+      }).catch(() => undefined)
+    }
+    window.addEventListener('paste', onPaste)
+    return () => window.removeEventListener('paste', onPaste)
+  }, [insertImagePath])
 
   // Ctrl+S 保存但不关窗口：整页监听，焦点在标题或正文里都认
   useEffect(() => {
@@ -299,6 +531,16 @@ export default function NoteEditorPage(): JSX.Element {
       <div className="note-window-foot">
         <span className="hint">Ctrl+S 保存（不关窗口） · 关掉窗口丢弃没保存的改动</span>
         <span className="spacer" />
+        <button
+          type="button"
+          className="note-act-btn"
+          disabled={saving}
+          onClick={() => void copyFilePath()}
+          title="复制文件地址"
+          aria-label="复制文件地址"
+        >
+          <IconCopyPath />
+        </button>
         <button type="button" disabled={saving} aria-busy={saving} onClick={() => void save()}>
           {saving ? '保存中…' : '保存'}
         </button>

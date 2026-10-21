@@ -74,10 +74,21 @@ export const codexAdapter: CliAdapter = {
    */
   hookConfig: (home) => ({ path: join(home, '.codex', 'hooks.json'), style: 'hooks-json' }),
   hookFeature: (home) => ({ path: join(home, '.codex', 'config.toml'), section: 'features', key: 'codex_hooks' }),
-  // codex 没有 permission_prompt / idle_prompt 通知事件，只有 SessionStart/UserPromptSubmit/Stop/Pre/PostToolUse
+  // codex 没有 permission_prompt / idle_prompt 通知事件，只有 SessionStart/UserPromptSubmit/Stop/Pre/PostToolUse/PermissionRequest
   hookNotification: false,
-  // PreToolUse 目前只实现了 deny：allow 属于「解析但不支持」，回了也不生效，故只上报不裁决
-  hookSupportsDecision: false,
+  // PermissionRequest 钩子支持 allow 自动同意裁决；PreToolUse 保持仅上报不裁决
+  hookSupportsDecision: true,
+  hookDecisionFormat: 'codex',
+  hookEventMap: {
+    SessionStart: { cliEvent: 'SessionStart' },
+    SessionEnd: { cliEvent: 'SessionEnd' },
+    UserPromptSubmit: { cliEvent: 'UserPromptSubmit' },
+    Stop: { cliEvent: 'Stop' },
+    PostInvocation: { cliEvent: 'PostInvocation' },
+    PreToolUse: { cliEvent: 'PreToolUse' },
+    PostToolUse: { cliEvent: 'PostToolUse' },
+    PermissionRequest: { cliEvent: 'PermissionRequest' }
+  },
   // exec 是非交互入口；工作目录可能在非 git 仓库下（测试跑在临时目录），要跳过仓库检查
   testArgs: (bin, model) => [
     bin,

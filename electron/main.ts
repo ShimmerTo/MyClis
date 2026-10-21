@@ -4,6 +4,7 @@ import { expandCodebuddyPortPool } from './cli/portpool'
 import { getTerminalManager, getUpdateManager, registerIpc } from './ipc'
 import { registerNotesScheme } from './notes/assets'
 import { registerOutputsScheme } from './outputs/protocol'
+import { registerExplorerScheme } from './explorer'
 import { loadConfig } from './config/store'
 import { dataDirectoryErrorMessage, initializeDataDirectory } from './config/dataDirectory'
 import { CH, type ThemeKind } from '../shared/types'
@@ -13,6 +14,8 @@ Menu.setApplicationMenu(null)
 registerNotesScheme()
 // 产出视频的播放地址（clichilds-output://）同样是特权 scheme
 registerOutputsScheme()
+// 资源管理器媒体预览协议（clichilds-preview://）登记为特权 scheme
+registerExplorerScheme()
 // Windows 系统通知需要 AUMID 与安装包 appId 对齐，否则 toast 不显示或归到 electron
 app.setAppUserModelId('com.myclis.app')
 

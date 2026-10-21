@@ -6,6 +6,7 @@ import { buildSkillFiles } from './templates'
 import { SSH_SKILL } from './sshSkill'
 import { DATABASE_SKILL } from './databaseSkill'
 import { DESKTOP_SKILL } from './desktopSkill'
+import { MEMORY_SKILL } from './memorySkill'
 
 /**
  * 由当前配置渲染全部 skills 文件。
@@ -49,6 +50,9 @@ export function generateSkillFiles(
   // SSH / Database 的说明始终注入：这两个能力没有开关，主 CLI 一律可用
   const files = buildSkillFiles(ctx)
   files.push(SSH_SKILL, DATABASE_SKILL, DESKTOP_SKILL)
+  if (cfg.memory?.enabled) {
+    files.push(MEMORY_SKILL)
+  }
   const names = new Set<string>()
   for (const file of files) {
     const name = file.name.toLowerCase()

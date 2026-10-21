@@ -50,6 +50,7 @@ export type ManagedHookEvent =
   | 'PreToolUse'
   | 'PostToolUse'
   | 'Notification'
+  | 'PermissionRequest'
 
 /** 一个应用事件在本 CLI 里落在哪个事件、什么形态 */
 export interface HookBinding {
@@ -161,13 +162,16 @@ export interface CliAdapter {
   hookNotification?: boolean
   /**
    * hook 的裁决响应这个 CLI 认不认。
-   * hookSpecificOutput = Claude 系那套 `hookSpecificOutput.permissionDecision`（codebuddy / qoder）；
-   * plain = 顶层就是 `decision` 字段（agy）。
+   * hookSpecificOutput = Claude 系那套 `hookSpecificOutput.permissionDecision`（qoder）；
+   * plain = 顶层就是 `decision` 字段（agy）；
+   * codebuddy = PreToolUse 用 `hookSpecificOutput.permissionDecision`，PermissionRequest 用
+   * `hookSpecificOutput.decision.behavior` —— REPL 这类「工具里再调工具」的内层高危审批只走 PermissionRequest，
+   * 少挂一边就会出现「开了自动同意，遇到 rm -rf 仍然弹确认」。
    * codex 的 PreToolUse 只实现了 deny（allow 属「解析但不支持」），pi 的 tool_call 只能 block ——
    * 这两家挂 PreToolUse 只用来上报，不回裁决。
    */
   hookSupportsDecision?: boolean
-  hookDecisionFormat?: 'hookSpecificOutput' | 'plain'
+  hookDecisionFormat?: 'hookSpecificOutput' | 'plain' | 'codex' | 'codebuddy'
   /**
    * 本机哪几个工具是「停下来问用户选哪个」（AskUserQuestion 这类）。
    * 它不弹权限框、不上报 notification，CLI 只是停在选项上等你点；

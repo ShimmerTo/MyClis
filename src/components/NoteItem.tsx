@@ -93,6 +93,23 @@ function IconCopy(): JSX.Element {
   )
 }
 
+/** 复制文件地址：带折角的文件图示 + 内部线条 */
+export function IconCopyPath(): JSX.Element {
+  return (
+    <svg viewBox="0 0 16 16" width="13" height="13" aria-hidden="true" focusable="false">
+      <path
+        d="M3.5 2.5h6l3.5 3.5v7.5a1 1 0 0 1-1 1h-8.5a1 1 0 0 1-1-1v-10a1 1 0 0 1 1-1z"
+        fill="none"
+        stroke="currentColor"
+        strokeWidth="1.2"
+        strokeLinejoin="round"
+      />
+      <path d="M9.5 2.5v3.5h3.5" fill="none" stroke="currentColor" strokeWidth="1.2" strokeLinejoin="round" />
+      <path d="M5.5 8h5M5.5 11h3" fill="none" stroke="currentColor" strokeWidth="1.2" strokeLinecap="round" />
+    </svg>
+  )
+}
+
 /** 以独立窗口打开：小方框 + 指出去的箭头 */
 function IconPopout(): JSX.Element {
   return (
@@ -245,21 +262,82 @@ export function NoteItem({ note, leading, trailing, onSave, onRemove, onExecute,
       .catch(() => toast('复制失败'))
   }
 
+  const copyFilePath = async (): Promise<void> => {
+    try {
+      if (note.kind === 'file' && note.content) {
+        await navigator.clipboard.writeText(note.content)
+        toast('已复制文件地址')
+        return
+      }
+      const { path } = await window.clichilds.notesExportTempFile({
+        title: noteTitle(note),
+        content: note.content
+      })
+      await navigator.clipboard.writeText(path)
+      toast('已复制文件地址')
+    } catch {
+      toast('复制文件地址失败')
+    }
+  }
+
   return (
     <div
       className={`note-item ${editing ? 'editing' : ''} ${open || editing ? 'open' : ''} status-${note.status}`}
     >
       <div className="note-head">
         {leading}
-        <button
-          type="button"
-          className="note-toggle"
-          title={open ? '收起正文' : '展开正文'}
-          onClick={() => setOpen((v) => !v)}
-        >
-          <span className="note-caret">{open ? '▾' : '▸'}</span>
-          <span className="note-title">{noteTitle(note)}</span>
-        </button>
+        {editing ? (
+          <div className="note-title-edit-wrap">
+            <span
+              className="note-caret"
+              role="button"
+              tabIndex={0}
+              title={open ? '收起正文' : '展开正文'}
+              onClick={(e) => {
+                e.stopPropagation()
+                setOpen((v) => !v)
+              }}
+              onKeyDown={(e) => {
+                if (e.key === 'Enter' || e.key === ' ') {
+                  e.preventDefault()
+                  setOpen((v) => !v)
+                }
+              }}
+            >
+              {open ? '▾' : '▸'}
+            </span>
+            <input
+              className="note-input note-title-input"
+              ref={titleRef}
+              disabled={busy}
+              value={title}
+              placeholder="标题"
+              onClick={(e) => e.stopPropagation()}
+              onChange={(e) => setTitle(e.target.value)}
+              onKeyDown={(e) => {
+                if (e.key === 'Enter') {
+                  e.preventDefault()
+                  e.stopPropagation()
+                  void save()
+                } else if (e.key === 'Escape') {
+                  e.preventDefault()
+                  e.stopPropagation()
+                  cancel()
+                }
+              }}
+            />
+          </div>
+        ) : (
+          <button
+            type="button"
+            className="note-toggle"
+            title={open ? '收起正文' : '展开正文'}
+            onClick={() => setOpen((v) => !v)}
+          >
+            <span className="note-caret">{open ? '▾' : '▸'}</span>
+            <span className="note-title">{noteTitle(note)}</span>
+          </button>
+        )}
         <span className={`note-kind ${note.kind}`}>{noteKindLabel(note.kind)}</span>
         <select
           className={`note-status ${note.status}`}
@@ -302,13 +380,20 @@ export function NoteItem({ note, leading, trailing, onSave, onRemove, onExecute,
               <button type="button" className="note-act" onClick={copyContent} title="复制这条便签的内容">
                 <IconCopy />
               </button>
+              <button type="button" className="note-act" onClick={() => void copyFilePath()} title="复制文件地址">
+                <IconCopyPath />
+              </button>
               <button
                 type="button"
                 className="note-act"
                 onClick={() => {
-                  // 独立便签窗口只吃正文：带过去当草稿，保存就是一条新便签
-                  void window.clichilds.openNoteWindow({ text: note.content })
-                    .catch((error: unknown) => toast(ipcErrorText(error)))
+                  // 以独立窗口打开已有便签：传入完整便签身份，独立窗口保存时原地更新原便签
+                  void window.clichilds.openNoteWindow({
+                    noteId: note.id,
+                    title: note.title,
+                    text: note.content,
+                    workDir: note.workDir
+                  }).catch((error: unknown) => toast(ipcErrorText(error)))
                 }}
                 title="以独立窗口打开这条便签的内容"
               >
@@ -340,21 +425,45 @@ export function NoteItem({ note, leading, trailing, onSave, onRemove, onExecute,
       </div>
 
       {editing ? (
-        <div className="note-edit" onKeyDown={(event) => {
-          if (event.ctrlKey && !event.altKey && event.key.toLowerCase() === 's') {
-            event.preventDefault()
-            event.stopPropagation()
-            if (!event.nativeEvent.isComposing) void save()
-          }
-        }}>
-          <input
-            className="note-input"
-            ref={titleRef}
-            disabled={busy}
-            value={title}
-            placeholder="标题"
-            onChange={(e) => setTitle(e.target.value)}
-          />
+        <div className="note-edit"
+          onPaste={(event) => {
+            void window.clichilds.notesSaveImage().then((imagePath) => {
+              if (!imagePath) return
+              event.preventDefault()
+              event.stopPropagation()
+              const el = bodyRef.current
+              if (el && document.activeElement === el) {
+                const start = el.selectionStart ?? el.value.length
+                const end = el.selectionEnd ?? el.value.length
+                const val = el.value
+                const before = val.slice(0, start)
+                const after = val.slice(end)
+                const leadSpace = before.length > 0 && !/[\s\n]$/.test(before) ? ' ' : ''
+                const trailSpace = after.length > 0 && !/^[\s\n]/.test(after) ? ' ' : ''
+                const insert = `${leadSpace}${imagePath}${trailSpace}`
+                setContent(before + insert + after)
+                const newPos = start + insert.length
+                requestAnimationFrame(() => {
+                  el.focus()
+                  el.setSelectionRange(newPos, newPos)
+                })
+              } else {
+                setContent((prev) => (prev.trim() ? `${prev}\n${imagePath}` : imagePath))
+                requestAnimationFrame(() => {
+                  bodyRef.current?.focus()
+                })
+              }
+              toast('已保存截图并粘贴路径')
+            }).catch(() => undefined)
+          }}
+          onKeyDown={(event) => {
+            if (event.ctrlKey && !event.altKey && event.key.toLowerCase() === 's') {
+              event.preventDefault()
+              event.stopPropagation()
+              if (!event.nativeEvent.isComposing) void save()
+            }
+          }}
+        >
           {editableBody ? (
             // 高度由 CSS 按内容算（.note-textarea 的 field-sizing），所以不设 rows
             <textarea

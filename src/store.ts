@@ -129,20 +129,26 @@ export interface StartMainOpts {
   resumeSessionId?: string
   /** 就绪后自动投递的初始提示词（如「用其他 CLI 继续」的交接说明） */
   initialPrompt?: string
+  /** 编排任务名：由勾选便签结构化计算，历史列表据此显示真实任务名 */
+  flowTask?: string
   noteIds?: string[]
   /** 子项目目录：不在其中执行，只把绝对路径写进主 CLI 的提示词 */
   extraWorkDirs?: string[]
+  /** CLI 编排流程 id（省略 = 普通会话） */
+  flowId?: string
+  /** CLI 团队 id（省略 = 普通会话） */
+  teamId?: string
   /** 主动新建场景（工作台「+」）：跳过 StrictMode 合并，两个同参会话要各拉一个 pty */
   fresh?: boolean
 }
 
 export function startMainSession(opts: StartMainOpts): Promise<string> {
-  const { workDir, profileId, resumeSessionId, initialPrompt, noteIds, extraWorkDirs, fresh = false } = opts
-  // 子项目组合不同就是不同的启动请求，不能共用一次拉起
-  const key = `${profileId}|${workDir}|${resumeSessionId ?? ''}|${(extraWorkDirs ?? []).join(';')}`
+  const { workDir, profileId, resumeSessionId, initialPrompt, flowTask, noteIds, extraWorkDirs, flowId, teamId, fresh = false } = opts
+  // 子项目组合不同或编排 / 团队不同就是不同的启动请求，不能共用一次拉起
+  const key = `${profileId}|${workDir}|${resumeSessionId ?? ''}|${(extraWorkDirs ?? []).join(';')}|${flowId ?? ''}|${teamId ?? ''}`
   if (!fresh && pendingStart && pendingStart.key === key) return pendingStart.promise
   const promise = window.clichilds
-    .sessionStart({ workDir, profileId, resumeSessionId, initialPrompt, noteIds, extraWorkDirs })
+    .sessionStart({ workDir, profileId, resumeSessionId, initialPrompt, flowTask, noteIds, extraWorkDirs, flowId, teamId })
     .then((r) => {
       setTimeout(() => {
         if (pendingStart?.promise === promise) pendingStart = null
@@ -315,3 +321,73 @@ function syncTitleBarTheme(): void {
 export function installedClis(clis: CliStatus[]): CliStatus[] {
   return clis.filter((c) => c.installed)
 }
+
+/** 全局长期记忆未总结会话计数缓存与订阅 */
+let globalPendingMemoryCountCache = 0
+const pendingMemoryCountSubs = new Set<(count: number) => void>()
+
+export function refreshGlobalPendingMemoryCount(): Promise<number> {
+  return window.clichilds
+    .memoryGetGlobalPendingCount()
+    .then((count) => {
+      globalPendingMemoryCountCache = count
+      for (const listener of pendingMemoryCountSubs) listener(count)
+      for (const listener of dirPendingCountSubs) listener()
+      return count
+    })
+    .catch(() => globalPendingMemoryCountCache)
+}
+
+export function useGlobalPendingMemoryCount(): number {
+  const [count, setCount] = useState<number>(globalPendingMemoryCountCache)
+  useEffect(() => {
+    pendingMemoryCountSubs.add(setCount)
+    void refreshGlobalPendingMemoryCount()
+    return () => {
+      pendingMemoryCountSubs.delete(setCount)
+    }
+  }, [])
+  return count
+}
+
+/** 按工作目录长期记忆未总结会话计数缓存与订阅 */
+const dirPendingMemoryCountCache = new Map<string, number>()
+const dirPendingCountSubs = new Set<() => void>()
+
+export function refreshDirPendingMemoryCount(workDir?: string): Promise<number> {
+  if (!workDir) return Promise.resolve(0)
+  const normKey = workDir.replace(/\\/g, '/').toLowerCase()
+  return window.clichilds
+    .memoryGetDirPendingCount(workDir)
+    .then((count) => {
+      dirPendingMemoryCountCache.set(normKey, count)
+      for (const listener of dirPendingCountSubs) listener()
+      return count
+    })
+    .catch(() => dirPendingMemoryCountCache.get(normKey) ?? 0)
+}
+
+/** 供导轨与各工作台按当前工作目录感知未总结会话数 */
+export function useDirPendingMemoryCount(workDir?: string): number {
+  const normKey = workDir ? workDir.replace(/\\/g, '/').toLowerCase() : ''
+  const [count, setCount] = useState<number>(() => (normKey ? (dirPendingMemoryCountCache.get(normKey) ?? 0) : 0))
+
+  useEffect(() => {
+    if (!workDir) {
+      setCount(0)
+      return
+    }
+    const update = (): void => {
+      setCount(dirPendingMemoryCountCache.get(normKey) ?? 0)
+    }
+    dirPendingCountSubs.add(update)
+    void refreshDirPendingMemoryCount(workDir)
+    return () => {
+      dirPendingCountSubs.delete(update)
+    }
+  }, [workDir, normKey])
+
+  return count
+}
+
+

@@ -2,8 +2,12 @@ import {
   CHILD_TIMEOUT_MAX_MINUTES,
   CHILD_TIMEOUT_MIN_MINUTES,
   DEFAULT_CHILD_TIMEOUT_MINUTES,
+  DEFAULT_FLOW_NODE_TIMEOUT_MINUTES,
   DEFAULT_POLL_INTERVAL_MINUTES,
+  FLOW_NODE_TIMEOUT_MAX_MINUTES,
+  FLOW_NODE_TIMEOUT_MIN_MINUTES,
   DEFAULT_COMPUTER_CONFIG,
+  DEFAULT_MEMORY_CONFIG,
   POLL_INTERVAL_MIN_MINUTES,
   POLL_INTERVAL_MAX_MINUTES,
   PANE_COLUMNS_MIN,
@@ -17,14 +21,23 @@ import type {
   AppConfig,
   CliId,
   CliModelLists,
+  CliTeam,
+  CliTeamMember,
   CommandConfig,
   ComputerConfig,
+  FlowConfig,
+  FlowDocRef,
+  FlowEdge,
+  FlowNode,
+  FlowNodeKind,
   InjectionConfig,
   LaunchConfig,
+  MemoryConfig,
   ReviewerLayout,
   ReviewerSizeMode,
   SkillPrompts,
-  UiConfig
+  UiConfig,
+  WorkDirGroup
 } from '../../shared/types'
 import { DEFAULT_COMMANDS, DEFAULT_INJECTIONS } from '../../shared/skillPrompts'
 
@@ -80,6 +93,7 @@ const DEFAULT_MODELS: CliModelLists = {
 
 export const DEFAULT_CONFIG: AppConfig = {
   workDirs: [],
+  workDirGroups: [],
   terminal: 'powershell',
   wslDistro: '',
   cliConfigs: [],
@@ -94,7 +108,11 @@ export const DEFAULT_CONFIG: AppConfig = {
   },
   commands: structuredClone(DEFAULT_COMMANDS),
   injections: structuredClone(DEFAULT_INJECTIONS),
-  review: { childTimeoutMinutes: DEFAULT_CHILD_TIMEOUT_MINUTES, pollIntervalMinutes: DEFAULT_POLL_INTERVAL_MINUTES },
+  review: {
+    childTimeoutMinutes: DEFAULT_CHILD_TIMEOUT_MINUTES,
+    pollIntervalMinutes: DEFAULT_POLL_INTERVAL_MINUTES,
+    flowNodeTimeoutMinutes: DEFAULT_FLOW_NODE_TIMEOUT_MINUTES
+  },
   theme: 'dark',
   ui: {
     reviewerLayout: 'pane',
@@ -112,7 +130,7 @@ export const DEFAULT_CONFIG: AppConfig = {
     // 缺省开：CLI 产出文档时自动展开输出抽屉并定位到它
     autoOpenOutput: true
   },
-  notes: { panelMode: 'pinned', selectionCaptureEnabled: false },
+  notes: { panelMode: 'pinned', selectionCaptureEnabled: false, windowPinned: false },
   notifications: { cliIdle: true },
   preventSleep: true,
   // 缺省开：托管 hook 只往 CLI 用户配置里追加指向本应用脚本的条目，卸载按同一标记摘干净；
@@ -120,7 +138,12 @@ export const DEFAULT_CONFIG: AppConfig = {
   agentHooks: { enabled: true, autoApprove: HOOK_APPROVE_ALL },
   update: { autoDownload: false, lastDismissedVersion: '' },
   closeToTray: true,
-  computer: structuredClone(DEFAULT_COMPUTER_CONFIG)
+  computer: structuredClone(DEFAULT_COMPUTER_CONFIG),
+  memory: structuredClone(DEFAULT_MEMORY_CONFIG),
+  // CLI 编排画布：默认一张都没有，用户在设置页新建
+  flows: [],
+  // CLI 团队：默认一个都没有，用户在设置页新建
+  teams: []
 }
 
 /** 保存前的结构校验；返回错误消息列表（空 = 通过） */
@@ -138,6 +161,40 @@ export function validateAppConfig(cfg: AppConfig): string[] {
       const key = d.trim().toLowerCase()
       if (seen.has(key)) errors.push(`工作目录重复：${d}`)
       seen.add(key)
+    }
+  }
+  // 分组只做展示：id / 名称不能空，目录必须都在 workDirs 里，同一个目录不能跨组重复
+  if (!Array.isArray(cfg.workDirGroups)) {
+    errors.push('工作目录分组无效')
+  } else {
+    const groupIds = new Set<string>()
+    const groupNames = new Set<string>()
+    const groupedDirs = new Set<string>()
+    // 与 workDirs 去重同一口径：Windows 路径大小写不敏感；workDirs 本身非法时按空清单兜底
+    const dirKey = (dir: string): string => dir.trim().toLowerCase()
+    const workDirKeys = new Set((Array.isArray(cfg.workDirs) ? cfg.workDirs : []).map(dirKey))
+    for (const [i, group] of cfg.workDirGroups.entries()) {
+      const id = group?.id?.trim() ?? ''
+      if (!id) errors.push(`工作目录分组第 ${i + 1} 项缺少 id`)
+      else if (groupIds.has(id)) errors.push(`工作目录分组 id 重复：${id}`)
+      if (id) groupIds.add(id)
+      const name = group?.name?.trim() ?? ''
+      if (!name) errors.push(`工作目录分组第 ${i + 1} 项缺少名称`)
+      else {
+        const nameKey = name.toLowerCase()
+        if (groupNames.has(nameKey)) errors.push(`工作目录分组名称重复：${name}`)
+        groupNames.add(nameKey)
+      }
+      if (!Array.isArray(group?.dirs)) {
+        errors.push(`工作目录分组「${name || i + 1}」的目录列表无效`)
+        continue
+      }
+      for (const dir of group.dirs) {
+        const key = dirKey(dir)
+        if (!workDirKeys.has(key)) errors.push(`工作目录分组「${name}」包含不在目录清单里的目录：${dir}`)
+        if (groupedDirs.has(key)) errors.push(`工作目录重复出现在多个分组：${dir}`)
+        groupedDirs.add(key)
+      }
     }
   }
   // 启动页选中的项目：必须是已配置的工作目录，且不重复；一项都没选是允许的（此时不能启动）
@@ -230,7 +287,7 @@ export function validateAppConfig(cfg: AppConfig): string[] {
       builtinKinds.add(command.builtinKind)
     }
   }
-  for (const kind of ['design', 'write', 'review', 'rename']) {
+  for (const kind of ['design', 'write', 'review']) {
     if (!builtinKinds.has(kind)) errors.push(`缺少内置命令：${kind}`)
   }
 
@@ -243,6 +300,14 @@ export function validateAppConfig(cfg: AppConfig): string[] {
     if (item.builtinKind) {
       if (injectionKinds.has(item.builtinKind)) errors.push(`内置默认注入重复：${item.builtinKind}`)
       injectionKinds.add(item.builtinKind)
+    }
+    if (item.targetClis) {
+      if (!Array.isArray(item.targetClis)) errors.push(`默认注入 ${item.id} 的 targetClis 需为数组`)
+      else {
+        for (const c of item.targetClis) {
+          if (!CLI_ID_SET.has(c)) errors.push(`默认注入 ${item.id} 包含未知 CLI：${c}`)
+        }
+      }
     }
   }
   if (!injectionKinds.has('present')) errors.push('缺少内置默认注入：present')
@@ -317,6 +382,12 @@ function drawerHeight(value: unknown, fallback: number): number {
 function childTimeoutMinutes(value: unknown): number {
   if (typeof value !== 'number' || !Number.isFinite(value)) return DEFAULT_CHILD_TIMEOUT_MINUTES
   return Math.round(Math.min(CHILD_TIMEOUT_MAX_MINUTES, Math.max(CHILD_TIMEOUT_MIN_MINUTES, value)))
+}
+
+/** 编排里需要 LLM 出力的节点（目前是总结节点）的耐心上限（分钟）；语义与子任务超时不同，单独一个区间 */
+function flowNodeTimeoutMinutes(value: unknown): number {
+  if (typeof value !== 'number' || !Number.isFinite(value)) return DEFAULT_FLOW_NODE_TIMEOUT_MINUTES
+  return Math.round(Math.min(FLOW_NODE_TIMEOUT_MAX_MINUTES, Math.max(FLOW_NODE_TIMEOUT_MIN_MINUTES, value)))
 }
 
 /**
@@ -440,12 +511,237 @@ function normalizeComputer(raw: Partial<ComputerConfig> | undefined): ComputerCo
   }
 }
 
+function normalizeMemory(raw?: unknown): MemoryConfig {
+  const source = typeof raw === 'object' && raw !== null ? (raw as Partial<MemoryConfig>) : {}
+  return {
+    enabled: source.enabled === true,
+    globalDir: typeof source.globalDir === 'string' ? source.globalDir.trim() : '',
+    projectRootDir: typeof source.projectRootDir === 'string' ? source.projectRootDir.trim() : ''
+  }
+}
+
 /**
  * 与默认值合并；只接受当前统一 CLI 配置契约，不兼容旧字段。
  * 唯一的例外：launch.codeWriterCliId 这个标量刚改成数组，磁盘上的旧配置还带着它，
  * 静默清空会让 /myclis-code 下次保存时被注入器一并删掉，所以要认它一次。
  */
 type LegacyConfig = Partial<AppConfig> & { skillPrompts?: Partial<SkillPrompts> }
+
+/** 逐文档引用的结构归一化；旧版存节点 id 的字符串引用单独返回给 CLI 节点做兼容展开 */
+function normalizeReferences(value: unknown): { references: FlowDocRef[]; legacyRefs: string[] } {
+  const references: FlowDocRef[] = []
+  const legacyRefs: string[] = []
+  for (const rawRef of Array.isArray(value) ? value : []) {
+    if (typeof rawRef === 'string') {
+      if (rawRef.trim()) legacyRefs.push(rawRef.trim())
+      continue
+    }
+    if (!rawRef || typeof rawRef !== 'object') continue
+    const ref = rawRef as Partial<FlowDocRef>
+    if (typeof ref.nodeId === 'string' && ref.nodeId.trim() && typeof ref.targetId === 'string' && ref.targetId.trim()) {
+      references.push({ nodeId: ref.nodeId.trim(), targetId: ref.targetId.trim() })
+    }
+  }
+  return { references, legacyRefs }
+}
+
+/**
+ * CLI 编排配置的容错归一化：坏节点 / 坏连线直接丢弃，避免一张烂图让整个配置读不出来。
+ * 这里只做结构校验，图语义（有环、可达性等）交给 shared/flow.ts 的 validateFlow。
+ */
+function normalizeFlows(value: unknown): FlowConfig[] {
+  if (!Array.isArray(value)) return []
+  const kinds = new Set<FlowNodeKind>(['start', 'cli', 'judge', 'confirm', 'summary', 'end'])
+  const flows: FlowConfig[] = []
+  for (const item of value) {
+    if (!item || typeof item !== 'object') continue
+    const raw = item as Partial<FlowConfig>
+    if (typeof raw.id !== 'string' || !raw.id.trim()) continue
+    const nodes: FlowNode[] = []
+    const nodeIds = new Set<string>()
+    // 旧版 references 存的是节点 id；等所有节点就绪后按目标展开成逐文档引用
+    const legacyRefsByNode = new Map<string, string[]>()
+    for (const entry of Array.isArray(raw.nodes) ? raw.nodes : []) {
+      if (!entry || typeof entry !== 'object') continue
+      const node = entry as Partial<FlowNode>
+      if (typeof node.id !== 'string' || !node.id.trim() || nodeIds.has(node.id)) continue
+      if (!kinds.has(node.kind as FlowNodeKind)) continue
+      const kind = node.kind as FlowNodeKind
+      const normalized: FlowNode = {
+        id: node.id,
+        kind,
+        title: typeof node.title === 'string' ? node.title : '',
+        x: typeof node.x === 'number' && Number.isFinite(node.x) ? node.x : 0,
+        y: typeof node.y === 'number' && Number.isFinite(node.y) ? node.y : 0
+      }
+      if (kind === 'cli') {
+        const targets = (Array.isArray(node.cli?.targets) ? node.cli!.targets : [])
+          .filter((target) => target && typeof target.id === 'string' && typeof target.profileId === 'string')
+          .map((target) => {
+            const outputFile = typeof target.outputFile === 'string' ? target.outputFile.trim() : ''
+            return {
+              id: target.id,
+              profileId: target.profileId,
+              prompt: typeof target.prompt === 'string' ? target.prompt : '',
+              ...(outputFile ? { outputFile } : {})
+            }
+          })
+        const { references, legacyRefs } = normalizeReferences(node.cli?.references)
+        normalized.cli = {
+          targets,
+          readOnly: node.cli?.readOnly === true,
+          ...(references.length > 0 ? { references } : {})
+        }
+        if (legacyRefs.length > 0) legacyRefsByNode.set(normalized.id, legacyRefs)
+      }
+      if (kind === 'judge') {
+        const { references } = normalizeReferences(node.judge?.references)
+        const maxRuns = typeof node.judge?.maxRuns === 'number' && Number.isFinite(node.judge.maxRuns)
+          ? Math.min(50, Math.max(1, Math.floor(node.judge.maxRuns)))
+          : undefined
+        normalized.judge = {
+          profileId: typeof node.judge?.profileId === 'string' ? node.judge.profileId : '',
+          prompt: typeof node.judge?.prompt === 'string' ? node.judge.prompt : '',
+          ...(references.length > 0 ? { references } : {}),
+          ...(maxRuns !== undefined ? { maxRuns } : {})
+        }
+      }
+      if (kind === 'confirm') normalized.confirm = { question: typeof node.confirm?.question === 'string' ? node.confirm.question : '' }
+      if (kind === 'summary') normalized.summary = { prompt: typeof node.summary?.prompt === 'string' ? node.summary.prompt : '' }
+      nodes.push(normalized)
+      nodeIds.add(node.id)
+    }
+    // 旧版按节点引用 → 展开为该节点每个执行目标一份文档引用
+    for (const [ownerId, refNodeIds] of legacyRefsByNode) {
+      const owner = nodes.find((item) => item.id === ownerId)
+      if (!owner?.cli) continue
+      const refs = owner.cli.references ?? []
+      for (const refNodeId of refNodeIds) {
+        const refNode = nodes.find((item) => item.id === refNodeId)
+        for (const target of refNode?.cli?.targets ?? []) {
+          if (!refs.some((ref) => ref.nodeId === refNodeId && ref.targetId === target.id)) {
+            refs.push({ nodeId: refNodeId, targetId: target.id })
+          }
+        }
+      }
+      if (refs.length > 0) owner.cli.references = refs
+    }
+    // 清掉悬空/重复引用：节点或执行目标已不存在时引用没有任何意义，留着只会永久拦住保存
+    for (const node of nodes) {
+      const refs = node.cli?.references ?? node.judge?.references
+      if (!refs) continue
+      const seen = new Set<string>()
+      const next = refs.filter((ref) => {
+        const refNode = nodes.find((item) => item.id === ref.nodeId)
+        if (!(refNode?.cli?.targets ?? []).some((target) => target.id === ref.targetId)) return false
+        const key = ref.nodeId + '#' + ref.targetId
+        if (seen.has(key)) return false
+        seen.add(key)
+        return true
+      })
+      if (node.cli) {
+        if (next.length > 0) node.cli.references = next
+        else delete node.cli.references
+      } else if (node.judge) {
+        if (next.length > 0) node.judge.references = next
+        else delete node.judge.references
+      }
+    }
+    const edges: FlowEdge[] = []
+    for (const entry of Array.isArray(raw.edges) ? raw.edges : []) {
+      if (!entry || typeof entry !== 'object') continue
+      const edge = entry as Partial<FlowEdge>
+      if (typeof edge.id !== 'string' || !edge.id.trim()) continue
+      if (typeof edge.from !== 'string' || typeof edge.to !== 'string') continue
+      if (!nodeIds.has(edge.from) || !nodeIds.has(edge.to)) continue
+      edges.push({
+        id: edge.id,
+        from: edge.from,
+        to: edge.to,
+        rank: typeof edge.rank === 'number' && Number.isFinite(edge.rank) ? edge.rank : 0,
+        ...(edge.branch === 'pass' || edge.branch === 'fail' ? { branch: edge.branch } : {})
+      })
+    }
+    flows.push({
+      id: raw.id,
+      name: typeof raw.name === 'string' && raw.name.trim() ? raw.name : '未命名编排',
+      nodes,
+      edges,
+      updatedAt: typeof raw.updatedAt === 'number' && Number.isFinite(raw.updatedAt) ? raw.updatedAt : Date.now()
+    })
+  }
+  return flows
+}
+
+/**
+ * CLI 团队配置的容错归一化：坏成员直接丢弃，保证一份坏团队不阻塞整个配置读取。
+ * profile 是否仍存在交给启动前校验（与编排一致），否则删档案时连配置都保存不了。
+ */
+function normalizeTeams(value: unknown): CliTeam[] {
+  if (!Array.isArray(value)) return []
+  const teams: CliTeam[] = []
+  const teamIds = new Set<string>()
+  for (const item of value) {
+    if (!item || typeof item !== 'object') continue
+    const raw = item as Partial<CliTeam>
+    if (typeof raw.id !== 'string' || !raw.id.trim() || teamIds.has(raw.id)) continue
+    const members: CliTeamMember[] = []
+    const memberIds = new Set<string>()
+    for (const entry of Array.isArray(raw.members) ? raw.members : []) {
+      if (!entry || typeof entry !== 'object') continue
+      const member = entry as Partial<CliTeamMember>
+      if (typeof member.id !== 'string' || !member.id.trim() || memberIds.has(member.id)) continue
+      memberIds.add(member.id)
+      members.push({
+        id: member.id,
+        profileId: typeof member.profileId === 'string' ? member.profileId : '',
+        specialties: typeof member.specialties === 'string' ? member.specialties : ''
+      })
+    }
+    teamIds.add(raw.id)
+    teams.push({
+      id: raw.id,
+      name: typeof raw.name === 'string' && raw.name.trim() ? raw.name : '未命名团队',
+      mainProfileId: typeof raw.mainProfileId === 'string' ? raw.mainProfileId : '',
+      prompt: typeof raw.prompt === 'string' ? raw.prompt : '',
+      members,
+      updatedAt: typeof raw.updatedAt === 'number' && Number.isFinite(raw.updatedAt) ? raw.updatedAt : Date.now()
+    })
+  }
+  return teams
+}
+
+/**
+ * 分组的容错归一化：坏分组直接丢弃，指向已删除目录的条目一并摘掉。
+ * 老配置没有这个字段，统一补成空数组（= 全部目录按未分组展示）。
+ */
+function normalizeWorkDirGroups(value: unknown, workDirs: string[]): WorkDirGroup[] {
+  if (!Array.isArray(value)) return []
+  // 小写 key -> workDirs 里的规范写法：分组里的成员统一落回清单中的原路径
+  const canonical = new Map(workDirs.map((dir) => [dir.trim().toLowerCase(), dir.trim()]))
+  const ids = new Set<string>()
+  const usedDirs = new Set<string>()
+  const groups: WorkDirGroup[] = []
+  for (const item of value) {
+    if (!item || typeof item !== 'object') continue
+    const raw = item as Partial<WorkDirGroup>
+    const id = typeof raw.id === 'string' ? raw.id.trim() : ''
+    const name = typeof raw.name === 'string' ? raw.name.trim() : ''
+    if (!id || !name || ids.has(id)) continue
+    const dirs: string[] = []
+    for (const dir of Array.isArray(raw.dirs) ? raw.dirs : []) {
+      if (typeof dir !== 'string') continue
+      const key = dir.trim().toLowerCase()
+      const canonicalDir = canonical.get(key)
+      if (!canonicalDir || usedDirs.has(key)) continue
+      usedDirs.add(key)
+      dirs.push(canonicalDir)
+    }
+    ids.add(id)
+    groups.push({ id, name, dirs })
+  }
+  return groups
+}
 
 export function mergeConfig(raw: LegacyConfig | null): AppConfig {
   if (!raw) return structuredClone(DEFAULT_CONFIG)
@@ -457,6 +753,7 @@ export function mergeConfig(raw: LegacyConfig | null): AppConfig {
   }))
   const validIds = new Set(cliConfigs.map((x) => x.id))
   const workDirs = Array.isArray(raw.workDirs) ? raw.workDirs : []
+  const workDirGroups = normalizeWorkDirGroups(raw.workDirGroups, workDirs)
   const source = raw.launch ?? DEFAULT_CONFIG.launch
   const designCliIds = Array.isArray(source.designCliIds) ? source.designCliIds : []
   const codeReviewCliIds = Array.isArray(source.codeReviewCliIds) ? source.codeReviewCliIds : []
@@ -484,6 +781,21 @@ export function mergeConfig(raw: LegacyConfig | null): AppConfig {
     codeWriterCliIds: [...new Set(codeWriterCliIds)].filter((id) => validIds.has(id)),
     codeReviewCliIds: codeReviewCliIds.filter((id) => validIds.has(id))
   }
+  const flows = normalizeFlows(raw.flows)
+  const teams = normalizeTeams(raw.teams)
+  // 上次选中的编排 / 团队被删掉后清空，启动页自动回到普通会话；
+  // 两者互斥，编排优先，避免旧配置同时带两个值导致启动面板选中两种模式
+  const lastFlowId = typeof source.lastFlowId === 'string' &&
+    flows.some((flow) => flow.id === source.lastFlowId)
+    ? source.lastFlowId
+    : undefined
+  const lastTeamId = !lastFlowId &&
+    typeof source.lastTeamId === 'string' &&
+    teams.some((team) => team.id === source.lastTeamId)
+    ? source.lastTeamId
+    : undefined
+  if (lastFlowId) launch.lastFlowId = lastFlowId
+  if (lastTeamId) launch.lastTeamId = lastTeamId
   const legacyPrompts = raw.skillPrompts ?? {}
   const incoming = Array.isArray(raw.commands) ? raw.commands : []
   const commands: CommandConfig[] = []
@@ -518,18 +830,29 @@ export function mergeConfig(raw: LegacyConfig | null): AppConfig {
   }
   const incomingInjections = Array.isArray(raw.injections) ? raw.injections : []
   const injections: InjectionConfig[] = DEFAULT_INJECTIONS.map((builtin) => {
-    const saved = incomingInjections.find(
-      (item) => item?.builtinKind === builtin.builtinKind || item?.id === builtin.id
-    )
+    const saved = incomingInjections.find((item) => {
+      if (!item) return false
+      if (item.builtinKind === builtin.builtinKind || item.id === builtin.id) return true
+      if (builtin.builtinKind === 'rename' && (item.builtinKind === 'taskname' || item.id === 'builtin-taskname')) {
+        return true
+      }
+      return false
+    })
+    const rawTargetClis = Array.isArray(saved?.targetClis)
+      ? (saved!.targetClis.filter((id: unknown) => typeof id === 'string' && CLI_ID_SET.has(id as CliId)) as CliId[])
+      : undefined
+    const targetClis = rawTargetClis ?? builtin.targetClis
     return {
       ...builtin,
       name: String(saved?.name || builtin.name).trim(),
       description: String(saved?.description ?? builtin.description),
-      enabled: typeof saved?.enabled === 'boolean' ? saved.enabled : true
+      enabled: typeof saved?.enabled === 'boolean' ? saved.enabled : builtin.enabled,
+      ...(targetClis ? { targetClis } : {})
     }
   })
   return {
     workDirs,
+    workDirGroups,
     // cmd / gitbash 已经不支持了：磁盘上留着这两个值的旧配置一律回落到 PowerShell
     terminal: raw.terminal === 'powershell' || raw.terminal === 'wsl' ? raw.terminal : DEFAULT_CONFIG.terminal,
     wslDistro: typeof raw.wslDistro === 'string' ? raw.wslDistro.trim() : '',
@@ -542,7 +865,8 @@ export function mergeConfig(raw: LegacyConfig | null): AppConfig {
       childTimeoutMinutes: childTimeoutMinutes(raw.review?.childTimeoutMinutes),
       pollIntervalMinutes: typeof raw.review?.pollIntervalMinutes === 'number' && Number.isFinite(raw.review.pollIntervalMinutes)
         ? Math.round(Math.min(POLL_INTERVAL_MAX_MINUTES, Math.max(POLL_INTERVAL_MIN_MINUTES, raw.review.pollIntervalMinutes)))
-        : DEFAULT_POLL_INTERVAL_MINUTES
+        : DEFAULT_POLL_INTERVAL_MINUTES,
+      flowNodeTimeoutMinutes: flowNodeTimeoutMinutes(raw.review?.flowNodeTimeoutMinutes)
     },
     theme: raw.theme ?? DEFAULT_CONFIG.theme,
     ui: normalizeUi(raw.ui),
@@ -550,7 +874,8 @@ export function mergeConfig(raw: LegacyConfig | null): AppConfig {
       panelMode: raw.notes?.panelMode === 'blur' ? 'blur' : 'pinned',
       // 全局划词（UIA 浮窗）已下线：入口只有设置页开关，这里一律归成 false，
       // 旧配置里存过 true 的也不再拉起监听进程。字段与校验保留，配置格式不变。
-      selectionCaptureEnabled: false
+      selectionCaptureEnabled: false,
+      windowPinned: raw.notes?.windowPinned === true
     },
     notifications: {
       ...DEFAULT_CONFIG.notifications,
@@ -566,6 +891,9 @@ export function mergeConfig(raw: LegacyConfig | null): AppConfig {
     },
     // 缺省 = 隐藏到托盘（与旧行为一致）；显式 false 才直接退出
     closeToTray: raw.closeToTray !== false,
-    computer: normalizeComputer(raw.computer)
+    computer: normalizeComputer(raw.computer),
+    memory: normalizeMemory(raw.memory),
+    flows,
+    teams
   }
 }

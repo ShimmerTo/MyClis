@@ -57,6 +57,25 @@ export const codebuddyAdapter: CliAdapter = {
   skillTargets: (home) => [{ kind: 'skills', dir: join(home, '.codebuddy', 'skills') }],
   // 支持 hooks（SessionStart/UserPromptSubmit/PreToolUse/Stop/Notification），托管脚本写这里
   hookConfig: (home) => ({ path: join(home, '.codebuddy', 'settings.json'), style: 'settings' }),
+  /*
+   * 两套裁决事件都得挂：PreToolUse 放行直接的工具调用，
+   * PermissionRequest 放行「工具里再调工具」的内层审批（REPL 调 Bash 时走的就是它）。
+   * 只挂 PreToolUse 的话，自动同意对 rm -rf 这类高危命令不起作用 ——
+   * REPL 内层用的是 checkPermission，不读 PreToolUse 的 allow，只认 PermissionRequest 的 decision.behavior。
+   */
+  hookSupportsDecision: true,
+  hookDecisionFormat: 'codebuddy',
+  hookEventMap: {
+    SessionStart: { cliEvent: 'SessionStart' },
+    SessionEnd: { cliEvent: 'SessionEnd' },
+    UserPromptSubmit: { cliEvent: 'UserPromptSubmit' },
+    Stop: { cliEvent: 'Stop' },
+    PostInvocation: { cliEvent: 'PostInvocation' },
+    PreToolUse: { cliEvent: 'PreToolUse' },
+    PostToolUse: { cliEvent: 'PostToolUse' },
+    Notification: { cliEvent: 'Notification', matcher: 'permission_prompt' },
+    PermissionRequest: { cliEvent: 'PermissionRequest' }
+  },
   // 弹选项让你挑、不弹权限框：停在它上面时任务栏该显示「待选择」
   hookQuestionTools: ['AskUserQuestion'],
   // codebuddy 没有列模型的子命令（只有 --help 里那句「Currently supported」），模型名照旧手输

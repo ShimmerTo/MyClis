@@ -4,10 +4,10 @@
  */
 import { spawn } from 'child_process'
 import { tmpdir } from 'os'
-import type { CliId, CliTestResult } from '../../shared/types'
+import type { CliDetectedModel, CliDetectModelsResult, CliId, CliTestResult } from '../../shared/types'
 import { toShellLine, windowsHide } from '../util'
 import { getCliBin } from './detect'
-import { envLabelOf, pickFailureLine, wrapForWsl } from './env'
+import { envLabelOf, execInEnv, pickFailureLine, wrapForWsl } from './env'
 import type { CliEnv } from './env'
 import { decodeWslText } from '../pty/shells'
 import { getAdapter } from './registry'
@@ -162,3 +162,100 @@ export async function testCliModel(req: { cli: CliId; model: string }, env: CliE
   if (ERROR_REPLY.test(reply)) return { ok: false, elapsedMs, error: clip(reply) }
   return { ok: true, elapsedMs, reply: clip(reply) }
 }
+
+/** 列模型超时时间（ms）：一般 5 秒内返回，给予 15 秒宽限 */
+const DETECT_MODELS_TIMEOUT_MS = 15_000
+
+/** 剥离 ANSI 转义序列及控制字符 */
+function stripAnsi(text: string): string {
+  return text.replace(/\x1b\[[0-9;]*[a-zA-Z]/g, '').replace(/[\u0000-\u0008\u000B-\u001F\u007F]/g, '')
+}
+
+/**
+ * 通过 CLI 官方命令探测当前环境下的可用模型列表（目前支持 agy models）。
+ * @param cli CLI 唯一标识
+ * @param env 当前 Shell/WSL 探测环境
+ * @returns 探测结果与模型列表
+ */
+export async function detectCliModels(cli: CliId, env: CliEnv): Promise<CliDetectModelsResult> {
+  console.log('[detectCliModels] 开始检测可用模型:', { cli, runtime: env.runtime, distro: env.distro })
+  if (cli !== 'agy') {
+    return { ok: false, error: '目前仅支持 Antigravity CLI (agy) 的官方模型列表检测' }
+  }
+  if (env.runtime === 'wsl' && !env.home) {
+    return { ok: false, error: `无法进入 ${envLabelOf(env)}：${env.resolveError ?? '家目录未解析'}` }
+  }
+  const bin = await getCliBin(cli, env)
+  console.log('[detectCliModels] 解析得到 CLI 二进制路径:', { bin })
+  if (!bin) {
+    return { ok: false, error: `未检测到 ${envLabelOf(env)} 内的 Antigravity CLI` }
+  }
+
+  // 命令行：WSL 里单引号包裹路径防转义，Windows 用双引号；execInEnv 内部会自动注入 wrapForWsl 引导环境
+  const targetBin = env.runtime === 'wsl' ? `'${bin.replace(/'/g, `'\\''`)}'` : `"${bin}"`
+  const cmdLine = `${targetBin} models`
+
+  const started = Date.now()
+  const res = await execInEnv(env, cmdLine, DETECT_MODELS_TIMEOUT_MS)
+  const elapsed = Date.now() - started
+  console.log('[detectCliModels] 命令执行完成:', {
+    elapsedMs: elapsed,
+    code: res.code,
+    timedOut: res.timedOut,
+    stdoutLen: res.stdout.length,
+    stderrLen: res.stderr.length
+  })
+
+  if (res.timedOut) {
+    return { ok: false, error: `获取可用模型列表超时（已等待 ${Math.round(DETECT_MODELS_TIMEOUT_MS / 1000)} 秒未响应）` }
+  }
+  if (res.code !== 0 && !res.stdout.trim()) {
+    const reason = pickFailureLine(res.stderr, res.stdout) || `执行 agy models 退出码 ${res.code}`
+    return { ok: false, error: clip(reason) }
+  }
+
+  const cleanOut = stripAnsi(res.stdout)
+  const lines = cleanOut.split(/\r?\n/)
+  const models: CliDetectedModel[] = []
+  const seen = new Set<string>()
+
+  for (const raw of lines) {
+    const trimmed = raw.trim()
+    if (!trimmed) continue
+    if (/Fetching available models/i.test(trimmed)) continue
+
+    let id = trimmed
+    let label = trimmed
+    const tabIdx = trimmed.indexOf('\t')
+    if (tabIdx > 0) {
+      id = trimmed.slice(0, tabIdx).trim()
+      label = trimmed.slice(tabIdx + 1).trim() || id
+    } else {
+      const match = /^(\S+)\s{2,}(.+)$/.exec(trimmed)
+      if (match) {
+        id = match[1].trim()
+        label = match[2].trim()
+      } else {
+        const spaceMatch = /^(\S+)\s+(.+)$/.exec(trimmed)
+        if (spaceMatch) {
+          id = spaceMatch[1].trim()
+          label = spaceMatch[2].trim()
+        }
+      }
+    }
+
+    if (id && !seen.has(id)) {
+      seen.add(id)
+      models.push({ id, label })
+    }
+  }
+
+  console.log('[detectCliModels] 成功提取到模型数量:', models.length)
+  if (models.length === 0) {
+    const sample = clip(cleanOut || stripAnsi(res.stderr), 120)
+    return { ok: false, error: `未能从 agy models 提取到模型数据（输出：${sample || '空'}）` }
+  }
+
+  return { ok: true, models }
+}
+

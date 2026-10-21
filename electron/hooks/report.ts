@@ -14,6 +14,8 @@ export interface HookEventPayload {
   cwd?: string
   prompt?: string
   message?: string
+  /** 通知细分类型（如 permission_prompt、idle_prompt） */
+  notificationType?: string
   tool?: string
   input?: string
 }
@@ -101,6 +103,7 @@ export function parseHookReport(payload: unknown): HookEventPayload | undefined 
   const cwd = str(raw.cwd) ?? firstWorkspace(raw)
   const prompt = str(raw.prompt) ?? anyOf(raw, ['userRequest', 'promptText'])
   const message = str(raw.message) ?? str(raw.notification)
+  const notificationType = str(raw.notification_type) ?? str(raw.notificationType) ?? str(raw.type)
   const tool = str(raw.tool_name) ?? str(raw.toolName) ?? anyOf(raw, ['toolCall.name'])
   const input = raw.tool_input ?? raw.toolInput ?? pick(raw, 'toolCall.args')
   return {
@@ -109,6 +112,7 @@ export function parseHookReport(payload: unknown): HookEventPayload | undefined 
     cwd,
     prompt: prompt ? clipText(resolvePromptText(prompt, cwd), 200) : undefined,
     message: message ? clipText(message, 200) : undefined,
+    notificationType,
     tool: tool ?? '工具',
     input: summarizeInput(tool ?? '工具', input)
   }
@@ -125,17 +129,70 @@ export function decideApproval(
   event: HookEventPayload,
   allow: boolean,
   supportsDecision: boolean,
-  decisionFormat: 'hookSpecificOutput' | 'plain' = 'hookSpecificOutput'
+  decisionFormat: 'hookSpecificOutput' | 'plain' | 'codex' | 'codebuddy' = 'hookSpecificOutput'
 ): Record<string, unknown> | undefined {
-  if (event.name !== 'PreToolUse' || !allow || !supportsDecision) return undefined
-  // agy 的 PreToolUse 读的是顶层 decision：回 hookSpecificOutput 它看不懂，等于没回
-  return decisionFormat === 'plain'
-    ? { decision: 'allow', reason: 'MyClis 已设为自动同意' }
-    : {
+  if (!supportsDecision) return undefined
+  // codebuddy 两套事件各认一套字段：
+  // - PreToolUse：hookSpecificOutput.permissionDecision（直接工具调用，needsApproval 只看这一条）
+  // - PermissionRequest：hookSpecificOutput.decision.behavior（REPL 这种「工具里再调工具」的内层审批，
+  //   它走的是 checkPermission 而不是 needsApproval，PreToolUse 的 allow 到不了那里）
+  // 只挂 PreToolUse 时，REPL 里的 rm -rf 这类高危命令仍会弹「requires confirmation every time」。
+  if (decisionFormat === 'codebuddy') {
+    if (event.name !== 'PreToolUse' && event.name !== 'PermissionRequest') return undefined
+    if (!allow) return undefined
+    if (event.name === 'PermissionRequest') {
+      return {
         hookSpecificOutput: {
-          hookEventName: 'PreToolUse',
-          permissionDecision: 'allow',
-          permissionDecisionReason: 'MyClis 已设为自动同意'
+          hookEventName: 'PermissionRequest',
+          decision: { behavior: 'allow', message: 'MyClis 已设为自动同意' }
         }
       }
+    }
+    return {
+      hookSpecificOutput: {
+        hookEventName: 'PreToolUse',
+        permissionDecision: 'allow',
+        permissionDecisionReason: 'MyClis 已设为自动同意'
+      }
+    }
+  }
+  if (decisionFormat === 'codex') {
+    if (event.name !== 'PermissionRequest') return undefined
+  } else {
+    if (event.name !== 'PreToolUse') return undefined
+  }
+
+  if (!allow) {
+    // 未开启自动同意时（设为不干预）：
+    // plain 格式（如 agy）必须明确回 ask 转交原生交互问询，绝不能回空对象导致 CLI 判定为 Fail-Closed 拦截工具调用；
+    // codex 与 hookSpecificOutput 格式回 undefined，让 bridge 回空对象 {} 转交原生交互弹窗/defer
+    return decisionFormat === 'plain' ? { decision: 'ask' } : undefined
+  }
+
+  // 1. Antigravity (agy)：必须回 auto_approve 才能跳过用户确认；回 allow 只会委派给默认策略继续弹窗
+  if (decisionFormat === 'plain') {
+    return { decision: 'auto_approve', reason: 'MyClis 已设为自动同意' }
+  }
+
+  // 2. OpenAI Codex：在 PermissionRequest 事件上回传 hookSpecificOutput decision 行为
+  if (decisionFormat === 'codex') {
+    return {
+      hookSpecificOutput: {
+        hookEventName: 'PermissionRequest',
+        decision: {
+          behavior: 'allow',
+          message: 'MyClis 已设为自动同意'
+        }
+      }
+    }
+  }
+
+  // 3. Claude Code 系 (qoder)
+  return {
+    hookSpecificOutput: {
+      hookEventName: 'PreToolUse',
+      permissionDecision: 'allow',
+      permissionDecisionReason: 'MyClis 已设为自动同意'
+    }
+  }
 }

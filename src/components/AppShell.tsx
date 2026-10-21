@@ -1,16 +1,19 @@
 import { useEffect, useState } from 'react'
 import type { PointerEvent as ReactPointerEvent, ReactNode } from 'react'
-import { hasUnseenUpdate, saveConfig, useSettings, useUpdateState } from '../store'
-import type { AppConfig } from '@shared/types'
+import { applyTheme, hasUnseenUpdate, saveConfig, useDirPendingMemoryCount, useGlobalPendingMemoryCount, useSettings, useUpdateState } from '../store'
+import { THEMES } from '@shared/types'
+import type { AppConfig, ThemeKind } from '@shared/types'
 import { dirBase, dirKey, ipcErrorText, sameDir } from '../notes'
 import {
   persistRailWidth,
   setRailWidth,
   toggleRailCollapsed,
   updateRailOpenDirs,
+  useCurrentTaskWorkDir,
   useRailCollapsed,
   useRailWidth
 } from '../railState'
+
 import { RailTasks } from './RailTasks'
 import { toast } from './ToastHost'
 import '../theme/ssh-host.css'
@@ -21,7 +24,7 @@ const brandIcon = new URL('../../build/icon.png', import.meta.url).href
 const UPDATE_VIEW: View = 'ui'
 
 /** 路由：welcome 只在首次使用（无任何配置）时出现，不进侧栏；launch 是初始主页但不进菜单，入口在目录行的 + */
-export type View = 'welcome' | 'launch' | 'dirs' | 'run' | 'notes' | 'ui' | 'commands' | 'ssh' | 'database' | 'computer'
+export type View = 'welcome' | 'launch' | 'dirs' | 'run' | 'notes' | 'ui' | 'commands' | 'ssh' | 'database' | 'computer' | 'memory'
 
 const navIcon = (children: ReactNode): JSX.Element => (
   <svg
@@ -47,7 +50,7 @@ const NOTE_ADD_ICON = (
     viewBox="0 0 16 16"
     fill="none"
     stroke="currentColor"
-    strokeWidth="2"
+    strokeWidth="1.3"
     strokeLinecap="round"
     strokeLinejoin="round"
     aria-hidden="true"
@@ -56,83 +59,146 @@ const NOTE_ADD_ICON = (
   </svg>
 )
 
-const NAV: { view: View; label: string; icon: JSX.Element }[] = [
+/** 底部调色板皮肤切换图标 */
+const THEME_PALETTE_ICON = (
+  <svg
+    width="15"
+    height="15"
+    viewBox="0 0 24 24"
+    fill="none"
+    stroke="currentColor"
+    strokeWidth="1.8"
+    strokeLinecap="round"
+    strokeLinejoin="round"
+    aria-hidden="true"
+  >
+    <circle cx="13.5" cy="6.5" r=".5" fill="currentColor" />
+    <circle cx="17.5" cy="10.5" r=".5" fill="currentColor" />
+    <circle cx="8.5" cy="7.5" r=".5" fill="currentColor" />
+    <circle cx="6.5" cy="12.5" r=".5" fill="currentColor" />
+    <path d="M12 2C6.5 2 2 6.5 2 12s4.5 10 10 10c.926 0 1.648-.746 1.648-1.688 0-.437-.18-.835-.437-1.125-.29-.289-.438-.652-.438-1.125a1.64 1.64 0 0 1 1.668-1.668h1.996c3.051 0 5.563-2.512 5.563-5.563C22 6.5 17.5 2 12 2Z" />
+  </svg>
+)
+
+/** 底部系统设置齿轮图标 */
+const SETTINGS_GEAR_ICON = (
+  <svg
+    width="15"
+    height="15"
+    viewBox="0 0 24 24"
+    fill="none"
+    stroke="currentColor"
+    strokeWidth="1.8"
+    strokeLinecap="round"
+    strokeLinejoin="round"
+    aria-hidden="true"
+  >
+    <path d="M12.22 2h-.44a2 2 0 0 0-2 2v.18a2 2 0 0 1-1 1.73l-.43.25a2 2 0 0 1-2 0l-.15-.08a2 2 0 0 0-2.73.73l-.22.38a2 2 0 0 0 .73 2.73l.15.1a2 2 0 0 1 1 1.72v.51a2 2 0 0 1-1 1.74l-.15.09a2 2 0 0 0-.73 2.73l.22.38a2 2 0 0 0 2.73.73l.15-.08a2 2 0 0 1 2 0l.43.25a2 2 0 0 1 1 1.73V20a2 2 0 0 0 2 2h.44a2 2 0 0 0 2-2v-.18a2 2 0 0 1 1-1.73l.43-.25a2 2 0 0 1 2 0l.15.08a2 2 0 0 0 2.73-.73l.22-.39a2 2 0 0 0-.73-2.73l-.15-.08a2 2 0 0 1-1-1.74v-.5a2 2 0 0 1 1-1.74l.15-.09a2 2 0 0 0 .73-2.73l-.22-.38a2 2 0 0 0-2.73-.73l-.15.08a2 2 0 0 1-2 0l-.43-.25a2 2 0 0 1-1-1.73V4a2 2 0 0 0-2-2z" />
+    <circle cx="12" cy="12" r="3" />
+  </svg>
+)
+
+export interface NavItem {
+  view: View
+  label: string
+  icon: JSX.Element
+}
+
+export interface NavGroup {
+  id: string
+  title?: string
+  items: NavItem[]
+}
+
+const NAV_GROUPS: NavGroup[] = [
   {
-    view: 'dirs',
-    label: '目录',
-    icon: navIcon(
-      <path d="M20 20a2 2 0 0 0 2-2V8a2 2 0 0 0-2-2h-7.9a2 2 0 0 1-1.69-.9L9.6 3.9A2 2 0 0 0 7.93 3H4a2 2 0 0 0-2 2v13a2 2 0 0 0 2 2Z" />
-    )
+    id: 'workspace',
+    items: [
+      {
+        view: 'dirs',
+        label: '工作目录',
+        icon: navIcon(
+          <path d="M20 20a2 2 0 0 0 2-2V8a2 2 0 0 0-2-2h-7.9a2 2 0 0 1-1.69-.9L9.6 3.9A2 2 0 0 0 7.93 3H4a2 2 0 0 0-2 2v13a2 2 0 0 0 2 2Z" />
+        )
+      },
+      {
+        view: 'run',
+        label: 'CLI 编排',
+        icon: navIcon(
+          <>
+            <rect x="3" y="4" width="18" height="16" rx="2" />
+            <path d="m7 9 3 3-3 3M13 15h4" />
+          </>
+        )
+      },
+      {
+        view: 'notes',
+        label: '便签任务',
+        icon: navIcon(
+          <>
+            <path d="M16 3H5a2 2 0 0 0-2 2v14a2 2 0 0 0 2 2h11l5-5V5a2 2 0 0 0-2-2z" />
+            <path d="M15 21v-4a2 2 0 0 1 2-2h4" />
+          </>
+        )
+      },
+      {
+        view: 'commands',
+        label: '命令管理',
+        icon: navIcon(<path d="M13 2 4.5 13.5h6L11 22l8.5-11.5h-6L13 2z" />)
+      }
+    ]
   },
   {
-    view: 'run',
-    label: 'CLI',
-    icon: navIcon(
-      <>
-        <rect x="3" y="4" width="18" height="16" rx="2" />
-        <path d="m7 9 3 3-3 3M13 15h4" />
-      </>
-    )
-  },
-  {
-    view: 'notes',
-    label: '便签',
-    icon: navIcon(
-      <>
-        <path d="M16 3H5a2 2 0 0 0-2 2v14a2 2 0 0 0 2 2h11l5-5V5a2 2 0 0 0-2-2z" />
-        <path d="M15 21v-4a2 2 0 0 1 2-2h4" />
-      </>
-    )
-  },
-  {
-    view: 'ssh',
-    label: 'SSH',
-    icon: navIcon(
-      <>
-        <rect x="2" y="3" width="20" height="7" rx="2" />
-        <rect x="2" y="14" width="20" height="7" rx="2" />
-        <path d="M6 6.5h.01M6 17.5h.01" />
-      </>
-    )
-  },
-  {
-    view: 'database',
-    label: 'Database',
-    icon: navIcon(
-      <>
-        <ellipse cx="12" cy="5" rx="9" ry="3" />
-        <path d="M3 5v14a9 3 0 0 0 18 0V5M3 12a9 3 0 0 0 18 0" />
-      </>
-    )
-  },
-  {
-    view: 'commands',
-    label: '命令',
-    icon: navIcon(<path d="M13 2 4.5 13.5h6L11 22l8.5-11.5h-6L13 2z" />)
-  },
-  {
-    view: 'computer',
-    label: 'AI电脑控制',
-    icon: navIcon(
-      <>
-        <rect x="2" y="3" width="20" height="14" rx="2" />
-        <line x1="8" y1="21" x2="16" y2="21" />
-        <line x1="12" y1="17" x2="12" y2="21" />
-        <circle cx="12" cy="10" r="2.5" />
-        <path d="M12 5.5v1M12 13.5v1M7.5 10h1M15.5 10h1" />
-      </>
-    )
-  },
-  {
-    view: 'ui',
-    label: '设置',
-    icon: navIcon(
-      <>
-        <path d="M20 7h-9M14 17H5" />
-        <circle cx="17" cy="17" r="3" />
-        <circle cx="7" cy="7" r="3" />
-      </>
-    )
+    id: 'integrations',
+    title: '能力与集成',
+    items: [
+      {
+        view: 'ssh',
+        label: 'SSH 主机',
+        icon: navIcon(
+          <>
+            <rect x="2" y="3" width="20" height="7" rx="2" />
+            <rect x="2" y="14" width="20" height="7" rx="2" />
+            <path d="M6 6.5h.01M6 17.5h.01" />
+          </>
+        )
+      },
+      {
+        view: 'database',
+        label: 'Database',
+        icon: navIcon(
+          <>
+            <ellipse cx="12" cy="5" rx="9" ry="3" />
+            <path d="M3 5v14a9 3 0 0 0 18 0V5M3 12a9 3 0 0 0 18 0" />
+          </>
+        )
+      },
+      {
+        view: 'computer',
+        label: 'AI 电脑控制',
+        icon: navIcon(
+          <>
+            <rect x="2" y="3" width="20" height="14" rx="2" />
+            <line x1="8" y1="21" x2="16" y2="21" />
+            <line x1="12" y1="17" x2="12" y2="21" />
+            <circle cx="12" cy="10" r="2.5" />
+            <path d="M12 5.5v1M12 13.5v1M7.5 10h1M15.5 10h1" />
+          </>
+        )
+      },
+      {
+        view: 'memory',
+        label: '长期记忆',
+        icon: navIcon(
+          <>
+            <path d="M12 5v14" />
+            <path d="M4 7a4 4 0 0 1 8-2 4 4 0 0 1 8 2v12a3 3 0 0 0-8-2 3 3 0 0 0-8 2V7z" />
+            <circle cx="8" cy="11" r="1" />
+            <circle cx="16" cy="11" r="1" />
+          </>
+        )
+      }
+    ]
   }
 ]
 
@@ -145,7 +211,7 @@ interface Props {
   view: View
   onNav: (v: View) => void
   title: string
-  desc: string
+  desc?: string
   chips?: ReactNode
   /** 标题行右侧的操作按钮，与 h1 水平并排垂直居中展示 */
   titleAction?: ReactNode
@@ -164,7 +230,11 @@ export function ShellRail(props: {
 }): JSX.Element {
   const { cfg } = useSettings()
   const update = useUpdateState()
+  const currentTaskDir = useCurrentTaskWorkDir()
+  const targetWorkDir = currentTaskDir || cfg?.launch?.workDir || cfg?.workDirs[0] || ''
+  const dirPendingMemoryCount = useDirPendingMemoryCount(targetWorkDir)
   const dot = hasUnseenUpdate(update) ? UPDATE_VIEW : undefined
+
   const collapsed = useRailCollapsed()
   const width = useRailWidth()
 
@@ -196,6 +266,25 @@ export function ShellRail(props: {
       toast(ipcErrorText(error))
     }
   }
+
+  /** 循环切换下一个皮肤：paper -> light -> dark -> paper */
+  const handleToggleTheme = async (): Promise<void> => {
+    try {
+      const current = cfg ?? (await window.clichilds.configGet())
+      const curIdx = THEMES.findIndex((t) => t.id === current.theme)
+      const nextItem = THEMES[(curIdx + 1) % THEMES.length]
+      applyTheme(nextItem.id)
+      await saveConfig({ ...current, theme: nextItem.id })
+      toast(`已切换皮肤：${nextItem.label}`)
+    } catch (error: unknown) {
+      toast(ipcErrorText(error))
+    }
+  }
+
+  const currentTheme = cfg?.theme ?? 'paper'
+  const curThemeIdx = THEMES.findIndex((t) => t.id === currentTheme)
+  const currentThemeItem = THEMES[curThemeIdx >= 0 ? curThemeIdx : 0]
+  const nextThemeItem = THEMES[(curThemeIdx >= 0 ? curThemeIdx + 1 : 1) % THEMES.length]
 
   /** 拖右边缘那 6px 调宽度：拖动中只改内存，松手才落盘 */
   const startResize = (e: ReactPointerEvent<HTMLDivElement>): void => {
@@ -243,50 +332,86 @@ export function ShellRail(props: {
       */}
       <div className="shell-rail-body" hidden={collapsed}>
         <nav className="shell-nav">
-          {NAV.map((n) => (
-            <div key={n.view} className="shell-nav-item">
-              <button
-                className={`${props.view === n.view ? 'active' : ''}${dot === n.view ? ' has-dot' : ''}`}
-                onClick={() => props.onNav(n.view)}
-                aria-current={props.view === n.view ? 'page' : undefined}
-                aria-label={dot === n.view ? `${n.label}（有新版本）` : undefined}
-              >
-                {n.icon}
-                <span className="shell-nav-label">{n.label}</span>
-                {dot === n.view && <span className="shell-nav-dot" aria-hidden="true" />}
-              </button>
-              {n.view === 'dirs' ? (
-                <button
-                  type="button"
-                  className="shell-nav-dir-add"
-                  title="添加工作目录：选择本地文件夹"
-                  aria-label="添加工作目录"
-                  onClick={(e) => {
-                    e.stopPropagation()
-                    void handleAddDir()
-                  }}
-                >
-                  {NOTE_ADD_ICON}
-                </button>
-              ) : null}
-              {n.view === 'notes' ? (
-                <button
-                  type="button"
-                  className="shell-nav-note-add"
-                  title="新建便签：打开便签窗口写一条"
-                  aria-label="新建便签"
-                  onClick={(e) => {
-                    e.stopPropagation()
-                    openNoteWindow()
-                  }}
-                >
-                  {NOTE_ADD_ICON}
-                </button>
-              ) : null}
+          {NAV_GROUPS.map((group, groupIndex) => (
+            <div key={group.id} className="shell-nav-group">
+              {groupIndex > 0 && <div className="shell-nav-divider" />}
+              {group.title && <div className="shell-nav-group-title">{group.title}</div>}
+              {group.items.map((n) => (
+                <div key={n.view} className="shell-nav-item">
+                  <button
+                    className={`${props.view === n.view ? 'active' : ''}${dot === n.view ? ' has-dot' : ''}`}
+                    onClick={() => props.onNav(n.view)}
+                    aria-current={props.view === n.view ? 'page' : undefined}
+                    aria-label={dot === n.view ? `${n.label}（有新版本）` : undefined}
+                  >
+                    {n.icon}
+                    <span className="shell-nav-label">{n.label}</span>
+                    {n.view === 'memory' && dirPendingMemoryCount > 0 && (
+                      <span
+                        className="shell-nav-badge"
+                        title={`${dirBase(targetWorkDir) || '当前项目'} 共有 ${dirPendingMemoryCount} 个待总结会话`}
+                      >
+                        {dirPendingMemoryCount}
+                      </span>
+                    )}
+
+                    {dot === n.view && <span className="shell-nav-dot" aria-hidden="true" />}
+                  </button>
+                  {n.view === 'dirs' ? (
+                    <button
+                      type="button"
+                      className="shell-nav-dir-add"
+                      title="添加工作目录：选择本地文件夹"
+                      aria-label="添加工作目录"
+                      onClick={(e) => {
+                        e.stopPropagation()
+                        void handleAddDir()
+                      }}
+                    >
+                      {NOTE_ADD_ICON}
+                    </button>
+                  ) : null}
+                  {n.view === 'notes' ? (
+                    <button
+                      type="button"
+                      className="shell-nav-note-add"
+                      title="新建便签：打开便签窗口写一条"
+                      aria-label="新建便签"
+                      onClick={(e) => {
+                        e.stopPropagation()
+                        openNoteWindow()
+                      }}
+                    >
+                      {NOTE_ADD_ICON}
+                    </button>
+                  ) : null}
+                </div>
+              ))}
             </div>
           ))}
         </nav>
         <RailTasks />
+        <div className="shell-rail-footer">
+          <button
+            type="button"
+            className="shell-rail-footer-btn"
+            title={`当前皮肤：${currentThemeItem.label}，点击切换为：${nextThemeItem.label}`}
+            aria-label={`当前皮肤：${currentThemeItem.label}，点击切换为：${nextThemeItem.label}`}
+            onClick={() => void handleToggleTheme()}
+          >
+            {THEME_PALETTE_ICON}
+          </button>
+          <button
+            type="button"
+            className={`shell-rail-footer-btn${props.view === 'ui' ? ' is-active' : ''}${dot === 'ui' ? ' has-dot' : ''}`}
+            title={dot === 'ui' ? '系统设置（有新版本）' : '系统设置'}
+            aria-label={dot === 'ui' ? '系统设置（有新版本）' : '系统设置'}
+            onClick={() => props.onNav('ui')}
+          >
+            {SETTINGS_GEAR_ICON}
+            {dot === 'ui' && <span className="shell-rail-footer-dot" aria-hidden="true" />}
+          </button>
+        </div>
       </div>
     </aside>
   )
@@ -329,11 +454,20 @@ export function Chips(props: { items: { text: string; ok?: boolean }[] }): JSX.E
   )
 }
 
+export interface WindowBarProps {
+  /** 当前已打开的顶级终端数 */
+  openTerminalsCount?: number
+  /** 当前是否正处于终端页面 */
+  isTerminalActive?: boolean
+  /** 点击终端图标时的回调 */
+  onOpenTerminal?: () => void
+}
+
 /**
  * 自绘窗口顶部栏：无分割线，左侧 Logo 与名字，右侧最小化、最大化/还原、关闭按钮；
  * 中间空白与整栏支持窗口拖动，双击空白处切换最大化/还原。
  */
-export function WindowBar(): JSX.Element {
+export function WindowBar(props?: WindowBarProps): JSX.Element {
   const [maximized, setMaximized] = useState(false)
 
   useEffect(() => {
@@ -361,6 +495,32 @@ export function WindowBar(): JSX.Element {
       </div>
       <div className="window-bar-drag" />
       <div className="window-controls">
+        {props?.onOpenTerminal && (
+          <button
+            type="button"
+            className={`window-control-btn window-control-term${props.isTerminalActive ? ' is-active' : ''}`}
+            onClick={(e) => {
+              e.stopPropagation()
+              props.onOpenTerminal?.()
+            }}
+            title={
+              props.openTerminalsCount && props.openTerminalsCount > 0
+                ? `终端工作台（已打开 ${props.openTerminalsCount} 个终端）`
+                : '终端工作台'
+            }
+            aria-label="终端工作台"
+          >
+            <span className="window-control-term-icon-wrap">
+              <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.8" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true" focusable="false">
+                <rect x="3" y="4" width="18" height="16" rx="2" />
+                <path d="m7 9 3 3-3 3M13 15h4" />
+              </svg>
+              {typeof props.openTerminalsCount === 'number' && props.openTerminalsCount > 0 ? (
+                <span className="window-control-term-badge">{props.openTerminalsCount}</span>
+              ) : null}
+            </span>
+          </button>
+        )}
         <button
           type="button"
           className="window-control-btn window-control-min"

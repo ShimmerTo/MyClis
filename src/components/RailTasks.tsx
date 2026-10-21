@@ -1,7 +1,7 @@
 import { useEffect, useMemo, useRef, useState } from 'react'
 import { DEFAULT_NOTES_DIR, type SessionSummary } from '@shared/types'
 import { isQuestionTool, taskName, taskNameFull } from '../display'
-import { ipcErrorText, sameDir } from '../notes'
+import { dirKey, ipcErrorText, sameDir } from '../notes'
 import { consumeNoteSessionTarget, useNoteSessionTarget } from '../noteSessionNavigation'
 import {
   openRailDefaultDir,
@@ -12,6 +12,7 @@ import {
   updateRailOpenDirs,
   updateRailTaskLimits,
   useRailDirOrder,
+  useRailLocateRequest,
   useRailOpenDirs,
   useRailSessionId,
   useRailTaskLimits,
@@ -94,10 +95,9 @@ const TaskIcon = ({ s, now }: { s: SessionSummary; now?: number }): JSX.Element 
     return <span className="rail-dot end-dot" aria-hidden="true" title="CLI 会话已结束" />
   }
   const phase = s.runtime.phase
-  const busy = phase === 'booting' || phase === 'delivering' || phase === 'running'
-  if (s.runtime.hookApproval) return <WaitIcon s={s} />
-  if (!busy) return <span className="rail-dot" aria-hidden="true" />
-  if (s.runtime.hookTool) {
+  // 编排会话的主 CLI 可能只是调度宿主（自身 phase 为 ready），节点在跑时任务名照样要转圈
+  const busy = phase === 'booting' || phase === 'delivering' || phase === 'running' || s.flowRunning === true
+  if (busy && s.runtime.hookTool) {
     return (
       <ToolIcon
         spin
@@ -108,11 +108,10 @@ const TaskIcon = ({ s, now }: { s: SessionSummary; now?: number }): JSX.Element 
       />
     )
   }
+  if (s.runtime.hookApproval) return <WaitIcon s={s} />
+  if (!busy) return <span className="rail-dot" aria-hidden="true" />
   return <span className="rail-spin" aria-hidden="true" />
 }
-
-/** 目录的归一 key：去掉尾部分隔符 + 忽略大小写，会话里的目录与配置里的目录才比得上 */
-const dirKey = (p: string): string => p.replace(/[\\/]+$/, '').toLowerCase()
 
 /** 目录创建时间缓存（key 为 dirKey）：创建时间不会变，进程内查一次就够 */
 let birthCache: Record<string, number> = {}
@@ -269,6 +268,9 @@ export function RailTasks(): JSX.Element {
   const [renaming, setRenaming] = useState<{ rowKey: string; sessionId: string } | null>(null)
   const noteTarget = useNoteSessionTarget()
   const handledNote = useRef(0)
+  const locateReq = useRailLocateRequest()
+  const handledLocateSeq = useRef(0)
+  const pendingLocateSessionId = useRef<string | null>(null)
   const list = useRef<HTMLDivElement>(null)
   useSessionEndTick()
 
@@ -377,24 +379,42 @@ export function RailTasks(): JSX.Element {
   }, [built, dirOrder, dirTimes])
 
   /**
-   * 终端里切页卡时把那条会话顶到眼前：它所在的目录没展开就展开，
-   * 展开后再滚到可见处（目录可能是收着的，不展开就滚不到）。
+   * 响应来自顶部的显式定位请求（用户手动点击终端上面的任务 / 首次进入会话）：
+   * 1. 自动展开目标会话所属的目录（若尚未展开）；
+   * 2. 在 DOM 就绪后将其 scrollIntoView，单次消费后立即清空 pending 状态；
+   * 3. 绝不被 groups、openDirs、后台输出或定时器反复触发，彻底杜绝回弹。
    */
   useEffect(() => {
-    if (!currentSessionId) return
-    const target = sessions.find((s) => s.id === currentSessionId)
-    if (!target) return
-    // 会话在子项目目录下也有条目：它归属的每个目录都要展开，否则从子项目那边点进来会没反应
-    updateRailOpenDirs((old) => {
-      const keys = [target.workDir, ...(target.extraWorkDirs ?? [])].map(dirKey)
-      return keys.every((key) => old.has(key)) ? old : new Set([...old, ...keys])
-    })
-  }, [currentSessionId, sessions])
+    if (!locateReq || handledLocateSeq.current === locateReq.seq) return
+    handledLocateSeq.current = locateReq.seq
+    const targetId = locateReq.sessionId
+    const target = sessions.find((s) => s.id === targetId)
+    if (target) {
+      updateRailOpenDirs((old) => {
+        const keys = [target.workDir, ...(target.extraWorkDirs ?? [])].map(dirKey)
+        return keys.every((key) => old.has(key)) ? old : new Set([...old, ...keys])
+      })
+    }
+    pendingLocateSessionId.current = targetId
 
+    // 若当前 DOM 已经挂载该元素（目录本就是展开状态），直接滚动并消费
+    const el = list.current?.querySelector(`[data-task-id="${targetId}"]`) ?? list.current?.querySelector('.rail-task.on')
+    if (el) {
+      el.scrollIntoView({ block: 'nearest' })
+      pendingLocateSessionId.current = null
+    }
+  }, [locateReq, sessions])
+
+  // 若目标元素刚因为目录展开而在下一轮渲染挂载，完成滚动后立即消费清空
   useEffect(() => {
-    if (!currentSessionId) return
-    list.current?.querySelector('.rail-task.on')?.scrollIntoView({ block: 'nearest' })
-  }, [currentSessionId, groups, openDirs])
+    const targetId = pendingLocateSessionId.current
+    if (!targetId) return
+    const el = list.current?.querySelector(`[data-task-id="${targetId}"]`) ?? list.current?.querySelector('.rail-task.on')
+    if (el) {
+      el.scrollIntoView({ block: 'nearest' })
+      pendingLocateSessionId.current = null
+    }
+  }, [groups, openDirs])
 
   const searching = query.trim().length > 0
   const toggle = (dir: string): void => {
@@ -419,14 +439,32 @@ export function RailTasks(): JSX.Element {
   return (
     <div className="rail-tasks">
       <div className="rail-tasks-head">
-        <input
-          className="grow"
-          placeholder="搜索任务"
-          value={query}
-          onChange={(e) => setQuery(e.target.value)}
-        />
+        <div className="rail-tasks-search-wrap">
+          <svg
+            className="rail-tasks-search-icon"
+            width="13"
+            height="13"
+            viewBox="0 0 24 24"
+            fill="none"
+            stroke="currentColor"
+            strokeWidth="2"
+            strokeLinecap="round"
+            strokeLinejoin="round"
+            aria-hidden="true"
+          >
+            <circle cx="11" cy="11" r="8" />
+            <line x1="21" y1="21" x2="16.65" y2="16.65" />
+          </svg>
+          <input
+            className="rail-tasks-search-input"
+            placeholder="搜索任务…"
+            value={query}
+            onChange={(e) => setQuery(e.target.value)}
+          />
+        </div>
         <button
           type="button"
+          className="rail-tasks-refresh-btn"
           onClick={discovered.refresh}
           title="重新扫描各 CLI 的会话目录"
         >
@@ -553,6 +591,7 @@ export function RailTasks(): JSX.Element {
                         <>
                           <button
                             type="button"
+                            data-task-id={s.id}
                             className={`rail-task running${currentSessionId === s.id ? ' on' : ''}`}
                             title={`${runningName(s)}\n${s.workDir}`}
                             onClick={() => {
@@ -586,6 +625,7 @@ export function RailTasks(): JSX.Element {
                         <>
                           <button
                             type="button"
+                            data-task-id={card.record?.sessionId}
                             className="rail-task history"
                             title={`${cardName(card)}\n${card.cwd}`}
                             onClick={() => showRailTaskDetail(card)}

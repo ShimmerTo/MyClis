@@ -83,7 +83,15 @@ export class HistoryStore {
 
   recordStart(
     info: TerminalInfo,
-    extra: { permissionMode?: string; resumedFrom?: string } = {}
+    extra: {
+      permissionMode?: string
+      resumedFrom?: string
+      isMemorySummary?: boolean
+      flowId?: string
+      /** 编排会话的任务名：主 CLI 不接收正文，历史列表靠它显示本次下发内容 */
+      flowTask?: string
+      teamId?: string
+    } = {}
   ): void {
     this.ensure()
     // 只有跑 CLI 的会话进历史；纯 shell 会话不该走到这里
@@ -107,6 +115,10 @@ export class HistoryStore {
         // 子项目跟着这次启动的选择走；resume 没带新的就沿用原来那条对话的归属
         extraWorkDirs: info.extraWorkDirs ?? prior.extraWorkDirs,
         shell: info.shell,
+        flowId: extra.flowId ?? prior.flowId,
+        flowTask: extra.flowTask ?? prior.flowTask,
+        teamId: extra.teamId ?? prior.teamId,
+        isMemorySummary: extra.isMemorySummary ?? prior.isMemorySummary,
         // 起点仍是最初那次，终点清空表示这条对话又在跑
         endedAt: undefined
       })
@@ -125,6 +137,10 @@ export class HistoryStore {
         shell: info.shell,
         startedAt: Date.now(),
         resumedFrom: extra.resumedFrom,
+        flowId: extra.flowId,
+        flowTask: extra.flowTask,
+        teamId: extra.teamId,
+        isMemorySummary: extra.isMemorySummary,
         children: []
       })
     }

@@ -1,4 +1,4 @@
-import { useEffect, useRef, useState } from 'react'
+import { useEffect, useMemo, useRef, useState } from 'react'
 import { createPortal } from 'react-dom'
 import type { ChatEntry, CliId, TranscriptPage } from '@shared/types'
 import { stripInjected } from '../display'
@@ -45,6 +45,136 @@ const FOLD_CHARS = 160
 
 const sizeText = (bytes: number): string =>
   bytes > 1024 * 1024 ? `${(bytes / 1024 / 1024).toFixed(1)} MB` : `${Math.round(bytes / 1024)} KB`
+
+/** 用户消息里常见的文本引用：@.clichilds/.../prompts/xxx.md、@src/foo.ts */
+const REF_EXTENSIONS =
+  'md|markdown|txt|json|jsonc|ya?ml|toml|ini|cfg|conf|log|diff|patch|ts|tsx|js|jsx|mjs|cjs|vue|svelte|py|go|rs|java|kt|kts|swift|cs|cpp|cc|cxx|c|h|hpp|rb|php|sh|bash|zsh|fish|ps1|bat|cmd|sql|css|scss|sass|less|html|htm|xml|gradle|properties'
+const REF_REGEX = new RegExp(`@([^\\s@<>"'\`]+\\.(?:${REF_EXTENSIONS}))(?![\\w])`, 'gi')
+/** 一条消息最多展开几个引用：再多会把整段历史挤成文档列表 */
+const MAX_REFS_PER_MESSAGE = 4
+
+function referencedFiles(text: string): string[] {
+  const found: string[] = []
+  REF_REGEX.lastIndex = 0
+  let match: RegExpExecArray | null
+  while ((match = REF_REGEX.exec(text)) !== null) {
+    const path = match[1].trim()
+    if (!path || found.includes(path)) continue
+    found.push(path)
+    if (found.length >= MAX_REFS_PER_MESSAGE) break
+  }
+  return found
+}
+
+interface RefReadState {
+  status: 'loading' | 'ok' | 'missing'
+  text?: string
+  truncated?: boolean
+}
+
+/** 同一份任务文档常被前后几条消息反复引用：按「工作目录 + 路径」缓存一次读取结果 */
+const refCache = new Map<string, Promise<RefReadState>>()
+
+/** WSL 主 CLI 的正文里常见 /mnt/d/... 绝对路径：先换成 Windows 盘符路径，再交给主进程做工作目录校验 */
+function normalizeRefPath(path: string): string {
+  const wsl = /^\/mnt\/([a-zA-Z])\/(.*)$/.exec(path)
+  return wsl ? `${wsl[1].toUpperCase()}:/${wsl[2]}` : path
+}
+
+function readReferencedFile(workDir: string, path: string): Promise<RefReadState> {
+  const target = normalizeRefPath(path)
+  const key = `${workDir.toLowerCase()}\u0000${target.toLowerCase()}`
+  const cached = refCache.get(key)
+  if (cached) return cached
+  const request = window.clichilds
+    .fsReadFile({ workDir, relativePath: target })
+    .then((file): RefReadState => {
+      // unsupported 会带「文件不存在」等占位文案，不能当成正文渲染
+      const readable = file.media === 'markdown' || file.media === 'code' || file.media === 'text'
+      if (readable && typeof file.text === 'string' && file.text.length > 0) {
+        return { status: 'ok', text: file.text, truncated: file.truncated }
+      }
+      return { status: 'missing' }
+    })
+    .catch((): RefReadState => ({ status: 'missing' }))
+  if (refCache.size > 200) refCache.clear()
+  refCache.set(key, request)
+  return request
+}
+
+/**
+ * 用户气泡下方的引用正文：消息里写了 @xxx.md 就把文件读出来直接展示。
+ * 读取走主进程的 fsReadFile，路径必须落在会话工作目录内；读不到就不占地方。
+ */
+function ChatRefs({ text, cwd }: { text: string; cwd?: string }): JSX.Element | null {
+  const refs = useMemo(() => referencedFiles(text), [text])
+  const key = refs.join('\u0000')
+  const [states, setStates] = useState<Record<string, RefReadState>>({})
+  const [collapsed, setCollapsed] = useState<ReadonlySet<string>>(new Set())
+
+  useEffect(() => {
+    if (!cwd || refs.length === 0) {
+      setStates({})
+      return
+    }
+    let alive = true
+    setStates((old) => {
+      const next: Record<string, RefReadState> = {}
+      for (const path of refs) next[path] = old[path] ?? { status: 'loading' }
+      return next
+    })
+    for (const path of refs) {
+      void readReferencedFile(cwd, path).then((state) => {
+        if (alive) setStates((old) => ({ ...old, [path]: state }))
+      })
+    }
+    return () => {
+      alive = false
+    }
+    // refs 的内容由 text 决定，用 key 而不是数组身份当依赖
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [cwd, key])
+
+  if (!cwd) return null
+  const shown = refs.filter((path) => states[path]?.status === 'ok')
+  if (shown.length === 0) return null
+
+  const toggle = (path: string): void =>
+    setCollapsed((old) => {
+      const next = new Set(old)
+      if (next.has(path)) next.delete(path)
+      else next.add(path)
+      return next
+    })
+
+  return (
+    <div className="chat-refs">
+      {shown.map((path) => {
+        const state = states[path]
+        const folded = collapsed.has(path)
+        return (
+          <div key={path} className="chat-ref">
+            <div className="chat-ref-head">
+              <span className="chat-ref-icon" aria-hidden="true">
+                <svg viewBox="0 0 16 16" width="12" height="12" fill="none" stroke="currentColor" strokeWidth="1.3" strokeLinecap="round" strokeLinejoin="round">
+                  <path d="M4 1.5h5l3 3v10H4z" />
+                  <path d="M9 1.5v3h3" />
+                </svg>
+              </span>
+              <span className="chat-ref-path" title={path}>{path}</span>
+              {state?.truncated ? <span className="chat-ref-note">文件过大，仅显示前一段</span> : null}
+              <span className="spacer" />
+              <button type="button" className="chat-ref-toggle" onClick={() => toggle(path)}>
+                {folded ? '展开' : '收起'}
+              </button>
+            </div>
+            {folded ? null : <pre className="chat-ref-body">{state?.text}</pre>}
+          </div>
+        )
+      })}
+    </div>
+  )
+}
 
 /** 会话正文弹窗：切到某个页签才去读它自己的 transcript。 */
 export function TranscriptModal(props: Props): JSX.Element {
@@ -133,6 +263,7 @@ export function TranscriptModal(props: Props): JSX.Element {
     return (
       <>
         {kept.map(({ entry, i, text }) => {
+          const isUser = entry.kind === 'user'
           const folded = entry.kind === 'reasoning' && !openReasoning.has(i)
           const toggle = (): void =>
             setOpenReasoning((old) => {
@@ -144,15 +275,27 @@ export function TranscriptModal(props: Props): JSX.Element {
           return (
             <div
               key={i}
-              className={`chat-line ${entry.kind}${folded ? ' folded' : ''}`}
-              onClick={entry.kind === 'reasoning' ? toggle : undefined}
-              title={entry.kind === 'reasoning' ? (folded ? '点击展开完整思考' : '点击收起') : undefined}
+              className={`chat-line ${entry.kind} ${isUser ? 'is-user' : 'is-ai'}${folded ? ' folded' : ''}`}
             >
-              <span className="chat-role">{KIND_LABEL[entry.kind]}</span>
-              <span className="chat-time dim">{clock(entry.ts)}</span>
-              <span className="chat-text">
-                {folded && text.length > FOLD_CHARS ? `${text.slice(0, FOLD_CHARS)}…` : text}
-              </span>
+              <div className="chat-meta">
+                <span className="chat-role">{KIND_LABEL[entry.kind]}</span>
+                <span className="chat-time dim">{clock(entry.ts)}</span>
+              </div>
+              <div
+                className="chat-bubble"
+                onClick={entry.kind === 'reasoning' ? toggle : undefined}
+                title={entry.kind === 'reasoning' ? (folded ? '点击展开完整思考' : '点击收起') : undefined}
+              >
+                <div className="chat-text">
+                  {folded && text.length > FOLD_CHARS ? `${text.slice(0, FOLD_CHARS)}…` : text}
+                </div>
+                {entry.kind === 'reasoning' && (
+                  <div className="chat-reasoning-toggle">
+                    {folded ? '展开思考全文 ▼' : '收起思考 ▲'}
+                  </div>
+                )}
+              </div>
+              {isUser ? <ChatRefs text={text} cwd={tab?.cwd} /> : null}
             </div>
           )
         })}

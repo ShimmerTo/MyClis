@@ -1,7 +1,7 @@
 import { useEffect, useMemo, useRef, useState } from 'react'
 import { createPortal } from 'react-dom'
 import { DEFAULT_NOTES_DIR, NOTE_STATUSES } from '@shared/types'
-import type { Note, NoteStatus } from '@shared/types'
+import type { CliId, Note, NoteStatus } from '@shared/types'
 import { AppShell, Chips } from '../components/AppShell'
 import type { View } from '../components/AppShell'
 import { ConfirmDialog } from '../components/ConfirmDialog'
@@ -166,7 +166,13 @@ function NoteGroup(props: {
   </section>
 }
 
-export default function NotesPage({ onNav }: { onNav: (v: View) => void }): JSX.Element {
+export default function NotesPage({
+  onNav,
+  onOpenSession
+}: {
+  onNav: (v: View) => void
+  onOpenSession?: (payload: { sessionId: string; workDir: string; cli: CliId; profileId: string }) => void
+}): JSX.Element {
   const { cfg, clis } = useSettings()
   const notes = useNotes()
   const [query, setQuery] = useState('')
@@ -196,24 +202,24 @@ export default function NotesPage({ onNav }: { onNav: (v: View) => void }): JSX.
   }, [cfg?.workDirs, notes, query, showDone, freshId, filters, dirOrder])
   const workDirs = groups.map((group) => group.dir).filter((dir) => !sameDir(dir, DEFAULT_NOTES_DIR))
   // 备注类便签是产出的附属说明，不参与「发送 CLI」批量执行
-  const visibleTodos = useMemo(
-    () => groups.flatMap((group) => group.items.filter((note) => note.status === 'todo' && note.kind !== 'remark')),
+  const visibleExecutableNotes = useMemo(
+    () => groups.flatMap((group) => group.items.filter((note) => note.kind !== 'remark')),
     [groups]
   )
-  const visibleTodoIds = useMemo(() => new Set(visibleTodos.map((note) => note.id)), [visibleTodos])
-  const checkedIds = useMemo(() => new Set([...selected].filter((id) => visibleTodoIds.has(id))), [selected, visibleTodoIds])
-  const firstExecuteNote = visibleTodos.find((note) => note.id === execute?.[0])
+  const visibleExecutableIds = useMemo(() => new Set(visibleExecutableNotes.map((note) => note.id)), [visibleExecutableNotes])
+  const checkedIds = useMemo(() => new Set([...selected].filter((id) => visibleExecutableIds.has(id))), [selected, visibleExecutableIds])
+  const firstExecuteNote = visibleExecutableNotes.find((note) => note.id === execute?.[0])
 
   // 视图变化立即收窄有效选择，并移除旧 ID，避免取消筛选后隐式恢复勾选。
   useEffect(() => {
     setSelected((old) => {
-      const next = new Set([...old].filter((id) => visibleTodoIds.has(id)))
+      const next = new Set([...old].filter((id) => visibleExecutableIds.has(id)))
       return next.size === old.size ? old : next
     })
-  }, [visibleTodoIds])
+  }, [visibleExecutableIds])
 
   const toggleSelection = (id: string): void => {
-    if (!visibleTodoIds.has(id)) return
+    if (!visibleExecutableIds.has(id)) return
     setSelected((old) => {
       const next = new Set(old)
       if (next.has(id)) next.delete(id)
@@ -259,7 +265,7 @@ export default function NotesPage({ onNav }: { onNav: (v: View) => void }): JSX.
     })
   }
   const executeNote = (note: Note): void => {
-    if (!visibleTodoIds.has(note.id)) { toast('只能发送当前可见的未处理便签'); return }
+    if (note.kind === 'remark') return
     setExecute([note.id])
   }
   /** 拖动分组：把 from 挪到 to 所在的位次，整页的目录顺序一起落 localStorage */
@@ -275,10 +281,12 @@ export default function NotesPage({ onNav }: { onNav: (v: View) => void }): JSX.
     rememberDirOrder(next)
     setDirOrder(next)
   }
-  /** 分组的「执行」按钮：整组当前可见的未处理便签一起发（备注类是产出附属说明，不投给 CLI），没有可发的就直接说清楚 */
+  /** 分组的「执行」按钮：本组有勾选就只发勾选项，没有勾选才发整组；备注类不投给 CLI */
   const executeGroup = (items: Note[]): void => {
-    const ids = items.filter((note) => note.status === 'todo' && note.kind !== 'remark').map((note) => note.id)
-    if (!ids.length) { toast('该目录没有可执行的未处理便签'); return }
+    const executable = items.filter((note) => note.kind !== 'remark')
+    const checked = executable.filter((note) => checkedIds.has(note.id))
+    const ids = (checked.length ? checked : executable).map((note) => note.id)
+    if (!ids.length) { toast('该目录没有可执行的便签'); return }
     setExecute(ids)
   }
   const save = async (id: string, patch: { title: string; content: string }): Promise<void> => {
@@ -317,7 +325,7 @@ export default function NotesPage({ onNav }: { onNav: (v: View) => void }): JSX.
         <input className="note-input notes-search" value={query} placeholder="搜索标题或内容" onChange={(event) => setQuery(event.target.value)} />
         <button type="button" disabled={checkedIds.size === 0} onClick={() => setSelected(new Set())}>取消选择</button>
         <button type="button" className="primary" disabled={checkedIds.size === 0 || !cfg}
-          onClick={() => setExecute(visibleTodos.filter((note) => checkedIds.has(note.id)).map((note) => note.id))}>已选 {checkedIds.size} 条 · 发送 CLI</button>
+          onClick={() => setExecute(visibleExecutableNotes.filter((note) => checkedIds.has(note.id)).map((note) => note.id))}>已选 {checkedIds.size} 条 · 发送 CLI</button>
       </div>
       {pending && <ConfirmDialog title="清除便签" confirmText="确认清除" onCancel={() => setPending(null)} onConfirm={() => {
         void window.clichilds.notesClear(pending.workDir ? { workDir: pending.workDir } : undefined).then(() => {
@@ -338,14 +346,21 @@ export default function NotesPage({ onNav }: { onNav: (v: View) => void }): JSX.
       defaultWorkDir={firstExecuteNote && !sameDir(firstExecuteNote.workDir, DEFAULT_NOTES_DIR) ? firstExecuteNote.workDir :
         workDirs.find((dir) => sameDir(dir, cfg.launch.workDir)) ?? workDirs[0] ?? ''}
       defaultProfileId={firstExecuteNote?.execution?.profileId ?? cfg.launch.mainCliId}
-      notes={visibleTodos} allowNotes allowCrossDirNotes initialNoteIds={execute}
-      onClose={() => setExecute(null)} onStart={async (workDir, profileId, _cli, initialPrompt, noteIds) => {
-        if (!noteIds?.length || noteIds.some((id) => !execute.includes(id) || !visibleTodoIds.has(id))) {
-          throw new Error('所选便签已变化，请重新选择当前可见的未处理便签')
+      notes={visibleExecutableNotes} allowNotes allowCrossDirNotes initialNoteIds={execute}
+      allowOrchestration
+      onClose={() => setExecute(null)} onStart={async (workDir, profileId, cli, initialPrompt, noteIds, flowId, teamId, flowTask) => {
+        if (!noteIds?.length || noteIds.some((id) => !execute.includes(id) || !visibleExecutableIds.has(id))) {
+          throw new Error('所选便签已变化，请重新选择')
         }
         if (!workDirs.some((dir) => sameDir(dir, workDir))) throw new Error('请选择真实工作目录')
-        await window.clichilds.sessionStart({ workDir, profileId, initialPrompt, noteIds, allowCrossDirNotes: true })
-        setSelected(new Set()); setExecute(null); toast('CLI 已启动')
+        const targetCli = cfg.cliConfigs.find((p) => p.id === profileId)?.cli ?? cli
+        const { sessionId } = await window.clichilds.sessionStart({
+          workDir, profileId, initialPrompt, flowTask, noteIds, allowCrossDirNotes: true, flowId, teamId
+        })
+        setSelected(new Set())
+        setExecute(null)
+        toast('CLI 已启动')
+        onOpenSession?.({ sessionId, workDir, cli: targetCli, profileId })
       }} />}
   </AppShell>
 }

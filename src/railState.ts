@@ -14,20 +14,28 @@ const collapseSubs = new Set<(v: boolean) => void>()
 /** 导轨宽度可以拖：属于「在这台机器上看着舒服」，记 localStorage，不进产品配置 */
 const WIDTH_KEY = 'myclis.rail-width'
 /** 拖到多窄都得放得下菜单文字与任务名 */
-export const RAIL_MIN_W = 132
+export const RAIL_MIN_W = 160
 /** 再宽就把主区挤没了 */
 export const RAIL_MAX_W = 420
-const RAIL_DEFAULT_W = 160
+const RAIL_DEFAULT_W = 200
 
 const clampWidth = (w: number): number => Math.min(RAIL_MAX_W, Math.max(RAIL_MIN_W, Math.round(w)))
 
 let railWidth = ((): number => {
+  let width = RAIL_DEFAULT_W
   try {
     const raw = Number(localStorage.getItem(WIDTH_KEY))
-    return Number.isFinite(raw) && raw > 0 ? clampWidth(raw) : RAIL_DEFAULT_W
+    if (Number.isFinite(raw) && raw > 0) {
+      // 旧版 160px 过于局促，给历史存有较小宽度的机器平滑迁移到 200px
+      width = raw < 180 ? RAIL_DEFAULT_W : clampWidth(raw)
+    }
   } catch {
-    return RAIL_DEFAULT_W
+    width = RAIL_DEFAULT_W
   }
+  if (typeof document !== 'undefined') {
+    document.documentElement.style.setProperty('--rail-w', `${width}px`)
+  }
+  return width
 })()
 const widthSubs = new Set<(v: number) => void>()
 
@@ -48,6 +56,9 @@ export function setRailWidth(w: number): void {
   const next = clampWidth(w)
   if (next === railWidth) return
   railWidth = next
+  if (typeof document !== 'undefined') {
+    document.documentElement.style.setProperty('--rail-w', `${next}px`)
+  }
   for (const fn of widthSubs) fn(railWidth)
 }
 
@@ -95,6 +106,58 @@ export function setRailSessionId(id: string | undefined): void {
   if (id === currentSessionId) return
   currentSessionId = id
   for (const fn of sessionSubs) fn(currentSessionId)
+}
+
+let currentTaskWorkDir: string | undefined
+const taskWorkDirSubs = new Set<(v: string | undefined) => void>()
+
+/** 当前选中的任务所属的工作目录（供导轨与各导航项联动使用） */
+export function useCurrentTaskWorkDir(): string | undefined {
+  const [value, setValue] = useState(currentTaskWorkDir)
+  useEffect(() => {
+    taskWorkDirSubs.add(setValue)
+    return () => {
+      taskWorkDirSubs.delete(setValue)
+    }
+  }, [])
+  return value
+}
+
+export function setRailCurrentTaskWorkDir(dir: string | undefined): void {
+  if (dir === currentTaskWorkDir) return
+  currentTaskWorkDir = dir
+  for (const fn of taskWorkDirSubs) fn(currentTaskWorkDir)
+}
+
+
+export interface RailLocateRequest {
+  sessionId: string
+  seq: number
+}
+
+let locateRequest: RailLocateRequest | null = null
+const locateSubs = new Set<(v: RailLocateRequest | null) => void>()
+
+/**
+ * 请求左侧导轨滚动定位到指定会话任务（单次显式触发）。
+ * 遵循原则：只有用户手动点击终端上面的任务、或首次进入会话时才调用，
+ * 绝不用于后台输出或定时刷新等被动场景。
+ */
+export function requestRailLocate(sessionId: string): void {
+  locateRequest = { sessionId, seq: Date.now() + Math.random() }
+  for (const fn of locateSubs) fn(locateRequest)
+}
+
+/** 订阅导轨任务定位请求 */
+export function useRailLocateRequest(): RailLocateRequest | null {
+  const [value, setValue] = useState(locateRequest)
+  useEffect(() => {
+    locateSubs.add(setValue)
+    return () => {
+      locateSubs.delete(setValue)
+    }
+  }, [])
+  return value
 }
 
 // 任务区的搜索词、目录展开与分页也是导轨状态，但原来放在 RailTasks 的 useState 里。

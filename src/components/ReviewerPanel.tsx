@@ -19,7 +19,7 @@ interface Props {
   onResizeStart?: (event: ReactPointerEvent<HTMLDivElement>, id: string) => void
 }
 
-const TASK_LABEL = { design: '方案校验', write: '代码编写', review: '代码检查', custom: '自定义命令' } as const
+const TASK_LABEL = { design: '方案校验', write: '代码编写', review: '代码检查', custom: '自定义命令', team: '团队任务' } as const
 
 const dirBase = (p: string): string => p.replace(/[\\/]+$/, '').split(/[\\/]/).pop() || p
 
@@ -39,7 +39,10 @@ export default function ReviewerPanel({
   // CLI 就绪前不挂载 xterm：启动命令行与自动投递的回显都不进界面
   // 手动开的 shell 没有 CLI 要等，一挂载就是可用状态
   const concealed =
-    info.role !== 'shell' && (info.runtime.phase === 'booting' || (info.runtime.phase === 'error' && !revealed))
+    info.role !== 'shell' &&
+    (info.runtime.phase === 'booting' ||
+      info.runtime.phase === 'delivering' ||
+      (info.runtime.phase === 'error' && !revealed))
   const title =
     info.role === 'shell'
       ? `${shellLabel(info.shell)} · ${dirBase(info.workDir)}`
@@ -151,7 +154,7 @@ export default function ReviewerPanel({
         <BootOverlay info={info} label={title} onShowTerminal={() => setRevealed(true)} />
       ) : (
         <>
-          <TerminalView termId={info.id} />
+          <TerminalView termId={info.id} workDir={info.workDir} />
           {/* 子终端的状态栏留在卡片里：工作台最底部那条是主会话的 */}
           <TerminalStatus info={info} />
         </>

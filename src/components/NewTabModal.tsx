@@ -2,12 +2,15 @@ import { useEffect, useMemo, useRef, useState } from 'react'
 import { createPortal } from 'react-dom'
 import { DEFAULT_NOTES_DIR } from '@shared/types'
 import type { CliConfig, CliId, CliStatus, Note } from '@shared/types'
+import { validateFlow } from '@shared/flow'
+import { validateTeam } from '@shared/team'
 import {
-  buildNotesPrompt, dirBase, noteKindLabel, noteStamp, noteTitle, notesForDir,
-  readNoteExecPref, rememberNoteExecPref, sameDir
+  buildNotesPrompt, dirBase, noteKindLabel, noteStamp, noteTaskName, noteTitle, notesForDir,
+  readNoteExecPref, rememberNoteExecPref, sameDir, sortWorkDirs
 } from '../notes'
 import { ProfileChoiceGrid } from './ProfileChoiceGrid'
 import { toast } from './ToastHost'
+import { adoptConfig, saveConfig, useSettings } from '../store'
 
 interface Props {
   workDirs: string[]
@@ -31,15 +34,52 @@ interface Props {
   initialNoteIds?: string[]
   /** 管理页批量发送：仅可选初选 ID 中仍未处理的便签，换执行目录不清选 */
   allowCrossDirNotes?: boolean
-  onStart: (workDir: string, profileId: string, cli: CliId, initialPrompt?: string, noteIds?: string[]) => Promise<void>
+  /**
+   * 显示「编排方式」选择（普通会话 / CLI 编排 / CLI 团队）。
+   * 便签执行需要它：直接把任务送进某张编排图，而不是开一个普通会话。
+   */
+  allowOrchestration?: boolean
+  onStart: (
+    workDir: string,
+    profileId: string,
+    cli: CliId,
+    initialPrompt?: string,
+    noteIds?: string[],
+    flowId?: string,
+    teamId?: string,
+    /** 编排任务名：由勾选便签结构化计算，避免投递文案首行的通用表头变成历史名称 */
+    flowTask?: string
+  ) => Promise<void>
   onClose: () => void
 }
 
 /** 新建标签：选工作目录 + 主 CLI，确认后按浏览器新标签的方式打开一个主会话 */
 export function NewTabModal(props: Props): JSX.Element {
   // 默认便签是逻辑分组，不能成为终端 cwd，包括调用方误传默认目录的情况。
-  const workDirs = props.workDirs.filter((dir) => dir.trim() && !sameDir(dir, DEFAULT_NOTES_DIR))
+  const workDirs = sortWorkDirs(props.workDirs.filter((dir) => dir.trim() && !sameDir(dir, DEFAULT_NOTES_DIR)))
   const executionMode = !!props.initialNoteIds || !!props.allowCrossDirNotes
+  const { cfg } = useSettings()
+
+  // 编排方式仅在显式开启时展示（目前是便签执行），其余入口保持原来的简洁弹窗
+  const flows = useMemo(
+    () => (props.allowOrchestration ? cfg?.flows ?? [] : []),
+    [props.allowOrchestration, cfg]
+  )
+  const teams = useMemo(
+    () => (props.allowOrchestration ? cfg?.teams ?? [] : []),
+    [props.allowOrchestration, cfg]
+  )
+  const flowValidation = useMemo(() => {
+    const cliIds = cfg?.cliConfigs.map((item) => item.id) ?? []
+    return new Map(flows.map((flow) => [flow.id, validateFlow(flow, { cliIds })]))
+  }, [flows, cfg?.cliConfigs])
+  const teamValidation = useMemo(() => {
+    const profileIds = cfg?.cliConfigs.map((item) => item.id) ?? []
+    return new Map(teams.map((team) => [team.id, validateTeam(team, { profileIds })]))
+  }, [teams, cfg?.cliConfigs])
+  const [pickFlowId, setPickFlowId] = useState('')
+  const [pickTeamId, setPickTeamId] = useState('')
+
   /**
    * 执行便签这一路记住上次选的目录与 CLI：同一批便签连着发时不用每次重挑。
    * 只在挂载时读一次，之后用户在弹窗里的改动由各自的 state 管。
@@ -57,6 +97,18 @@ export function NewTabModal(props: Props): JSX.Element {
     if (executionMode && available.some((profile) => profile.id === lastExec.profileId)) return lastExec.profileId
     return available.find((profile) => profile.id === props.defaultProfileId)?.id ?? available[0]?.id ?? props.defaultProfileId
   })
+
+  const selectedFlow = flows.find((flow) => flow.id === pickFlowId)
+  const selectedFlowErrors = selectedFlow ? flowValidation.get(selectedFlow.id) ?? [] : []
+  const isFlowActive = Boolean(selectedFlow && selectedFlowErrors.length === 0)
+  const selectedTeam = teams.find((team) => team.id === pickTeamId)
+  const selectedTeamErrors = selectedTeam ? teamValidation.get(selectedTeam.id) ?? [] : []
+  const isTeamActive = Boolean(selectedTeam && selectedTeamErrors.length === 0)
+  // 团队模式的主 CLI 由团队配置锁定；普通会话与编排会话都由用户在这里选择
+  const effectiveProfileId = isTeamActive && selectedTeam?.mainProfileId
+    ? selectedTeam.mainProfileId
+    : profileId
+
   const [busy, setBusy] = useState(false)
   const starting = useRef(false)
   const [err, setErr] = useState('')
@@ -66,11 +118,11 @@ export function NewTabModal(props: Props): JSX.Element {
     if (props.allowCrossDirNotes) {
       const initialIds = new Set(props.initialNoteIds ?? [])
       return (props.notes ?? []).filter(
-        (note) => initialIds.has(note.id) && note.status === 'todo' && note.kind !== 'remark'
+        (note) => initialIds.has(note.id) && note.kind !== 'remark'
       )
     }
     return notesForDir(props.notes ?? [], workDir).filter(
-      (note) => note.kind !== 'remark' && (!props.initialNoteIds || note.status === 'todo')
+      (note) => note.kind !== 'remark'
     )
   }, [props.allowNotes, props.allowCrossDirNotes, props.notes, props.initialNoteIds, workDir])
   const [checked, setChecked] = useState<Set<string>>(
@@ -110,9 +162,28 @@ export function NewTabModal(props: Props): JSX.Element {
     }
   }, [busy])
 
-  const profile = props.profiles.find((p) => p.id === profileId)
+  const profile = props.profiles.find((p) => p.id === effectiveProfileId)
   const cliInstalled = !!profile && !!props.clis.find((c) => c.id === profile.cli)?.installed
   const ready = !!workDir.trim() && !sameDir(workDir, DEFAULT_NOTES_DIR) && cliInstalled && !busy && (!executionMode || picked.length > 0)
+  const cliStatus = props.clis.find((c) => c.id === profile?.cli)
+  const permissionOptions = cliStatus?.permissionOptions ?? []
+  const [localPermissions, setLocalPermissions] = useState<Record<string, string>>({})
+  const currentPermissionMode = profile ? (localPermissions[profile.id] ?? profile.permissionMode) : ''
+  const currentPermission =
+    permissionOptions.find((opt) => opt.id === currentPermissionMode) ?? permissionOptions[0]
+
+  const updateProfilePermission = async (targetId: string, newMode: string): Promise<void> => {
+    setLocalPermissions((old) => ({ ...old, [targetId]: newMode }))
+    try {
+      const cfg = await window.clichilds.configGet()
+      const nextProfiles = cfg.cliConfigs.map((p: CliConfig) =>
+        p.id === targetId ? { ...p, permissionMode: newMode } : p
+      )
+      await saveConfig({ ...cfg, cliConfigs: nextProfiles })
+    } catch {
+      // 容错处理
+    }
+  }
 
   const start = async (): Promise<void> => {
     if (starting.current) return
@@ -121,7 +192,7 @@ export function NewTabModal(props: Props): JSX.Element {
       return
     }
     if (executionMode && picked.length === 0) {
-      setErr('请至少选择一条未处理便签')
+      setErr('请至少选择一条便签')
       return
     }
     if (!ready) return
@@ -130,12 +201,23 @@ export function NewTabModal(props: Props): JSX.Element {
     setErr('')
     try {
       const { text, omitted } = buildNotesPrompt(picked, !!props.initialNoteIds)
-      const noteIds = picked.slice(0, picked.length - omitted).map((note) => note.id)
+      const effectivePicked = picked.slice(0, picked.length - omitted)
+      const noteIds = effectivePicked.map((note) => note.id)
       if (executionMode && noteIds.length === 0) throw new Error('没有可发送的便签，请重新选择')
       if (omitted > 0) toast(`便签内容过长，已省略 ${omitted} 条`)
-      await props.onStart(workDir, profile.id, profile.cli, text || undefined, noteIds)
-      // 发成功了才记这一次的选择，失败时别把用户的默认值覆盖掉
-      if (executionMode) rememberNoteExecPref({ workDir, profileId: profile.id })
+      const flowTask = isFlowActive && effectivePicked[0] ? noteTaskName(effectivePicked[0]) : undefined
+      await props.onStart(
+        workDir,
+        profile.id,
+        profile.cli,
+        text || undefined,
+        noteIds,
+        isFlowActive ? selectedFlow?.id : undefined,
+        isTeamActive ? selectedTeam?.id : undefined,
+        flowTask
+      )
+      // 发成功了才记这一次的选择；团队模式主 CLI 由团队锁定，不覆盖普通会话的默认值
+      if (executionMode && !isFlowActive && !isTeamActive) rememberNoteExecPref({ workDir, profileId: profile.id })
     } catch (e) {
       setErr(e instanceof Error ? e.message : String(e))
       starting.current = false
@@ -159,6 +241,75 @@ export function NewTabModal(props: Props): JSX.Element {
         </div>
 
         <div className="picker-body">
+          {props.allowOrchestration && (
+            <section className="section">
+              <div className="section-head">
+                <h2>编排方式</h2>
+                <span className="hint">
+                  {isTeamActive
+                    ? `已启用 CLI 团队「${selectedTeam!.name}」，主 CLI 按成员擅长自主调度`
+                    : isFlowActive
+                      ? `已启用「${selectedFlow!.name}」，主 CLI 在下方选择`
+                      : '默认普通会话；选择已通过校验的编排或 CLI 团队可自动串联多个 CLI'}
+                </span>
+              </div>
+              <div className="launch-switch-group">
+                <button
+                  type="button"
+                  className={`launch-switch-pill ${!isFlowActive && !isTeamActive ? 'on' : ''}`}
+                  disabled={busy}
+                  onClick={() => {
+                    setPickFlowId('')
+                    setPickTeamId('')
+                  }}
+                >
+                  <b>普通会话</b>
+                  <small>自由对话与分发</small>
+                </button>
+                {flows.map((flow) => {
+                  const errors = flowValidation.get(flow.id) ?? []
+                  const hasErr = errors.length > 0
+                  return (
+                    <button
+                      key={flow.id}
+                      type="button"
+                      className={`launch-switch-pill ${pickFlowId === flow.id && !hasErr ? 'on' : ''} ${hasErr ? 'missing' : ''}`}
+                      disabled={busy || hasErr}
+                      title={hasErr ? `不可用：${errors[0]}` : `启用编排「${flow.name}」`}
+                      onClick={() => {
+                        setPickTeamId('')
+                        setPickFlowId(flow.id)
+                      }}
+                    >
+                      <b>{flow.name}</b>
+                      <small>{hasErr ? '校验未通过' : '自动编排'}</small>
+                    </button>
+                  )
+                })}
+                {teams.map((team) => {
+                  const errors = teamValidation.get(team.id) ?? []
+                  const hasErr = errors.length > 0
+                  return (
+                    <button
+                      key={team.id}
+                      type="button"
+                      className={`launch-switch-pill ${pickTeamId === team.id && !hasErr ? 'on' : ''} ${hasErr ? 'missing' : ''}`}
+                      disabled={busy || hasErr}
+                      title={hasErr ? `不可用：${errors[0]}` : `启用 CLI 团队「${team.name}」`}
+                      onClick={() => {
+                        setPickFlowId('')
+                        setPickTeamId(team.id)
+                      }}
+                    >
+                      <b>{team.name}</b>
+                      <small>{hasErr ? '校验未通过' : 'CLI 团队'}</small>
+                    </button>
+                  )
+                })}
+              </div>
+            </section>
+          )}
+
           <section className="section">
             <div className="section-head">
               <h2>工作目录</h2>
@@ -188,14 +339,46 @@ export function NewTabModal(props: Props): JSX.Element {
           <section className="section">
             <div className="section-head">
               <h2>主 CLI</h2>
-              <span className="hint">只选一个</span>
+              <span className="hint">
+                {isTeamActive
+                  ? '已按团队锁定'
+                  : isFlowActive
+                    ? '编排会话的主 CLI 由这里选择（负责总结与归档）'
+                    : '只选一个'}
+              </span>
             </div>
             <ProfileChoiceGrid
-              profiles={props.profiles}
+              profiles={props.profiles.map((p) =>
+                localPermissions[p.id] ? { ...p, permissionMode: localPermissions[p.id] } : p
+              )}
               clis={props.clis}
-              selectedIds={profileId ? [profileId] : []}
-              onChange={(ids) => setProfileId(ids[0] ?? '')}
+              selectedIds={effectiveProfileId ? [effectiveProfileId] : []}
+              onChange={(ids) => {
+                if (isTeamActive) return
+                setProfileId(ids[0] ?? '')
+              }}
             />
+            {profile && permissionOptions.length > 0 && (
+              <div className="main-cli-permission-bar">
+                <span className="perm-label">运行权限</span>
+                <select
+                  className={`main-permission-select ${currentPermission?.dangerous ? 'danger-select' : ''}`}
+                  value={currentPermissionMode}
+                  title={currentPermission?.description}
+                  disabled={busy}
+                  onChange={(e) => void updateProfilePermission(profile.id, e.target.value)}
+                >
+                  {permissionOptions.map((opt) => (
+                    <option key={opt.id} value={opt.id}>
+                      {opt.label}{opt.dangerous ? '（高危）' : ''}
+                    </option>
+                  ))}
+                </select>
+                {currentPermission?.description && (
+                  <span className="perm-desc">{currentPermission.description}</span>
+                )}
+              </div>
+            )}
           </section>
 
           {props.allowNotes ? (

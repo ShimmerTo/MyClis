@@ -5,6 +5,26 @@ import type { Note, NoteKind, NoteStatus } from '@shared/types'
 /** 取路径最后一段：提示文案与分组标题都用它 */
 export const dirBase = (p: string): string => p === DEFAULT_NOTES_DIR ? '默认便签' : p.replace(/[\\/]+$/, '').split(/[\\/]/).pop() || p
 
+/** 工作目录名：末尾分隔符先去掉，根目录等取不到最后一段时退回原文 */
+export function workDirName(dir: string): string {
+  const trimmed = dir.replace(/[\\/]+$/, '')
+  return trimmed.split(/[\\/]/).pop() || dir
+}
+
+/**
+ * 工作目录统一排序口径：按目录名升序，numeric 让 project-2 排在 project-10 前，
+ * sensitivity: base 让大小写差异不参与比较；同名再按完整路径兜底。
+ */
+export function compareWorkDirNames(a: string, b: string): number {
+  const byName = workDirName(a).localeCompare(workDirName(b), 'zh-CN', { numeric: true, sensitivity: 'base' })
+  return byName !== 0 ? byName : a.localeCompare(b, 'zh-CN', { numeric: true, sensitivity: 'base' })
+}
+
+/** 展示层排序，不改配置里的原始顺序 */
+export function sortWorkDirs(dirs: string[]): string[] {
+  return [...dirs].sort(compareWorkDirNames)
+}
+
 const STATUS_LABEL: Record<NoteStatus, string> = { todo: '未处理', doing: '进行中', testing: '待测试', done: '已完成' }
 
 export const noteStatusLabel = (status: NoteStatus): string => STATUS_LABEL[status]
@@ -224,6 +244,17 @@ export function noteTitle(note: Note): string {
   if (note.kind === 'file') return note.content.replace(/[\\/]+$/, '').split(/[\\/]/).pop() || note.content
   const flat = note.content.replace(/\s+/g, ' ').trim()
   return flat.length > 20 ? `${flat.slice(0, 20)}…` : flat
+}
+
+/**
+ * 便签作为编排任务时的名称：标题优先，标题为空才取正文首个非空行。
+ * 不能从投递文案首行反推：便签投递的固定表头会让所有任务叫同一个名字。
+ */
+export function noteTaskName(note: Note): string | undefined {
+  const title = note.title?.trim()
+  if (title) return title
+  const line = note.content.split('\n').map((item) => item.trim()).find(Boolean)
+  return line || undefined
 }
 
 const TIME_OPTS: Intl.DateTimeFormatOptions = {

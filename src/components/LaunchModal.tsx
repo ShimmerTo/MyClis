@@ -1,17 +1,22 @@
-import { useEffect, useRef, useState } from 'react'
+import { useEffect, useMemo, useRef, useState } from 'react'
 import { createPortal } from 'react-dom'
 import { TERMINALS } from '@shared/types'
-import type { AppConfig, CliConfig, CliId, CliStatus, TerminalKind, WslStatus } from '@shared/types'
+import type { AppConfig, CliConfig, CliId, CliStatus, FlowConfig, TerminalKind, WslStatus } from '@shared/types'
+import { validateFlow } from '@shared/flow'
+import { validateTeam } from '@shared/team'
 import { profileLabels } from '@shared/profile'
 import { adoptConfig, installedClis, refreshCliStatuses, saveConfig, useNotes, useSettings } from '../store'
 import {
   buildNotesPrompt,
+  dirKey,
   noteKindLabel,
   noteStamp,
+  noteTaskName,
   noteTitle,
   notesForDir,
   notesShowDone,
-  sameDir
+  sameDir,
+  sortWorkDirs
 } from '../notes'
 import type { View } from './AppShell'
 import { LoadingOverlay } from './LoadingOverlay'
@@ -32,7 +37,13 @@ export type LaunchHandler = (
   initialPrompt?: string,
   noteIds?: string[],
   /** 子项目目录：不在其中执行，只把绝对路径写进提示词，并在任务栏并列展示 */
-  extraWorkDirs?: string[]
+  extraWorkDirs?: string[],
+  /** 编排流程 id（省略 = 普通会话） */
+  flowId?: string,
+  /** CLI 团队 id（省略 = 普通会话） */
+  teamId?: string,
+  /** 编排任务名：由勾选便签结构化计算，避免投递文案首行的通用表头变成历史名称 */
+  flowTask?: string
 ) => void
 
 interface PanelProps {
@@ -56,17 +67,77 @@ export function LaunchPanel({ onNav, onLaunch, defaultDirs }: PanelProps): JSX.E
     return kept.length > 0 ? kept : null
   })
   const [pickProfileId, setPickProfileId] = useState('')
+  const [pickFlowId, setPickFlowId] = useState<string>(() => cfg?.launch.lastFlowId ?? '')
+  const [pickTeamId, setPickTeamId] = useState<string>(() => cfg?.launch.lastTeamId ?? '')
   const [busy, setBusy] = useState(false)
   const [err, setErr] = useState('')
   /** 要注入新会话的便签 id；换工作目录就清空 */
   const [checkedNoteIds, setCheckedNoteIds] = useState<Set<string>>(new Set())
+  /** 项目目录按分组切换：默认「全部」，避免一屏铺开所有目录 */
+  const [pickGroup, setPickGroup] = useState<'all' | 'ungrouped' | string>('all')
   const notes = useNotes()
   const [wsl, setWsl] = useState<WslStatus>({ available: false, distros: [] })
   const [wslChecking, setWslChecking] = useState(false)
   const wslSeq = useRef(0)
 
+  const flows = cfg?.flows ?? []
+  const flowValidation = useMemo(() => {
+    if (!cfg) return new Map<string, string[]>()
+    const cliIds = cfg.cliConfigs.map((p) => p.id)
+    const map = new Map<string, string[]>()
+    for (const f of cfg.flows ?? []) {
+      map.set(f.id, validateFlow(f, { cliIds }))
+    }
+    return map
+  }, [cfg])
+
+  const teams = cfg?.teams ?? []
+  const teamValidation = useMemo(() => {
+    if (!cfg) return new Map<string, string[]>()
+    const profileIds = cfg.cliConfigs.map((p) => p.id)
+    return new Map((cfg.teams ?? []).map((team) => [team.id, validateTeam(team, { profileIds })]))
+  }, [cfg])
+
+  const selectedFlow = flows.find((f) => f.id === pickFlowId)
+  const selectedFlowErrors = selectedFlow ? (flowValidation.get(selectedFlow.id) ?? []) : []
+  const isFlowActive = Boolean(selectedFlow && selectedFlowErrors.length === 0)
+  const selectedTeam = teams.find((t) => t.id === pickTeamId)
+  const selectedTeamErrors = selectedTeam ? (teamValidation.get(selectedTeam.id) ?? []) : []
+  const isTeamActive = Boolean(selectedTeam && selectedTeamErrors.length === 0)
+
+  // 上次选中的项目可能已经在设置页被删掉：不在列表里的直接丢掉
+  const dirs = sortWorkDirs((cfg?.workDirs ?? []).filter((d) => d.trim()))
+  const savedDirs = (cfg?.launch.workDirs ?? []).filter((d) => dirs.includes(d))
+  const selectedDirs = pickDirs ?? savedDirs
+  // 主项目 = 第一个选中的；编排模式同样以这里的选择为执行目录
+  const baseWorkDir = selectedDirs[0] ?? ''
+
+  // 目录分组的顶部切换：全部 / 各分组 / 未分组；分组被删后自动回到「全部」
+  const dirGroups = cfg?.workDirGroups ?? []
+  const groupIdOf = new Map<string, string>()
+  for (const group of dirGroups) {
+    // 分组、目录列表与设置页必须共用 notes.dirKey：只去尾分隔符不转正斜杠会让同一目录出现两次
+    for (const dir of group.dirs) groupIdOf.set(dirKey(dir), group.id)
+  }
+  const activeGroup =
+    pickGroup === 'all' || pickGroup === 'ungrouped' || dirGroups.some((group) => group.id === pickGroup)
+      ? pickGroup
+      : 'all'
+  const groupMembers = (groupId: string): string[] => {
+    const group = dirGroups.find((item) => item.id === groupId)
+    if (!group) return []
+    return dirs.filter((dir) => group.dirs.some((member) => sameDir(member, dir)))
+  }
+  const ungroupedDirs = dirs.filter((dir) => !groupIdOf.has(dirKey(dir)))
+  const visibleDirs =
+    activeGroup === 'all'
+      ? dirs
+      : activeGroup === 'ungrouped'
+        ? ungroupedDirs
+        : groupMembers(activeGroup)
+
   // 换主项目就清空勾选：上一个目录的便签不该跟着注入到新目录的会话里
-  const mainDir = pickDirs === null ? (cfg?.launch.workDir ?? '') : (pickDirs[0] ?? '')
+  const mainDir = baseWorkDir
   useEffect(() => setCheckedNoteIds(new Set()), [mainDir])
 
   /**
@@ -107,24 +178,29 @@ export function LaunchPanel({ onNav, onLaunch, defaultDirs }: PanelProps): JSX.E
   }
 
   const installed = installedClis(clis)
-  const dirs = cfg.workDirs.filter((d) => d.trim())
-  // 上次选中的项目可能已经在设置页被删掉：不在列表里的直接丢掉
-  const savedDirs = cfg.launch.workDirs.filter((d) => dirs.includes(d))
-  const selectedDirs = pickDirs ?? savedDirs
-  // 主项目 = 第一个选中的，主终端在它里面跑；后面选的都是子项目
-  const workDir = selectedDirs[0] ?? ''
   const extraWorkDirs = selectedDirs.slice(1)
+  const effectiveWorkDir = baseWorkDir
+  const effectiveSelectedDirs = selectedDirs
+
   const availableProfiles = cfg.cliConfigs.filter((profile) =>
     installed.some((status) => status.id === profile.cli)
   )
   const savedMainAvailable = availableProfiles.some((profile) => profile.id === cfg.launch.mainCliId)
-  const profileId =
+  const baseProfileId =
     pickProfileId || (savedMainAvailable ? cfg.launch.mainCliId : '') || availableProfiles[0]?.id || ''
-  const mainProfile = cfg.cliConfigs.find((profile) => profile.id === profileId)
+  // 团队模式的主 CLI 由团队配置锁定；普通会话与编排会话都由这里选择
+  const effectiveProfileId = isTeamActive && selectedTeam?.mainProfileId
+    ? selectedTeam.mainProfileId
+    : baseProfileId
+  const mainProfile = cfg.cliConfigs.find((profile) => profile.id === effectiveProfileId)
   const mainLabels = mainProfile ? profileLabels(mainProfile, clis) : undefined
   const cliOk = !!mainProfile && availableProfiles.some((profile) => profile.id === mainProfile.id)
+  const mainCliStatus = clis.find((cli) => cli.id === mainProfile?.cli)
+  const mainPermissionOptions = mainCliStatus?.permissionOptions ?? []
+  const currentMainPermission =
+    mainPermissionOptions.find((opt) => opt.id === mainProfile?.permissionMode) ?? mainPermissionOptions[0]
   // 注入列表默认过滤已完成，与浮窗/管理页共用同一个「显示已完成」开关
-  const dirNotes = notesForDir(notes, workDir)
+  const dirNotes = notesForDir(notes, effectiveWorkDir)
   const availableNotes = notesShowDone() ? dirNotes : dirNotes.filter((note) => note.status !== 'done')
 
   const savePatch = (p: Partial<AppConfig>): void => {
@@ -137,6 +213,15 @@ export function LaunchPanel({ onNav, onLaunch, defaultDirs }: PanelProps): JSX.E
       .catch((e: unknown) => {
         setErr(`保存失败：${e instanceof Error ? e.message : String(e)}`)
       })
+  }
+
+  /** 统一就地修改某个 CLI 档案的运行权限并写盘持久化 */
+  const updateProfilePermission = (targetId: string, permissionMode: string): void => {
+    if (!cfg) return
+    const nextProfiles = cfg.cliConfigs.map((item) =>
+      item.id === targetId ? { ...item, permissionMode } : item
+    )
+    savePatch({ cliConfigs: nextProfiles })
   }
   const patchLaunch = (p: Partial<AppConfig['launch']>): void =>
     savePatch({ launch: { ...cfg.launch, ...p } })
@@ -160,20 +245,58 @@ export function LaunchPanel({ onNav, onLaunch, defaultDirs }: PanelProps): JSX.E
         const status = await probeWsl(true)
         if (!status.available) throw new Error('本机还没有可用的 WSL 发行版：先启动 WSL，再点「重新检测」或直接重试')
       }
-      // 项目与主 CLI 一起记住，下次进来直接是这次的组合
-      const launchConfig = { ...cfg.launch, mainCliId: mainProfile.id, workDir, workDirs: selectedDirs }
-      await saveConfig({ ...cfg, launch: launchConfig })
+      if (isFlowActive && selectedFlow) {
+        // 编排模式：记住本次选择的目录与编排；主 CLI 沿用下方选择，不覆盖普通会话的 mainCliId
+        await saveConfig({
+          ...cfg,
+          launch: {
+            ...cfg.launch,
+            workDir: effectiveWorkDir,
+            workDirs: effectiveSelectedDirs,
+            lastFlowId: selectedFlow.id,
+            lastTeamId: undefined
+          }
+        })
+      } else if (isTeamActive && selectedTeam) {
+        // 团队模式：记住本次选择的目录与团队；主 CLI 由团队锁定，不覆盖普通会话的 mainCliId
+        await saveConfig({
+          ...cfg,
+          launch: {
+            ...cfg.launch,
+            workDir: effectiveWorkDir,
+            workDirs: effectiveSelectedDirs,
+            lastTeamId: selectedTeam.id,
+            lastFlowId: undefined
+          }
+        })
+      } else {
+        // 普通会话：正常持久化目录与主 CLI，并清空 lastFlowId / lastTeamId
+        const launchConfig = {
+          ...cfg.launch,
+          mainCliId: mainProfile.id,
+          workDir: effectiveWorkDir,
+          workDirs: effectiveSelectedDirs,
+          lastFlowId: undefined,
+          lastTeamId: undefined
+        }
+        await saveConfig({ ...cfg, launch: launchConfig })
+      }
       // 勾选的便签随首条消息投递；不勾就按原来的空启动
       const picked = availableNotes.filter((note) => checkedNoteIds.has(note.id))
       const { text, omitted } = buildNotesPrompt(picked)
       if (omitted > 0) toast(`便签内容过长，已省略 ${omitted} 条`)
+      const effectivePicked = picked.slice(0, picked.length - omitted)
+      const flowTask = isFlowActive && effectivePicked[0] ? noteTaskName(effectivePicked[0]) : undefined
       onLaunch(
-        workDir,
+        effectiveWorkDir,
         mainProfile.id,
         mainProfile.cli,
         text || undefined,
-        picked.slice(0, picked.length - omitted).map((note) => note.id),
-        extraWorkDirs
+        effectivePicked.map((note) => note.id),
+        extraWorkDirs,
+        isFlowActive ? selectedFlow?.id : undefined,
+        isTeamActive ? selectedTeam?.id : undefined,
+        flowTask
       )
     } catch (e) {
       setErr(e instanceof Error ? e.message : String(e))
@@ -187,17 +310,136 @@ export function LaunchPanel({ onNav, onLaunch, defaultDirs }: PanelProps): JSX.E
       {clis.length === 0 && (
         <LoadingOverlay text="正在检测本机 CLI…" sub="检测完才能挑主 CLI 与子任务 CLI" />
       )}
+
+      <section className="section">
+        <div className="section-head">
+          <h2>编排方式</h2>
+          <span className="hint">
+            {isTeamActive
+              ? `已启用 CLI 团队「${selectedTeam!.name}」，主 CLI 按成员擅长自主调度子 CLI`
+              : isFlowActive
+                ? `已启用「${selectedFlow!.name}」，主 CLI 与工作目录在下方选择`
+                : '默认普通会话；选择已通过校验的编排或 CLI 团队可自动化串联多个 CLI'}
+          </span>
+          <span className="spacer" />
+          <button type="button" onClick={() => onNav('run')}>编排/团队管理</button>
+        </div>
+        <div className="launch-switch-group">
+          <button
+            type="button"
+            className={`launch-switch-pill ${!isFlowActive && !isTeamActive ? 'on' : ''}`}
+            onClick={() => {
+              setPickFlowId('')
+              setPickTeamId('')
+            }}
+          >
+            <b>普通会话</b>
+            <small>自由对话与分发</small>
+          </button>
+          {flows.map((f) => {
+            const errors = flowValidation.get(f.id) ?? []
+            const hasErr = errors.length > 0
+            return (
+              <button
+                key={f.id}
+                type="button"
+                className={`launch-switch-pill ${pickFlowId === f.id && !hasErr ? 'on' : ''} ${hasErr ? 'missing' : ''}`}
+                disabled={hasErr}
+                title={hasErr ? `不可用：${errors[0]}` : `启用编排「${f.name}」`}
+                onClick={() => {
+                  setPickTeamId('')
+                  setPickFlowId(f.id)
+                }}
+              >
+                <b>{f.name}</b>
+                <small>{hasErr ? '校验未通过' : '自动编排'}</small>
+              </button>
+            )
+          })}
+          {teams.map((team) => {
+            const errors = teamValidation.get(team.id) ?? []
+            const hasErr = errors.length > 0
+            return (
+              <button
+                key={team.id}
+                type="button"
+                className={`launch-switch-pill ${pickTeamId === team.id && !hasErr ? 'on' : ''} ${hasErr ? 'missing' : ''}`}
+                disabled={hasErr}
+                title={hasErr ? `不可用：${errors[0]}` : `启用 CLI 团队「${team.name}」`}
+                onClick={() => {
+                  setPickFlowId('')
+                  setPickTeamId(team.id)
+                }}
+              >
+                <b>{team.name}</b>
+                <small>{hasErr ? '校验未通过' : 'CLI 团队'}</small>
+              </button>
+            )
+          })}
+        </div>
+      </section>
+
       <section className="section">
         <div className="section-head">
           <h2>项目目录</h2>
-          <span className="hint">可多选：第一个是主项目（主终端在它里面跑），其余是子项目；再点一次取消选择</span>
+          <span className="hint">
+            {isFlowActive || isTeamActive
+              ? '编排/团队在选中的主项目中执行；可多选，第一个是主项目'
+              : '可多选：第一个是主项目（主终端在它里面跑），其余是子项目；再点一次取消选择'}
+          </span>
           <span className="spacer" />
           <button onClick={() => onNav('run')}>管理</button>
         </div>
         {dirs.length === 0 && <div className="empty">还没有工作目录 —— 到左侧「目录」页添加至少 1 个。</div>}
+        {dirGroups.length > 0 && (
+          <div className="pick-group-tabs" role="tablist" aria-label="按分组筛选项目目录">
+            <button
+              type="button"
+              role="tab"
+              aria-selected={activeGroup === 'all'}
+              className={`pick-group-tab ${activeGroup === 'all' ? 'on' : ''}`}
+              onClick={() => setPickGroup('all')}
+            >
+              全部
+              <span className="pick-group-count">{dirs.length}</span>
+            </button>
+            {dirGroups.map((group) => {
+              const count = groupMembers(group.id).length
+              return (
+                <button
+                  key={group.id}
+                  type="button"
+                  role="tab"
+                  aria-selected={activeGroup === group.id}
+                  className={`pick-group-tab ${activeGroup === group.id ? 'on' : ''}`}
+                  onClick={() => setPickGroup(group.id)}
+                  title={group.name}
+                >
+                  {group.name}
+                  <span className="pick-group-count">{count}</span>
+                </button>
+              )
+            })}
+            {ungroupedDirs.length > 0 && (
+              <button
+                type="button"
+                role="tab"
+                aria-selected={activeGroup === 'ungrouped'}
+                className={`pick-group-tab ${activeGroup === 'ungrouped' ? 'on' : ''}`}
+                onClick={() => setPickGroup('ungrouped')}
+              >
+                未分组
+                <span className="pick-group-count">{ungroupedDirs.length}</span>
+              </button>
+            )}
+          </div>
+        )}
+        {dirs.length > 0 && visibleDirs.length === 0 && (
+          <div className="empty">这个分组还没有目录 —— 到设置页「目录」把项目移进来。</div>
+        )}
         <div className="pick-grid">
-          {dirs.map((d) => {
-            const index = selectedDirs.indexOf(d)
+          {visibleDirs.map((d) => {
+            const index = effectiveSelectedDirs.indexOf(d)
             const on = index >= 0
             return (
               <button
@@ -227,20 +469,47 @@ export function LaunchPanel({ onNav, onLaunch, defaultDirs }: PanelProps): JSX.E
       <section className="section">
         <div className="section-head">
           <h2>主 CLI</h2>
-          <span className="hint">从设置页配置的 CLI 中选择一个</span>
+          <span className="hint">
+            {isTeamActive
+              ? `已按团队「${selectedTeam!.name}」锁定主 CLI`
+              : isFlowActive
+                ? '编排会话的主 CLI 由这里选择（负责总结与归档）'
+                : '从设置页配置的 CLI 中选择一个'}
+          </span>
           <span className="spacer" />
           <button onClick={() => onNav('run')}>编辑配置</button>
         </div>
         <ProfileChoiceGrid
           profiles={cfg.cliConfigs}
           clis={clis}
-          selectedIds={profileId ? [profileId] : []}
+          selectedIds={effectiveProfileId ? [effectiveProfileId] : []}
           onChange={(ids) => {
+            if (isTeamActive) return
             const id = ids[0] ?? ''
             setPickProfileId(id)
             patchLaunch({ mainCliId: id })
           }}
         />
+        {mainProfile && mainPermissionOptions.length > 0 && (
+          <div className="main-cli-permission-bar">
+            <span className="perm-label">运行权限</span>
+            <select
+              className={`main-permission-select ${currentMainPermission?.dangerous ? 'danger-select' : ''}`}
+              value={mainProfile.permissionMode}
+              title={currentMainPermission?.description}
+              onChange={(e) => updateProfilePermission(mainProfile.id, e.target.value)}
+            >
+              {mainPermissionOptions.map((opt) => (
+                <option key={opt.id} value={opt.id}>
+                  {opt.label}{opt.dangerous ? '（高危）' : ''}
+                </option>
+              ))}
+            </select>
+            {currentMainPermission?.description && (
+              <span className="perm-desc">{currentMainPermission.description}</span>
+            )}
+          </div>
+        )}
       </section>
 
       <section className="section">
@@ -288,56 +557,65 @@ export function LaunchPanel({ onNav, onLaunch, defaultDirs }: PanelProps): JSX.E
         )}
       </section>
 
-      <TaskSelectionSection
-        title="方案校验"
-        command="myclis-design"
-        hint="可多选"
-        profiles={cfg.cliConfigs}
-        clis={clis}
-        selectedIds={cfg.launch.designCliIds}
-        multiple
-        onChange={(designCliIds) => patchLaunch({ designCliIds })}
-      />
+      {/* 命令块只服务普通会话的自由对话；编排与团队模式下子任务由主 CLI 自主安排，不再展示 */}
+      {!isFlowActive && !isTeamActive && (
+        <div className="launch-tasks-grid">
+          <TaskSelectionSection
+            title="方案校验"
+            command="myclis-design"
+            hint="可多选"
+            profiles={cfg.cliConfigs}
+            clis={clis}
+            selectedIds={cfg.launch.designCliIds}
+            multiple
+            onChange={(designCliIds) => patchLaunch({ designCliIds })}
+            onPermissionChange={updateProfilePermission}
+          />
 
-      <TaskSelectionSection
-        title="代码编写"
-        command="myclis-code"
-        hint="可多选；按模块拆分，一个 CLI 一份开发文档"
-        profiles={cfg.cliConfigs}
-        clis={clis}
-        selectedIds={cfg.launch.codeWriterCliIds}
-        multiple
-        onChange={(codeWriterCliIds) => patchLaunch({ codeWriterCliIds })}
-      />
+          <TaskSelectionSection
+            title="代码编写"
+            command="myclis-code"
+            hint="可多选；按模块拆分，一个 CLI 一份开发文档"
+            profiles={cfg.cliConfigs}
+            clis={clis}
+            selectedIds={cfg.launch.codeWriterCliIds}
+            multiple
+            onChange={(codeWriterCliIds) => patchLaunch({ codeWriterCliIds })}
+            onPermissionChange={updateProfilePermission}
+          />
 
-      <TaskSelectionSection
-        title="代码检查"
-        command="myclis-review"
-        hint="可多选"
-        profiles={cfg.cliConfigs}
-        clis={clis}
-        selectedIds={cfg.launch.codeReviewCliIds}
-        multiple
-        onChange={(codeReviewCliIds) => patchLaunch({ codeReviewCliIds })}
-      />
+          <TaskSelectionSection
+            title="代码检查"
+            command="myclis-review"
+            hint="可多选"
+            profiles={cfg.cliConfigs}
+            clis={clis}
+            selectedIds={cfg.launch.codeReviewCliIds}
+            multiple
+            onChange={(codeReviewCliIds) => patchLaunch({ codeReviewCliIds })}
+            onPermissionChange={updateProfilePermission}
+          />
 
-      {cfg.commands.filter((command) => command.enabled && !command.builtinKind).map((command) => (
-        <TaskSelectionSection
-          key={command.id}
-          title={command.name}
-          command={command.name}
-          hint={command.allowChildClis === true
-            ? '可多选；已允许自主调用子 CLI，选择在下次主会话生效'
-            : '可先多选 CLI；未开启「允许自主调用子 CLI」时不会调度，开启后下次主会话生效'}
-          profiles={cfg.cliConfigs}
-          clis={clis}
-          selectedIds={command.childCliIds ?? []}
-          multiple
-          onChange={(childCliIds) => savePatch({
-            commands: cfg.commands.map((item) => item.id === command.id ? { ...item, childCliIds } : item)
-          })}
-        />
-      ))}
+          {cfg.commands.filter((command) => command.enabled && !command.builtinKind).map((command) => (
+            <TaskSelectionSection
+              key={command.id}
+              title={command.name}
+              command={command.name}
+              hint={command.allowChildClis === true
+                ? '可多选；已允许自主调用子 CLI，选择在下次主会话生效'
+                : '可先多选 CLI'}
+              profiles={cfg.cliConfigs}
+              clis={clis}
+              selectedIds={command.childCliIds ?? []}
+              multiple
+              onChange={(childCliIds) => savePatch({
+                commands: cfg.commands.map((item) => item.id === command.id ? { ...item, childCliIds } : item)
+              })}
+              onPermissionChange={updateProfilePermission}
+            />
+          ))}
+        </div>
+      )}
 
       <section className="section">
         <div className="section-head">
@@ -382,12 +660,15 @@ export function LaunchPanel({ onNav, onLaunch, defaultDirs }: PanelProps): JSX.E
 
       <div className="launch-actions">
         <div className="launch-sum">
-          {workDir && cliOk ? (
+          {effectiveWorkDir && cliOk ? (
             <>
               <b>{mainLabels?.label ?? ''}</b>
-              <span className="dim"> · {workDir}</span>
+              <span className="dim"> · {effectiveWorkDir}</span>
               {extraWorkDirs.length > 0 && (
                 <span className="dim"> · 子项目 {extraWorkDirs.length} 个</span>
+              )}
+              {isTeamActive && selectedTeam && (
+                <span className="dim"> · 团队 {selectedTeam.members.length} 人</span>
               )}
               <span className="dim">
                 {' · '}
@@ -402,7 +683,7 @@ export function LaunchPanel({ onNav, onLaunch, defaultDirs }: PanelProps): JSX.E
         </div>
         <button
           className="primary lg"
-          disabled={!workDir || !cliOk || busy}
+          disabled={!effectiveWorkDir || !cliOk || busy}
           onClick={() => void launch()}
         >
           {busy ? '启动中…' : '启动 →'}
@@ -467,6 +748,7 @@ function TaskSelectionSection(props: {
   selectedIds: string[]
   multiple?: boolean
   onChange: (ids: string[]) => void
+  onPermissionChange?: (profileId: string, permissionMode: string) => void
 }): JSX.Element {
   const [picking, setPicking] = useState(false)
   const remove = (id: string): void => props.onChange(props.selectedIds.filter((x) => x !== id))
@@ -484,12 +766,16 @@ function TaskSelectionSection(props: {
         <div className="hint">点「+ 添加 CLI」添加</div>
       ) : (
         <div className="selected-list">
-          {props.selectedIds.map((id, i) => {
+          {props.selectedIds.map((id) => {
             const profile = props.profiles.find((item) => item.id === id)
             if (!profile) return null
-            const { permissionLabel, label } = profileLabels(profile, props.clis)
+            const { label } = profileLabels(profile, props.clis)
             // 没装上的留着可取消，但要让人看出来它这会儿跑不了
             const missing = !props.clis.find((item) => item.id === profile.cli)?.installed
+            const status = props.clis.find((item) => item.id === profile.cli)
+            const permissionOptions = status?.permissionOptions ?? []
+            const currentPermission =
+              permissionOptions.find((opt) => opt.id === profile.permissionMode) ?? permissionOptions[0]
             return (
               <div key={id} className={`selected-row${missing ? ' missing' : ''}`}>
                 {/* 只按勾选注入：取消勾选就等于从这里移除，不用再点删除 */}
@@ -500,12 +786,33 @@ function TaskSelectionSection(props: {
                   aria-label={`取消勾选 ${label}`}
                   onChange={() => remove(id)}
                 />
-                <span className="seq">{i + 1}</span>
-                <b>{label}</b>
-                <small>
-                  {profile.model || '默认模型'} · {permissionLabel}
-                  {missing ? ' · 未检测到' : ''}
-                </small>
+                <span className="selected-row-info">
+                  <b>{label}</b>
+                  <small>
+                    {profile.model || '默认模型'}
+                    {missing ? ' · 未检测到' : ''}
+                  </small>
+                </span>
+                {permissionOptions.length > 0 && props.onPermissionChange && (
+                  <div className="row-permission-cell">
+                    <select
+                      className={`row-permission-select ${currentPermission?.dangerous ? 'danger-select' : ''}`}
+                      value={profile.permissionMode}
+                      title={
+                        currentPermission?.description
+                          ? `运行权限：${currentPermission.label} · ${currentPermission.description}`
+                          : `运行权限：${currentPermission?.label ?? profile.permissionMode}`
+                      }
+                      onChange={(e) => props.onPermissionChange?.(profile.id, e.target.value)}
+                    >
+                      {permissionOptions.map((opt) => (
+                        <option key={opt.id} value={opt.id}>
+                          {opt.label}{opt.dangerous ? '（高危）' : ''}
+                        </option>
+                      ))}
+                    </select>
+                  </div>
+                )}
               </div>
             )
           })}

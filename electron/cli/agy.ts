@@ -9,14 +9,19 @@ const homeRoot = (home: string): string => join(home, '.gemini', 'antigravity-cl
 /** 全局 customization root：实测只有这里放的 hooks.json 与 skills 会被加载 */
 const configRoot = (home: string): string => join(home, '.gemini', 'config')
 
+function agyPermissionFlags(permissionMode?: string): string[] {
+  if (permissionMode === 'sandbox') return ['--sandbox']
+  if (permissionMode === 'plan') return ['--mode', 'plan']
+  if (permissionMode === 'acceptEdits') return ['--mode', 'accept-edits']
+  if (permissionMode === 'skipPermissions') return ['--dangerously-skip-permissions']
+  return []
+}
+
 function agyFlags(model: string, permissionMode?: string): string[] {
   const flags = model ? ['--model', model] : []
-  if (permissionMode === 'sandbox') return [...flags, '--sandbox']
-  if (permissionMode === 'plan') return [...flags, '--mode', 'plan']
-  if (permissionMode === 'acceptEdits') return [...flags, '--mode', 'accept-edits']
-  if (permissionMode === 'skipPermissions') return [...flags, '--dangerously-skip-permissions']
-  return flags
+  return [...flags, ...agyPermissionFlags(permissionMode)]
 }
+
 
 /**
  * 实测（1.3.0）：`-i` 是「带初始提示进交互会话」，提示必须紧跟参数之后，所以别的 flags 一律排在它前面；
@@ -283,12 +288,12 @@ export const agyAdapter: CliAdapter = {
   ],
   // agy 没有追加系统提示的参数：启动注入由 rulesFile（~/.gemini/GEMINI.md）承载，命令行不掺东西
   launchArgs: (bin, model, permissionMode) => [bin, ...agyFlags(model, permissionMode)],
-  // 恢复会话用的是 --conversation；没有预分配 id 的参数，新会话的 id 靠观测补
-  resumeArgs: (bin, model, permissionMode, sessionId) => [
+  // 恢复会话用的是 --conversation；历史会话内部已持久化原模型，不强制覆盖 --model，避免启动初期模型解析未就绪导致 plan model 错误
+  resumeArgs: (bin, _model, permissionMode, sessionId) => [
     bin,
     '--conversation',
     sessionId,
-    ...agyFlags(model, permissionMode)
+    ...agyPermissionFlags(permissionMode)
   ],
   skillTargets: (home) => [{ kind: 'skills', dir: join(configRoot(home), 'skills') }],
   /**
@@ -338,8 +343,8 @@ export const agyAdapter: CliAdapter = {
     if (depth === 1) return name === '.system_generated'
     return depth === 2 && name === 'logs'
   },
-  // chunks/ 下的分片同样叫 transcript_full.jsonl，靠父目录名区分，文件名不含 id
-  sessionFileMatch: () => /^transcript_full\.jsonl$/i,
+  // 兼容完整版 transcript_full.jsonl 与紧凑版/初期 transcript.jsonl
+  sessionFileMatch: () => /^transcript(?:_full)?\.jsonl$/i,
   parseTranscript: (line, out) => {
     const ts = stamp(line.created_at)
     const type = str(line.type)
