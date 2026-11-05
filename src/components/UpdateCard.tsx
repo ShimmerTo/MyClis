@@ -1,7 +1,7 @@
 import { useEffect, useState } from 'react'
 import type { UpdateConfig } from '@shared/types'
 import { Section } from './SettingsSections'
-import { toast } from './ToastHost'
+import { toast, toastFail } from './ToastHost'
 import { useUpdateState } from '../store'
 
 interface Props {
@@ -47,7 +47,7 @@ export function UpdateCard({ config, onChange }: Props): JSX.Element {
       } else if (kind === 'download') await window.clichilds.updateDownload()
       else await window.clichilds.updateInstall()
     } catch (error) {
-      toast(errorText(error))
+      toastFail(errorText(error))
     } finally {
       setBusy(null)
     }
@@ -133,7 +133,7 @@ export function UpdateCard({ config, onChange }: Props): JSX.Element {
             )}
             <button
               type="button"
-              onClick={() => void window.clichilds.externalOpen(latest.releaseUrl).catch((error: unknown) => toast(errorText(error)))}
+              onClick={() => void window.clichilds.externalOpen(latest.releaseUrl).catch((error: unknown) => toastFail(errorText(error)))}
             >
               打开 Release
             </button>

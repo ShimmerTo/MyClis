@@ -115,6 +115,8 @@ export class HistoryStore {
         // 子项目跟着这次启动的选择走；resume 没带新的就沿用原来那条对话的归属
         extraWorkDirs: info.extraWorkDirs ?? prior.extraWorkDirs,
         shell: info.shell,
+        // resume 没带新的发行版时沿用原来那条对话的归属
+        wslDistro: info.wslDistro ?? prior.wslDistro,
         flowId: extra.flowId ?? prior.flowId,
         flowTask: extra.flowTask ?? prior.flowTask,
         teamId: extra.teamId ?? prior.teamId,
@@ -135,6 +137,7 @@ export class HistoryStore {
         workDir: info.workDir,
         extraWorkDirs: info.extraWorkDirs,
         shell: info.shell,
+        wslDistro: info.wslDistro,
         startedAt: Date.now(),
         resumedFrom: extra.resumedFrom,
         flowId: extra.flowId,

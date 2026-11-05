@@ -135,17 +135,16 @@ function indexFile(db: SqliteDb, projectKey: string, kind: string, filePath: str
   return 1
 }
 
-/** 收集要索引的文件：全局规则/画像 + 当前项目规则/任务归档 */
+/**
+ * 收集要索引的文件：只索引当前项目的任务归档。
+ * 规则与画像已迁到 memory_entries，检索直接查库（与启动注入同源），
+ * 再把 Markdown 镜像收进索引会在冲突屏蔽/待导入期间搜到已删或已改的旧规则。
+ */
 function collectFiles(cfg: AppConfig, workDir: string): { projectKey: string; kind: string; path: string }[] {
-  const globalDir = resolveGlobalMemoryDir(cfg)
   const projectDir = workDir ? resolveProjectMemoryDir(cfg, workDir) : ''
-  const out: { projectKey: string; kind: string; path: string }[] = [
-    { projectKey: GLOBAL_KEY, kind: 'pitfall', path: join(globalDir, 'PITFALLS.md') },
-    { projectKey: GLOBAL_KEY, kind: 'user', path: join(globalDir, 'USER.md') }
-  ]
+  const out: { projectKey: string; kind: string; path: string }[] = []
   if (projectDir) {
     const projectKey = getProjectFolderSlug(workDir)
-    out.push({ projectKey, kind: 'pitfall', path: join(projectDir, 'PITFALLS.md') })
     const tasksDir = join(projectDir, 'tasks')
     if (existsSync(tasksDir)) {
       for (const name of readdirSync(tasksDir)) {
@@ -165,19 +164,22 @@ export function ensureMemoryIndex(cfg: AppConfig, workDir: string): { ok: boolea
   if (!db) return { ok: false, updated: 0, docs: 0, path }
   let updated = 0
   try {
-    // 文件被删除或改名后，files 表里的旧行会让索引永远留着已经不存在的内容
+    const files = collectFiles(cfg, workDir)
+    const wanted = new Set(files.map((file) => file.path))
+    // 文件被删除、改名，或已不再属于索引范围（规则镜像改由条目库检索）时，
+    // files 表里的旧行必须一并清掉，否则索引会一直留着过期内容。
     const projectKey = workDir ? getProjectFolderSlug(workDir) : ''
     const known = db.prepare('SELECT project_key, path FROM files WHERE project_key IN (?, ?)').all(
       GLOBAL_KEY,
       projectKey
     ) as { project_key: string; path: string }[]
     for (const row of known) {
-      if (!existsSync(row.path)) {
+      if (!wanted.has(row.path) || !existsSync(row.path)) {
         dropFileDocs(db, row.project_key, row.path)
         updated += 1
       }
     }
-    for (const file of collectFiles(cfg, workDir)) {
+    for (const file of files) {
       if (!existsSync(file.path)) continue
       updated += indexFile(db, file.projectKey, file.kind, file.path)
     }

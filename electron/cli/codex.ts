@@ -1,4 +1,5 @@
 import { join } from 'path'
+import type { CliDetectedModel } from '../../shared/types'
 import { MODEL_TEST_PROMPT } from './types'
 import type { CliAdapter, DeliveryProfile } from './types'
 import { asRecord, num, stamp, str, toolLine, tryParse } from './transcript'
@@ -38,6 +39,31 @@ const codexDelivery: DeliveryProfile = {
   allowSilentFallback: true,
   // 判据跑在去掉空白的文本上，所以词间一律用 \s*
   foldedEcho: /\[\s*Pasted\s*Content\s*\d+/i
+}
+
+/**
+ * 解析 `codex debug models` 的 JSON 目录：顶层 { models: [...] }。
+ * 只取 visibility === 'list' 的（hide 是官方隐藏项，不该出现在可选清单里），按 priority 升序；
+ * id 用 slug（--model 认这个），展示名用 display_name。JSON 坏掉时直接抛错，
+ * 由通用层转成「解析输出失败」的中文提示。
+ */
+function parseCodexModels(stdout: string): CliDetectedModel[] {
+  const parsed = JSON.parse(stdout) as { models?: unknown }
+  const list = Array.isArray(parsed?.models) ? parsed.models : []
+  const picked: { id: string; label: string; priority: number }[] = []
+  for (const item of list) {
+    const row = item && typeof item === 'object' ? (item as Record<string, unknown>) : undefined
+    if (!row || row.visibility !== 'list') continue
+    const id = str(row.slug)
+    if (!id) continue
+    picked.push({
+      id,
+      label: str(row.display_name) || id,
+      priority: typeof row.priority === 'number' ? row.priority : Number.MAX_SAFE_INTEGER
+    })
+  }
+  picked.sort((a, b) => a.priority - b.priority)
+  return picked.map(({ id, label }) => ({ id, label }))
 }
 
 export const codexAdapter: CliAdapter = {
@@ -89,6 +115,8 @@ export const codexAdapter: CliAdapter = {
     PostToolUse: { cliEvent: 'PostToolUse' },
     PermissionRequest: { cliEvent: 'PermissionRequest' }
   },
+  // 官方列模型：`codex debug models`（帮助里写的是 Render the raw model catalog as JSON）
+  modelCatalog: { args: (bin) => [bin, 'debug', 'models'], parse: parseCodexModels },
   // exec 是非交互入口；工作目录可能在非 git 仓库下（测试跑在临时目录），要跳过仓库检查
   testArgs: (bin, model) => [
     bin,
@@ -96,6 +124,17 @@ export const codexAdapter: CliAdapter = {
     '--skip-git-repo-check',
     ...(model ? ['--model', model] : []),
     MODEL_TEST_PROMPT
+  ],
+  // 一次性格式优化：不依赖 @ 展开，read-only 沙箱允许模型自己用 shell 读任务文件
+  oneShotArgs: (bin, model, ref) => [
+    bin,
+    'exec',
+    '--ephemeral',
+    '--sandbox',
+    'read-only',
+    '--skip-git-repo-check',
+    ...(model ? ['--model', model] : []),
+    `${ref.lead} Use your shell tool to read ${ref.file}.`
   ],
   // 目录信任/继续提示一律回车取默认项；TERM=dumb 的 "Continue anyway? [y/N]" 要先答 y
   startupHandshake: (screen) => {

@@ -55,14 +55,8 @@
 /* 右上角短时提示：连接测试结果等，停留到点自动消失，也可手动关掉。
    top 要让开右上角原生窗口按钮（最小化/最大化/关闭画在网页内容之上，压不住），否则会叠在按钮下面。 */
 .ssh-toasts { position: fixed; top: 46px; right: 16px; z-index: 2147483000; display: flex; flex-direction: column; gap: 8px; max-width: 360px; }
-.ssh-toast { display: flex; align-items: center; gap: 10px; padding: 9px 12px; border: 1px solid var(--border); border-radius: 6px; background: var(--bg-panel); box-shadow: 0 4px 14px rgba(0, 0, 0, .28); font-size: 13px; }
-.ssh-toast span { flex: 1; overflow-wrap: anywhere; }
-.ssh-toast button { width: auto; height: auto; min-height: 0; padding: 0 2px; border: 0; background: transparent; color: var(--text-dim); font-size: 13px; }
-.ssh-toast button:hover { border: 0; background: transparent; color: var(--text); }
-.ssh-toast-success { border-left: 3px solid var(--ok); }
-.ssh-toast-success span { color: var(--ok); }
-.ssh-toast-error { border-left: 3px solid var(--err, var(--warn)); }
-.ssh-toast-info { border-left: 3px solid var(--text-dim); }
+.ssh-toasts .app-toast { width: 100%; }
+.ssh-toasts .app-toast-text { flex: 1; overflow-wrap: anywhere; }
 /* 测试连接进行中的转圈指示 */
 .ssh-spinner { display: inline-block; width: 12px; height: 12px; margin-right: 6px; vertical-align: -2px; border: 1.5px solid currentColor; border-right-color: transparent; border-radius: 50%; animation: ssh-spin .7s linear infinite; }
 @keyframes ssh-spin { to { transform: rotate(360deg); } }

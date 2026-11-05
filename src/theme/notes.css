@@ -1,5 +1,7 @@
 select.note-status,
-.note-item select.note-status {
+.note-item select.note-status,
+button.note-status,
+.note-item button.note-status {
   flex: 0 0 auto;
   height: 22px;
   padding: 0 4px;
@@ -12,19 +14,29 @@ select.note-status,
   cursor: pointer;
 }
 select.note-status:hover,
-.note-item select.note-status:hover { background: transparent; color: var(--text); }
+.note-item select.note-status:hover,
+button.note-status:hover,
+.note-item button.note-status:hover { background: transparent; color: var(--text); }
 select.note-status:focus,
-.note-item select.note-status:focus { border: 0; box-shadow: none; }
+.note-item select.note-status:focus,
+button.note-status:focus,
+.note-item button.note-status:focus { border: 0; box-shadow: none; }
 /* 切状态时不画焦点框：下拉开了又合、边框跟着亮一下，这一行是高频操作受不了闪烁 */
 select.note-status:focus-visible,
-.note-item select.note-status:focus-visible { outline: none; }
+.note-item select.note-status:focus-visible,
+button.note-status:focus-visible,
+.note-item button.note-status:focus-visible { outline: none; }
 select.note-status:disabled,
-.note-item select.note-status:disabled { opacity: .5; cursor: default; }
+.note-item select.note-status:disabled,
+button.note-status:disabled,
+.note-item button.note-status:disabled { opacity: .5; cursor: default; }
 .note-status option { background: var(--bg-panel); color: var(--text); font-size: 12px; padding: 4px 8px; }
-.note-status.doing { color: var(--note-doing); }
-.note-status.testing, .note-item.status-testing .note-title, .note-item.status-testing .note-body { color: var(--warn); }
-.note-status.done { color: var(--note-done); }
+.note-status.doing, .note-status.doing .select-combo-text { color: var(--note-doing); }
+.note-status.testing, .note-status.testing .select-combo-text, .note-item.status-testing .note-title, .note-item.status-testing .note-body { color: var(--warn); }
+.note-status.done, .note-status.done .select-combo-text { color: var(--note-done); }
 .notes-group-head .spacer, .notes-toolbar .spacer { flex: 1; }
+/* 便签页顶部的工作目录分组切换：沿用通用 dir-group-tabs 样式，只固定自身高度 */
+.notes-dir-tabs { flex: 0 0 auto; }
 /* 行尾这一组（条数 + 状态筛选 + 四个图标）抱成一团再贴右：
    表头挤到换行时，散着的元素会掉到第二行的行首，整组有了 margin-left:auto 才永远贴着右边 */
 .notes-group-tail { display: inline-flex; align-items: center; gap: 8px; flex: 0 0 auto; margin-left: auto; }
@@ -159,7 +171,6 @@ button.note-drag:focus-visible {
   border-color: transparent;
 }
 .note-execution { border: 0; background: transparent; color: var(--accent); font-size: 10px; max-width: 200px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; padding: 0 3px; }
-.notes-toast { top: 46px; bottom: auto; right: 16px; left: auto; transform: none; }
 .cli-management { display: flex; flex-wrap: wrap; gap: 6px; align-items: center; margin-top: 8px; font-size: 11px; }
 .cli-management .error { flex-basis: 100%; white-space: normal; }
 button.cli-action { display: inline-flex; align-items: center; justify-content: center; min-width: 28px; height: 20px; padding: 0 3px; font-size: 11px; }

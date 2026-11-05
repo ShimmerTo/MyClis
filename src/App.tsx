@@ -7,13 +7,15 @@ import SshPage from './pages/SshPage'
 import DatabasePage from './database/DatabasePage'
 import ComputerPage from './pages/ComputerPage'
 import MemoryPage from './pages/MemoryPage'
+import ScheduledTasksPage from './pages/ScheduledTasksPage'
+import PromptsPage from './pages/PromptsPage'
 import { DatabaseHost } from './database/DatabaseHost'
 import WelcomePage from './pages/WelcomePage'
 import WorkbenchPage from './pages/WorkbenchPage'
 import { applyTheme, useSessions, useSettings } from './store'
 import { ErrorBoundary } from './components/ErrorBoundary'
 import { ShellRail, WindowBar } from './components/AppShell'
-import { toast, ToastHost } from './components/ToastHost'
+import { toastFail, ToastHost } from './components/ToastHost'
 import { ipcErrorText } from './notes'
 import { NewTabModal } from './components/NewTabModal'
 import { LaunchModal } from './components/LaunchModal'
@@ -216,6 +218,14 @@ export default function App(): JSX.Element {
     resumeSession(detail.cwd, profile.id, profile.cli, detail.nativeSessionId)
   }
 
+  /** 历史详情里「恢复会话并继续 / 重试」是否可用：不能恢复时把原因透给运行画布，别给点了没反应的按钮 */
+  const flowResumeReason = detail && cfg
+    ? detail.record?.flowId && !cfg.flows.some((flow) => flow.id === detail.record?.flowId)
+      // 恢复会话时引擎按 flowId 找当前配置：编排已被删掉就恢复不出运行上下文，画布会直接退回普通会话
+      ? '原编排配置已删除，无法恢复运行上下文'
+      : reasonOf(detail, targetOf(detail, cfg, clis), clis, cfg.terminal)
+    : ''
+
   /**
    * 「用其他 CLI 继续」：先把被交接会话的问答整理成 txt 落盘，
    * 再用选定的目录/CLI 开一个新会话，并把「当前任务完成的历史记录：<path>，请继续完成」投进去。
@@ -226,7 +236,9 @@ export default function App(): JSX.Element {
     const page = await window.clichilds.transcriptRead({
       cli: tab.cli,
       nativeSessionId: tab.nativeSessionId,
-      cwd: tab.cwd
+      cwd: tab.cwd,
+      shell: tab.shell,
+      wslDistro: tab.wslDistro
     })
     const text = buildHandoffText(
       { label: tab.label, cli: tab.cli, cwd: tab.cwd, nativeSessionId: tab.nativeSessionId },
@@ -252,7 +264,7 @@ export default function App(): JSX.Element {
         plainLabel: 'PowerShell'
       })
     } catch (error: unknown) {
-      toast(ipcErrorText(error))
+      toastFail(ipcErrorText(error))
     }
   }
 
@@ -290,6 +302,7 @@ export default function App(): JSX.Element {
           // 编排会话的历史详情直接回放运行画布：运行上下文已卸载，改读会话目录里的归档。
           // 归档缺失/损坏时由空态回调切到下面的对话正文，不能把详情做成死路。
           <FlowRunner
+            key={detail.record.sessionId}
             sessionId={detail.record.sessionId}
             sessions={[]}
             archive={{
@@ -298,6 +311,9 @@ export default function App(): JSX.Element {
             }}
             onExit={() => setDetail(null)}
             onShowTranscript={() => setTranscriptDetailId(detail.record?.sessionId ?? null)}
+            // 会话已结束（非实时）且档案/环境允许恢复时，失败节点才有「恢复会话并重试」入口
+            onResumeSession={detail.live || flowResumeReason ? undefined : resumeDetail}
+            resumeBlockedReason={flowResumeReason || undefined}
           />
         ) : (
           <TranscriptModal
@@ -343,6 +359,10 @@ export default function App(): JSX.Element {
     <ComputerPage onNav={setView} />
   ) : view === 'memory' ? (
     <MemoryPage onNav={setView} />
+  ) : view === 'schedules' ? (
+    <ScheduledTasksPage onNav={setView} />
+  ) : view === 'knowledge' ? (
+    <PromptsPage onNav={setView} />
   ) : (
     <SettingsPage view={view} onNav={setView} onOpenTerminal={openDirTerminal} />
   )

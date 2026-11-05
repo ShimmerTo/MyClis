@@ -10,6 +10,7 @@ import {
 } from '../notes'
 import { ProfileChoiceGrid } from './ProfileChoiceGrid'
 import { toast } from './ToastHost'
+import { SelectCombo } from './SelectCombo'
 import { adoptConfig, saveConfig, useSettings } from '../store'
 
 interface Props {
@@ -86,11 +87,18 @@ export function NewTabModal(props: Props): JSX.Element {
    */
   const [lastExec] = useState(() => readNoteExecPref())
   const [workDir, setWorkDir] = useState(() => {
+    // 便签执行：调用方按便签归属算好的目录必须优先 —— 从哪个目录的便签发起就在哪个目录跑，
+    // 不能被「上次执行记住的目录」抢走（用户选了别的目录的便签却弹回上次的目录就是这个坑）。
+    // 只有便签落在默认逻辑分组（没有真实归属目录）时才回落到记住的偏好，普通新会话不受影响。
+    const preferred = props.defaultWorkDir.trim() && !sameDir(props.defaultWorkDir, DEFAULT_NOTES_DIR)
+      ? workDirs.find((dir) => sameDir(dir, props.defaultWorkDir)) ?? props.defaultWorkDir
+      : ''
+    if (preferred) return preferred
     if (executionMode) {
       const saved = workDirs.find((dir) => sameDir(dir, lastExec.workDir))
       if (saved) return saved
     }
-    return props.defaultWorkDir.trim() && !sameDir(props.defaultWorkDir, DEFAULT_NOTES_DIR) ? props.defaultWorkDir : workDirs[0] ?? ''
+    return (cfg?.launch.workDir && workDirs.find((dir) => sameDir(dir, cfg.launch.workDir))) ?? workDirs[0] ?? ''
   })
   const [profileId, setProfileId] = useState(() => {
     const available = props.profiles.filter((profile) => props.clis.some((cli) => cli.id === profile.cli && cli.installed))
@@ -361,19 +369,17 @@ export function NewTabModal(props: Props): JSX.Element {
             {profile && permissionOptions.length > 0 && (
               <div className="main-cli-permission-bar">
                 <span className="perm-label">运行权限</span>
-                <select
+                <SelectCombo
                   className={`main-permission-select ${currentPermission?.dangerous ? 'danger-select' : ''}`}
                   value={currentPermissionMode}
                   title={currentPermission?.description}
                   disabled={busy}
-                  onChange={(e) => void updateProfilePermission(profile.id, e.target.value)}
-                >
-                  {permissionOptions.map((opt) => (
-                    <option key={opt.id} value={opt.id}>
-                      {opt.label}{opt.dangerous ? '（高危）' : ''}
-                    </option>
-                  ))}
-                </select>
+                  onChange={(val) => void updateProfilePermission(profile.id, val)}
+                  options={permissionOptions.map((opt) => ({
+                    value: opt.id,
+                    label: `${opt.label}${opt.dangerous ? '（高危）' : ''}`
+                  }))}
+                />
                 {currentPermission?.description && (
                   <span className="perm-desc">{currentPermission.description}</span>
                 )}

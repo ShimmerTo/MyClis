@@ -1,10 +1,8 @@
-import { useEffect, useState } from 'react'
-// eslint-disable-next-line import/default
-import ReactMarkdown from 'react-markdown'
-import remarkGfm from 'remark-gfm'
+import { useEffect, useMemo, useState } from 'react'
 import type { Note, NoteAssetResult } from '@shared/types'
 import { bytesText } from '../notes'
-import { toast } from './ToastHost'
+import { MarkdownView } from './MarkdownView'
+import { toastFail } from './ToastHost'
 import { UrlPreview } from './UrlPreview'
 
 function errorText(error: unknown): string {
@@ -21,6 +19,12 @@ function errorText(error: unknown): string {
 export function NoteMedia({ note }: { note: Note }): JSX.Element {
   const [asset, setAsset] = useState<NoteAssetResult | null>(null)
   const [error, setError] = useState('')
+  // 便签正文里的本地图片统一走主进程读成 dataUrl
+  const resolveImage = useMemo(
+    () => (src: string) =>
+      window.clichilds.notesInlineImage({ src, workDir: note.workDir }).then((result) => result.dataUrl),
+    [note.workDir]
+  )
 
   useEffect(() => {
     let alive = true
@@ -45,7 +49,7 @@ export function NoteMedia({ note }: { note: Note }): JSX.Element {
   const open = (reveal: boolean): void => {
     void window.clichilds
       .notesOpenFile({ noteId: note.id, reveal })
-      .catch((e: unknown) => toast(errorText(e)))
+      .catch((e: unknown) => toastFail(errorText(e)))
   }
 
   if (asset.reason === 'missing') {
@@ -120,25 +124,7 @@ export function NoteMedia({ note }: { note: Note }): JSX.Element {
   if (asset.media === 'markdown') {
     return (
       <div className="note-media note-media-md">
-        <ReactMarkdown
-          remarkPlugins={[remarkGfm]}
-          skipHtml
-          components={{
-            a: ({ href, children }) => (
-              <a
-                href={href}
-                onClick={(e) => {
-                  e.preventDefault()
-                  if (href && /^https?:\/\//i.test(href)) void window.clichilds.externalOpen(href)
-                }}
-              >
-                {children}
-              </a>
-            )
-          }}
-        >
-          {asset.text ?? ''}
-        </ReactMarkdown>
+        <MarkdownView text={asset.text ?? ''} softBreaks inlineImages resolveImage={resolveImage} zoomable />
         {asset.truncated ? <p className="note-media-hint">只展示了文件的前一段</p> : null}
       </div>
     )

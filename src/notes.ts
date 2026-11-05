@@ -171,6 +171,31 @@ export function sortDirsByOrder(dirs: string[], order: string[]): string[] {
 }
 
 /**
+ * 便签页顶部当前选中的工作目录分组；null = 全部。
+ * 与目录顺序同一口径记在 localStorage：它只是「这次看哪个目录」的视图状态，不是产品设置。
+ * 存原文，读回时用 sameDir 匹配，避免大小写 / 尾分隔符差异导致选不中。
+ */
+const NOTES_ACTIVE_DIR_KEY = 'clichilds.notesActiveDir'
+
+export function readNotesActiveDir(): string | null {
+  try {
+    const raw = localStorage.getItem(NOTES_ACTIVE_DIR_KEY)
+    return raw && raw.trim() ? raw : null
+  } catch {
+    return null
+  }
+}
+
+export function rememberNotesActiveDir(dir: string | null): void {
+  try {
+    if (dir === null) localStorage.removeItem(NOTES_ACTIVE_DIR_KEY)
+    else localStorage.setItem(NOTES_ACTIVE_DIR_KEY, dir)
+  } catch {
+    // 存不下就算了，不影响功能
+  }
+}
+
+/**
  * 便签页「执行便签」弹窗上次选的工作目录与 CLI。
  * 它是「上次怎么发」的记忆，不是产品设置，所以与状态筛选同路走 localStorage；
  * 目录被删、CLI 档案被删或没装时读出来用不上，就回落到弹窗原有的默认值。
@@ -320,4 +345,34 @@ export function buildNotesPrompt(notes: Note[], execute = false): { text: string
 /** 「复制所有」的文本：标题 + 内容，条与条之间空行分隔 */
 export function buildNotesCopyText(notes: Note[]): string {
   return notes.map((note) => `【${noteTitle(note)}】\n${note.content}`).join('\n\n')
+}
+
+/** 粘贴图片写进正文的 Markdown 形式：反斜杠换成正斜杠，含空格时用尖括号包裹 */
+export function markdownImagePath(path: string): string {
+  const target = path.replace(/\\/g, '/')
+  const name = (target.split('/').pop() ?? '图片').replace(/[[\]]/g, '')
+  return /\s/.test(target) ? `![${name}](<${target}>)` : `![${name}](${target})`
+}
+
+/** 独占一行的本地图片路径：历史便签粘贴的是裸路径，渲染前补成 Markdown 图片 */
+const LOCAL_IMAGE_LINE =
+  /^(?:[A-Za-z]:[\\/]|\/mnt\/[A-Za-z]\/|\\\\[^\\]+\\|file:\/\/).+\.(?:png|jpe?g|gif|webp|bmp|avif|svg)$/i
+
+/**
+ * 把「整行就是一个本地图片路径」的正文转成 Markdown 图片。
+ * 只认绝对路径与 file://：相对路径可能只是普通文字，贸然转换会把正文改成图片。
+ */
+export function promoteImagePaths(text: string): string {
+  if (!text) return text
+  return text
+    .split(/\r?\n/)
+    .map((line) => {
+      const value = line.trim()
+      if (!value || /^!\[/.test(value) || !LOCAL_IMAGE_LINE.test(value)) return line
+      // 反斜杠在 Markdown 链接里是转义符，统一换成 Windows 也认的正斜杠
+      const target = value.replace(/\\/g, '/')
+      const name = (target.split('/').pop() ?? '图片').replace(/[[\]]/g, '')
+      return `![${name}](<${target}>)`
+    })
+    .join('\n')
 }

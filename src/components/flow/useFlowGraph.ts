@@ -125,7 +125,10 @@ export function useFlowGraph({ flow, setFlow, availableCliIds }: UseFlowGraphOpt
         if (targets.length === 0) set.add(node.id)
         const seen = new Set<string>()
         for (const t of targets) {
-          if (!t.profileId?.trim() || !t.prompt?.trim() || seen.has(t.profileId)) set.add(node.id)
+          // 正文与引用至少一项，与 validateFlow 保持一致；允许正文留空、只引用提示词
+          if (!t.profileId?.trim() || (!t.prompt?.trim() && !t.promptRefs?.length) || seen.has(t.profileId)) {
+            set.add(node.id)
+          }
           seen.add(t.profileId)
           if (availableCliIds && t.profileId && !availableCliIds.includes(t.profileId)) set.add(node.id)
         }
@@ -145,7 +148,8 @@ export function useFlowGraph({ flow, setFlow, availableCliIds }: UseFlowGraphOpt
         }
       } else if (node.kind === 'judge') {
         const judge = node.judge
-        if (!judge?.profileId?.trim() || !judge.prompt?.trim()) set.add(node.id)
+        // 与 validateFlow 的判断节点判据一致：正文与引用至少一项
+        if (!judge?.profileId?.trim() || (!judge.prompt?.trim() && !judge.promptRefs?.length)) set.add(node.id)
         if (availableCliIds && judge?.profileId && !availableCliIds.includes(judge.profileId)) set.add(node.id)
         const counts = branchEdgeCounts(flow.edges, node.id)
         if (counts.pass !== 1 || counts.fail !== 1 || counts.untagged > 0) set.add(node.id)

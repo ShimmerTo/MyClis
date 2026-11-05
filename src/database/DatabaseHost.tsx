@@ -29,7 +29,15 @@ function IconDb(): JSX.Element {
   )
 }
 
-export function DatabaseStatusTrigger({ workDir }: { workDir: string }): JSX.Element {
+export function DatabaseStatusTrigger({
+  workDir,
+  active,
+  onClick
+}: {
+  workDir: string
+  active?: boolean
+  onClick?: () => void
+}): JSX.Element {
   const { snapshot, error } = useDatabase()
   const [resolved, setResolved] = useState<{ workDir: string; scopeId?: string; error?: string }>()
   const [open, setOpen] = useState(false)
@@ -51,23 +59,102 @@ export function DatabaseStatusTrigger({ workDir }: { workDir: string }): JSX.Ele
   const status = problem ? '读取失败' : loading ? '加载中…' : `已关联 ${connections.length} 个数据库`
   const title = [workDir, status, ...connections.map(profile => `${profile.name} · ${profile.kind} · ${profile.database || profile.filename}`)].filter(Boolean).join('\n')
   return <>
-    <button type="button" className="output-trigger status-pill db-status-trigger" title={title} aria-label={`Database：${status}`} onClick={() => setOpen(true)}>
+    <button
+      type="button"
+      className={`right-rail-btn db-status-trigger ${active ? 'is-active' : ''}`}
+      title={title}
+      aria-label={`Database：${status}`}
+      onClick={onClick ?? (() => setOpen(true))}
+    >
       <IconDb />
       <span className="status-count">{problem ? '!' : loading ? '…' : connections.length}</span>
     </button>
-    {open && <ModalFrame title="Database" className="db-manager-modal" backdropClose onClose={() => setOpen(false)}>
-      <ErrorBoundary label="Database 面板">
-        <DatabasePageContent workDir={workDir} />
-      </ErrorBoundary>
-    </ModalFrame>}
+    {!onClick && open && (
+      <ModalFrame title="Database" className="db-manager-modal" backdropClose onClose={() => setOpen(false)}>
+        <ErrorBoundary label="Database 面板">
+          <DatabasePageContent workDir={workDir} />
+        </ErrorBoundary>
+      </ModalFrame>
+    )}
   </>
 }
 
-export function DatabaseBadge({ sessionId }: { sessionId?: string }): JSX.Element | null {
+/**
+ * Database 停靠面板视图：右侧抽屉展开，就地查看与管理数据库关联，非弹窗模式。
+ */
+export function DatabaseDockContent({
+  workDir,
+  onClose
+}: {
+  workDir: string
+  onClose: () => void
+}): JSX.Element {
+  const { snapshot, error } = useDatabase()
+  const [resolved, setResolved] = useState<{ workDir: string; scopeId?: string; error?: string }>()
+  useEffect(() => {
+    let alive = true
+    void window.clichilds.databaseResolveScope(workDir).then(scope => {
+      if (alive) setResolved({ workDir, scopeId: scope.scopeId })
+    }).catch(() => {
+      if (alive) setResolved({ workDir, error: '无法读取当前工作目录的数据库关联。' })
+    })
+    return () => { alive = false }
+  }, [workDir])
+  const current = resolved?.workDir === workDir ? resolved : undefined
+  const problem = current?.error || error || snapshot?.error?.message
+  const loading = !current || !snapshot
+  const ids = snapshot?.config.scopes.find(scope => scope.scopeId === current?.scopeId)?.connectionIds ?? []
+  const connections = snapshot?.config.connections.filter(profile => ids.includes(profile.id)) ?? []
+  const statusHint = problem ? '读取失败' : loading ? '加载中…' : `已关联 ${connections.length} 个数据库`
+
+  return (
+    <div className="dock-content db-dock">
+      <header className="dock-head db-dock-head">
+        <div className="dock-head-title">
+          <IconDb />
+          <b>Database</b>
+          <span className="hint">{statusHint}</span>
+        </div>
+        <span className="spacer" />
+        <button
+          type="button"
+          className="dock-tool-btn close"
+          onClick={onClose}
+          title="收起 Database 面板"
+          aria-label="收起 Database 面板"
+        >
+          ✕
+        </button>
+      </header>
+      <div className="dock-body db-dock-body">
+        <ErrorBoundary label="Database 面板">
+          <DatabasePageContent workDir={workDir} />
+        </ErrorBoundary>
+      </div>
+    </div>
+  )
+}
+
+/** Database 待批准申请徽章，支持常规与 44px 窄工具条紧凑形态 */
+export function DatabaseBadge({ sessionId, compact }: { sessionId?: string; compact?: boolean }): JSX.Element | null {
   const { snapshot } = useDatabase()
   const requests = snapshot?.requests.filter(r => r.state === 'pending_approval' && (!sessionId || r.sessionId === sessionId)) ?? []
   if (!requests.length) return null
-  return <button className="db-badge" title="处理 Database 审批" onClick={event => { event.stopPropagation(); showDatabaseRequest(requestKey(requests[0])) }}>DB 待批准 {requests.length}</button>
+  const label = `DB 待批准 ${requests.length}`
+  return (
+    <button
+      type="button"
+      className={`db-badge${compact ? ' compact' : ''}`}
+      title={compact ? `处理 Database 审批（${label}）` : '处理 Database 审批'}
+      aria-label={label}
+      onClick={event => {
+        event.stopPropagation()
+        showDatabaseRequest(requestKey(requests[0]))
+      }}
+    >
+      {compact ? <span>{requests.length}</span> : label}
+    </button>
+  )
 }
 
 export function DatabaseHost({ activeSessionId, inlineContainer }: { activeSessionId?: string; inlineContainer?: HTMLElement | null }): JSX.Element {

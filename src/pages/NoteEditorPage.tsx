@@ -4,10 +4,12 @@ import type { Note } from '@shared/types'
 import { validateFlow } from '@shared/flow'
 import { validateTeam } from '@shared/team'
 import { applyTheme, useSettings } from '../store'
-import { toast } from '../components/ToastHost'
+import { toast, toastOk, toastFail } from '../components/ToastHost'
 import { ProfileChoiceGrid } from '../components/ProfileChoiceGrid'
 import { IconCopyPath } from '../components/NoteItem'
-import { buildNotesPrompt, noteTaskName, sameDir, sortWorkDirs } from '../notes'
+import { MarkdownView } from '../components/MarkdownView'
+import { SelectCombo } from '../components/SelectCombo'
+import { buildNotesPrompt, markdownImagePath, noteTaskName, sameDir, sortWorkDirs } from '../notes'
 
 /** 便签窗口里的草稿：noteId 为空 = 还没落盘，Ctrl+S 时新建 */
 interface Draft {
@@ -119,7 +121,7 @@ function SendPanel(props: { note: Note; dirs: string[]; onClose: () => void }): 
         flowId: isFlowActive ? selectedFlow?.id : undefined,
         teamId: isTeamActive ? selectedTeam?.id : undefined
       })
-      toast('已发送到 CLI，请到主窗口查看终端')
+      toastOk('已发送到 CLI，请到主窗口查看终端')
       props.onClose()
     } catch (error) {
       setErr(errorText(error))
@@ -210,9 +212,12 @@ function SendPanel(props: { note: Note; dirs: string[]; onClose: () => void }): 
           {workDirs.length === 0 ? (
             <div className="empty">还没有工作目录 —— 到主窗口的「目录」页添加至少 1 个。</div>
           ) : (
-            <select value={workDir} disabled={busy} onChange={(event) => setWorkDir(event.target.value)}>
-              {workDirs.map((dir) => <option key={dir} value={dir}>{dir}</option>)}
-            </select>
+            <SelectCombo
+              value={workDir}
+              disabled={busy}
+              onChange={(val) => setWorkDir(val)}
+              options={workDirs.map((dir) => ({ value: dir, label: dir }))}
+            />
           )}
         </section>
         <section className="section">
@@ -256,9 +261,16 @@ export default function NoteEditorPage(): JSX.Element {
   const [saving, setSaving] = useState(false)
   const [pinned, setPinned] = useState(false)
   const [send, setSend] = useState<Note | null>(null)
+  /** 编辑框按 Markdown 处理：编辑与预览二选一，预览里图片直接显示 */
+  const [view, setView] = useState<'edit' | 'preview'>('edit')
   const latest = useRef<Draft | null>(null)
   latest.current = draft
   const body = useRef<HTMLTextAreaElement>(null)
+  const resolveImage = useMemo(
+    () => (src: string) =>
+      window.clichilds.notesInlineImage({ src, workDir: draft?.workDir }).then((result) => result.dataUrl),
+    [draft?.workDir]
+  )
 
   useEffect(() => {
     void window.clichilds.configGet()
@@ -362,7 +374,7 @@ export default function NoteEditorPage(): JSX.Element {
               updatedAt: Date.now()
             }
         setDraft({ ...current, saved })
-        toast('已更新便签')
+        toastOk('已更新便签')
         return saved
       }
       const note = await window.clichilds.notesAdd({
@@ -372,10 +384,10 @@ export default function NoteEditorPage(): JSX.Element {
         title: current.title
       })
       setDraft({ ...current, noteId: note.id, saved: note })
-      toast(`已保存到便签：${note.title}`)
+      toastOk(`已保存到便签：${note.title}`)
       return note
     } catch (error) {
-      toast(errorText(error))
+      toastFail(errorText(error))
       return null
     } finally {
       setSaving(false)
@@ -398,7 +410,7 @@ export default function NoteEditorPage(): JSX.Element {
   const copyFilePath = useCallback(async (): Promise<void> => {
     const current = latest.current
     if (!current?.content?.trim() && !current?.title?.trim()) {
-      toast('标题和正文都空着，无法复制文件地址')
+      toastFail('标题和正文都空着，无法复制文件地址')
       return
     }
     try {
@@ -407,9 +419,9 @@ export default function NoteEditorPage(): JSX.Element {
         content: current.content
       })
       await navigator.clipboard.writeText(path)
-      toast('已复制文件地址')
+      toastOk('已复制文件地址')
     } catch {
-      toast('复制文件地址失败')
+      toastFail('复制文件地址失败')
     }
   }, [])
 
@@ -420,7 +432,7 @@ export default function NoteEditorPage(): JSX.Element {
       .then(setPinned)
       .catch(() => {
         setPinned(!next)
-        toast('设置「固定在前台」失败')
+        toastFail('设置「固定在前台」失败')
       })
   }
 
@@ -435,7 +447,7 @@ export default function NoteEditorPage(): JSX.Element {
       const after = val.slice(end)
       const leadSpace = before.length > 0 && !/[\s\n]$/.test(before) ? ' ' : ''
       const trailSpace = after.length > 0 && !/^[\s\n]/.test(after) ? ' ' : ''
-      const insert = `${leadSpace}${imagePath}${trailSpace}`
+      const insert = `${leadSpace}${markdownImagePath(imagePath)}${trailSpace}`
       const nextContent = `${before}${insert}${after}`
       setDraft((cur) => {
         const base = cur ?? { title: '', content: '', workDir: readNoteDir(), noteId: null, saved: null }
@@ -451,7 +463,9 @@ export default function NoteEditorPage(): JSX.Element {
       setDraft((cur) => {
         const base = cur ?? { title: '', content: '', workDir: readNoteDir(), noteId: null, saved: null }
         const prev = base.content.trim()
-        const nextContent = prev ? `${prev}\n${imagePath}` : imagePath
+        const nextContent = prev
+          ? `${prev}\n${markdownImagePath(imagePath)}`
+          : markdownImagePath(imagePath)
         const nextTitle = base.title.trim() ? base.title : '截图'
         return { ...base, title: nextTitle, content: nextContent }
       })
@@ -459,7 +473,7 @@ export default function NoteEditorPage(): JSX.Element {
         body.current?.focus()
       })
     }
-    toast('已保存截图并粘贴路径')
+    toastOk('已保存截图并粘贴路径')
   }, [])
 
   /** 监听粘贴事件：若剪贴板内有图片，优先自动存盘并把绝对路径填入正文框 */
@@ -495,19 +509,19 @@ export default function NoteEditorPage(): JSX.Element {
     <div className="note-window">
       <div className="row">
         <label className="field" htmlFor="note-window-dir">工作目录</label>
-        <select
+        <SelectCombo
           id="note-window-dir"
           value={current.workDir}
           // 换目录后那条已经存过也搬不过去（notesUpdate 不改归属），下次 Ctrl+S 在新目录另存一条
-          onChange={(event) => {
-            const dir = event.target.value
+          onChange={(dir) => {
             writeNoteDir(dir)
             patch({ workDir: dir, noteId: null, saved: null })
           }}
-        >
-          <option value={DEFAULT_NOTES_DIR}>默认便签</option>
-          {dirs.map((dir) => <option key={dir} value={dir}>{dir}</option>)}
-        </select>
+          options={[
+            { value: DEFAULT_NOTES_DIR, label: '默认便签' },
+            ...dirs.map((dir) => ({ value: dir, label: dir }))
+          ]}
+        />
         <span className="spacer" />
         <label className="note-window-pin" title="打开后便签窗口会一直浮在其他窗口前面">
           <input type="checkbox" checked={pinned} onChange={(event) => togglePin(event.target.checked)} />固定在前台
@@ -520,14 +534,45 @@ export default function NoteEditorPage(): JSX.Element {
           value={current.title}
           onChange={(event) => patch({ title: event.target.value })}
         />
+        <span className="spacer" />
+        <div className="note-window-view" role="tablist" aria-label="正文模式">
+          <button
+            type="button"
+            role="tab"
+            aria-selected={view === 'edit'}
+            className={view === 'edit' ? 'on' : ''}
+            onClick={() => setView('edit')}
+          >
+            编辑
+          </button>
+          <button
+            type="button"
+            role="tab"
+            aria-selected={view === 'preview'}
+            className={view === 'preview' ? 'on' : ''}
+            onClick={() => setView('preview')}
+          >
+            预览
+          </button>
+        </div>
       </div>
-      <textarea
-        ref={body}
-        className="prompt-area note-window-body"
-        spellCheck={false}
-        value={current.content}
-        onChange={(event) => patch({ content: event.target.value })}
-      />
+      {view === 'preview' ? (
+        <div className="note-window-preview">
+          {current.content.trim() ? (
+            <MarkdownView text={current.content} softBreaks inlineImages resolveImage={resolveImage} zoomable />
+          ) : (
+            <span className="hint">正文为空，切回编辑写点内容</span>
+          )}
+        </div>
+      ) : (
+        <textarea
+          ref={body}
+          className="prompt-area note-window-body"
+          spellCheck={false}
+          value={current.content}
+          onChange={(event) => patch({ content: event.target.value })}
+        />
+      )}
       <div className="note-window-foot">
         <span className="hint">Ctrl+S 保存（不关窗口） · 关掉窗口丢弃没保存的改动</span>
         <span className="spacer" />

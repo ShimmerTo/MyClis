@@ -108,6 +108,45 @@ async function readTextHead(fullPath: string, maxBytes: number): Promise<string>
   }
 }
 
+/** 同名候选最多收集几个：够判定歧义就停 */
+const CANDIDATE_LIMIT = 4
+
+/** 按文件名扫描目录树时最多进多少个目录：会话目录会越积越多，留足余量 */
+const MAX_SCAN_DIRS = 6000
+
+/** 一次按文件名扫描的结果：exact 完全同名、fuzzy 补后缀命中 */
+interface NameScan {
+  exact: string[]
+  fuzzy: string[]
+}
+
+/**
+ * 终端里点到的路径片段换算成「尾部线索」：正斜杠、小写。
+ * 硬折行会把路径切成前后两截，留下来的那截一定是真实路径的尾巴，用它给同名文件排座次。
+ */
+function tailHintOf(target: string): string {
+  return toForwardSlash(target).replace(/^@+/, '').toLowerCase()
+}
+
+/** 全路径是否以线索结尾（线索不足 3 个字符时没有区分度，直接不参与匹配） */
+function endsWithHint(fullPath: string, hint: string): boolean {
+  if (hint.length < 3) return false
+  return toForwardSlash(fullPath).toLowerCase().endsWith(hint)
+}
+
+/**
+ * 候选收敛：唯一命中才算找到；多个同名文件返回 candidates，让界面明说「有多个匹配」，
+ * 而不是随便打开一个看起来差不多的文件（错开比找不到更难排查）。
+ */
+function settleHits(hits: string[], workDir: string): ExplorerLocateResult {
+  const unique = Array.from(new Set(hits))
+  if (unique.length === 0) return { found: false }
+  if (unique.length === 1) {
+    return { found: true, relativePath: toForwardSlash(relative(workDir, unique[0])) }
+  }
+  return { found: false, candidates: unique.map((p) => toForwardSlash(relative(workDir, p))) }
+}
+
 /**
  * 资源管理器服务：提供目录遍历、文件定位、内容读取与系统定位功能。
  * 这里的每个方法都必须走异步 fs —— 同步 readdir/stat 在 WSL 与网络盘上
@@ -189,120 +228,132 @@ export class ExplorerService {
       }
     }
 
-    // 2. 尝试直接相对路径或绝对路径
-    const directFull = isAbsolute(cleaned) ? resolve(cleaned) : resolve(workDir, cleaned)
-    if (isPathInside(workDir, directFull) && (await pathExists(directFull))) {
-      try {
-        const st = await stat(directFull)
-        if (st.isFile()) {
-          return { found: true, relativePath: toForwardSlash(relative(workDir, directFull)) }
-        }
-      } catch {
-        // 继续递归查找
-      }
-    }
+    // 2. 尝试直接相对路径或绝对路径（含终端省略后缀时的补 .md）
+    const direct = await this.resolveDirect(workDir, cleaned)
+    if (direct) return { found: true, relativePath: direct }
 
     const targetName = basename(cleaned)
     if (!targetName) return { found: false }
 
-    // 3. 若路径明确包含 .clichilds 或以 .md 结尾，优先在当前工作目录根目录的 .clichilds 中检索
-    if (cleaned.includes('.clichilds') || cleaned.endsWith('.md')) {
-      const clichildsHit = await this.searchInClichilds(workDir, targetName, cleaned)
-      if (clichildsHit) {
-        return { found: true, relativePath: toForwardSlash(relative(workDir, clichildsHit)) }
-      }
+    // 3. 终端换行可能把开头的 .clichilds 留在上一行：补上目录再解析一次
+    if (!isAbsolute(cleaned) && !cleaned.includes('.clichilds') && /[\\/]/.test(cleaned)) {
+      const withPrefix = await this.resolveDirect(workDir, join('.clichilds', cleaned))
+      if (withPrefix) return { found: true, relativePath: withPrefix }
     }
 
-    // 4. 在常规项目源码树中广度优先查找
-    const matchedPath = await this.searchFileInDir(workDir, targetName)
-    if (matchedPath) {
-      return { found: true, relativePath: toForwardSlash(relative(workDir, matchedPath)) }
+    // 4. 按文件名在目录树里找：先按路径尾巴挑，挑不到再全量挑；命中多于一个就报歧义
+    const hint = tailHintOf(cleaned)
+    const areas: Array<{ dir: string; hiddenDirs: boolean }> = []
+    const addArea = (dir: string, hiddenDirs: boolean): void => {
+      if (!areas.some((a) => a.dir === dir)) areas.push({ dir, hiddenDirs })
     }
+    // 明确指向 .clichilds（或 .md 文档）时先扫会话目录树
+    if (cleaned.includes('.clichilds') || cleaned.endsWith('.md')) addArea(resolve(workDir, '.clichilds'), true)
+    addArea(workDir, false)
+    addArea(resolve(workDir, '.clichilds'), true)
 
-    // 5. 若源码树中未找到，兜底在 .clichilds 目录树中查找
-    const clichildsFallback = await this.searchInClichilds(workDir, targetName)
-    if (clichildsFallback) {
-      return { found: true, relativePath: toForwardSlash(relative(workDir, clichildsFallback)) }
+    for (const area of areas) {
+      const hit = await this.locateInTree(workDir, area.dir, targetName, hint, area.hiddenDirs)
+      if (hit) return hit
     }
 
     return { found: false }
   }
 
   /**
-   * 定向在当前工作区根目录的 .clichilds 会话目录树中查找匹配的文件
+   * 在某棵目录树里按文件名定位：带路径尾巴时只在尾巴吻合的候选里认（够快也够准），
+   * 尾巴用不上再全量找一遍，全量也只认唯一命中。
    */
-  private async searchInClichilds(workDir: string, targetName: string, subHint?: string): Promise<string | null> {
-    const clichildsDir = resolve(workDir, '.clichilds')
-    if (!(await pathExists(clichildsDir))) return null
-
-    // 1. 若提供了子路径线索（如 .clichilds/xxx/prompts/yyy.md 或 prompts/yyy.md）
-    if (subHint) {
-      const cleanHint = toForwardSlash(subHint).replace(/^.*?\/?\.clichilds\//, '')
-      if (cleanHint) {
-        const directHintPath = resolve(clichildsDir, cleanHint)
-        if (isPathInside(workDir, directHintPath) && (await pathExists(directHintPath))) {
-          try {
-            if ((await stat(directHintPath)).isFile()) return directHintPath
-          } catch {
-            // 继续扫描
-          }
-        }
+  private async locateInTree(
+    workDir: string,
+    rootDir: string,
+    targetName: string,
+    hint: string,
+    hiddenDirs: boolean
+  ): Promise<ExplorerLocateResult | null> {
+    if (hint && /[\\/]/.test(hint)) {
+      const hinted = await this.scanForName(rootDir, targetName, { hiddenDirs, hint })
+      if (hinted.exact.length > 0 || hinted.fuzzy.length > 0) {
+        return settleHits(hinted.exact.length > 0 ? hinted.exact : hinted.fuzzy, workDir)
       }
     }
+    const scan = await this.scanForName(rootDir, targetName, { hiddenDirs })
+    if (scan.exact.length === 0 && scan.fuzzy.length === 0) return null
+    return settleHits(scan.exact.length > 0 ? scan.exact : scan.fuzzy, workDir)
+  }
 
-    // 2. 遍历 .clichilds 下的子目录寻找同名文件
-    const queue: string[] = [clichildsDir]
-    let scanned = 0
-    const MAX_SCAN = 1000
-
-    while (queue.length > 0 && scanned < MAX_SCAN) {
-      const cur = queue.shift()!
-      scanned++
+  /**
+   * 按完整路径解析：相对路径基于工作目录、绝对路径直接用；无扩展名时再试一次补 .md。
+   * 命中返回相对路径，未命中返回 null。
+   */
+  private async resolveDirect(workDir: string, target: string): Promise<string | null> {
+    const full = isAbsolute(target) ? resolve(target) : resolve(workDir, target)
+    const candidates = extname(full) ? [full] : [full, `${full}.md`]
+    for (const candidate of candidates) {
+      if (!isPathInside(workDir, candidate) || !(await pathExists(candidate))) continue
       try {
-        const dirents = await readdir(cur, { withFileTypes: true })
-        for (const d of dirents) {
-          if (d.name.startsWith('.~')) continue
-          const full = join(cur, d.name)
-          if (d.isDirectory()) {
-            queue.push(full)
-          } else if (d.name === targetName) {
-            return full
-          }
-        }
+        if ((await stat(candidate)).isFile()) return toForwardSlash(relative(workDir, candidate))
       } catch {
-        // 容错忽略
+        // 读不到状态就继续试下一个候选
       }
     }
     return null
   }
 
   /**
-   * 广度优先递归查找同名文件（排除常见大目录与构建目录，防卡死）
+   * 广度优先按文件名收集候选（不拿到第一个就收工：同名文件可能不止一个）。
+   * hintDirs 非空时只收父目录吻合的候选，且收到一个就够；
+   * hiddenDirs 用于 .clichilds 这种以点开头的目录树。
    */
-  private async searchFileInDir(rootDir: string, targetFileName: string): Promise<string | null> {
+  private async scanForName(
+    rootDir: string,
+    targetName: string,
+    options: { hiddenDirs: boolean; hint?: string }
+  ): Promise<NameScan> {
+    const scan: NameScan = { exact: [], fuzzy: [] }
+    if (!(await pathExists(rootDir))) return scan
+    const targetHasExt = Boolean(extname(targetName))
+    const hintSuffix = options.hint ?? ''
+    // 有路径线索时一个吻合的就够；没有线索时最多收几个，用来判断「有多个同名文件」
+    const wanted = hintSuffix ? 1 : CANDIDATE_LIMIT
     const queue: string[] = [rootDir]
     let scanned = 0
-    const MAX_SCAN = 3000
 
-    while (queue.length > 0 && scanned < MAX_SCAN) {
+    while (queue.length > 0 && scanned < MAX_SCAN_DIRS) {
+      if (scan.exact.length >= wanted || scan.fuzzy.length >= wanted) break
       const currentDir = queue.shift()!
       scanned++
       try {
         const dirents = await readdir(currentDir, { withFileTypes: true })
         for (const d of dirents) {
+          if (d.name.startsWith('.~')) continue
           if (d.isDirectory()) {
-            if (!IGNORED_SEARCH_DIRS.has(d.name) && !d.name.startsWith('.')) {
-              queue.push(join(currentDir, d.name))
-            }
-          } else if (d.name === targetFileName) {
-            return join(currentDir, d.name)
+            const skip = options.hiddenDirs
+              ? false
+              : d.name.startsWith('.') || IGNORED_SEARCH_DIRS.has(d.name)
+            if (!skip) queue.push(join(currentDir, d.name))
+            continue
           }
+          const exact = d.name === targetName
+          // 无后缀目标（终端把 .md 折到下一行）才允许补后缀；带后缀的绝不乱配同名前缀
+          const fuzzy = !exact && !targetHasExt && d.name.startsWith(`${targetName}.`)
+          if (!exact && !fuzzy) continue
+          const full = join(currentDir, d.name)
+          if (
+            hintSuffix &&
+            !endsWithHint(full, hintSuffix) &&
+            !(!targetHasExt && endsWithHint(full, hintSuffix + '.md'))
+          ) {
+            continue
+          }
+          const bucket = exact ? scan.exact : scan.fuzzy
+          if (bucket.length < wanted) bucket.push(full)
         }
       } catch {
         // 忽略单个目录的读取错误
       }
     }
-    return null
+    return scan
   }
 
   /**

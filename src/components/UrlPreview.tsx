@@ -1,5 +1,5 @@
 import { ipcErrorText } from '../notes'
-import { toast } from './ToastHost'
+import { toastFail } from './ToastHost'
 
 export function UrlPreview({ url, title }: { url: string; title: string }): JSX.Element {
   let valid = false
@@ -15,7 +15,7 @@ export function UrlPreview({ url, title }: { url: string; title: string }): JSX.
       <div className="url-preview-tools">
         <span className="hint">若网站禁止内嵌，请用浏览器打开。</span>
         <button type="button" onClick={() => {
-          void window.clichilds.externalOpen(url).catch((error: unknown) => toast(ipcErrorText(error)))
+          void window.clichilds.externalOpen(url).catch((error: unknown) => toastFail(ipcErrorText(error)))
         }}>用浏览器打开</button>
       </div>
     </div>

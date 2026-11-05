@@ -1,16 +1,25 @@
 // 长期记忆读写与跨会话管理服务
-import { createHash } from 'crypto'
-import { existsSync, readdirSync, readFileSync } from 'fs'
-import { join } from 'path'
+import { existsSync, readdirSync, readFileSync, statSync, unlinkSync } from 'fs'
+import { basename, join } from 'path'
 import type {
   AppConfig,
   MemoryCandidate,
   MemoryCandidateKind,
+  MemoryEntry,
+  MemoryEntryInput,
+  MemoryEntryKind,
+  MemoryEntryReplaceResult,
+  MemoryEntrySaveResult,
+  MemoryFeedbackSource,
+  MemoryFeedbackUsage,
   MemoryOverview,
-  MemorySaveResult,
+  MemoryScope,
   MemorySearchResult,
+  MemorySearchHit,
+  MemoryTaskArchiveInfo,
   SessionMemoryRecord,
-  SessionMemoryStatus
+  SessionMemoryStatus,
+  TerminalKind
 } from '../../shared/types'
 import { taskName } from '../../shared/sessionTitle'
 import { writeFileAtomic } from './atomic'
@@ -20,10 +29,23 @@ import { RULE_SOFT_MAX, SNAPSHOT_MAX_CHARS, USER_SOFT_MAX, WARN_GLOBAL_CHARS, WA
 import { buildMemorySnapshot } from './snapshot'
 import {
   ensureMemoryFiles,
+  getProjectFolderSlug,
   resolveGlobalMemoryDir,
   resolveProjectMemoryDir,
   resolveProjectMemoryRootDir
 } from './paths'
+import {
+  deleteMemoryEntry,
+  ensureMemoryStore,
+  exportMemoryMirror,
+  findEntryRecord,
+  legacyEntriesFromFiles,
+  listMemoryEntries,
+  recordMemoryUsage,
+  renderEntriesMarkdown,
+  replaceMemoryEntries,
+  upsertMemoryEntry
+} from './store'
 import type { SessionRegistryFile, TaskSummary } from './types'
 
 /** 读取文件安全文本（不存在或读取出错返回空字符串） */
@@ -59,11 +81,6 @@ function writeRegistry(sessionsDir: string, reg: SessionRegistryFile): void {
   writeFileAtomic(file, JSON.stringify(reg, null, 2))
 }
 
-/** 内容版本号：用于页面与 AI 同时修改时的冲突判断 */
-function versionOf(text: string): string {
-  return createHash('sha1').update(text, 'utf-8').digest('hex')
-}
-
 /** 记忆文件占用统计：只用于页面展示与告警，不参与写入是否成功的判断 */
 function usageOf(
   globalText: string,
@@ -86,24 +103,6 @@ function usageOf(
     snapshotGlobalChars,
     snapshotTruncated
   }
-}
-
-/**
- * 规则写入的入参校验。
- * bridge 的请求体来自 AI，字段缺失时必须回可读错误；直接 undefined.trim() 会变成 500，
- * 让调用方以为「服务挂了」而不是「参数写错了」。
- */
-function validatePitfallParams(params: {
-  workDir?: string
-  category: string
-  rule: string
-  scope: 'global' | 'project'
-}): { ok: true } | { ok: false; code: 'BAD_REQUEST' | 'NO_WORKDIR' } {
-  if (typeof params.category !== 'string' || !params.category.trim()) return { ok: false, code: 'BAD_REQUEST' }
-  if (typeof params.rule !== 'string' || !params.rule.trim()) return { ok: false, code: 'BAD_REQUEST' }
-  // 项目规则必须有工作目录：否则会按相对路径写到主进程 cwd，规则等于凭空消失
-  if (params.scope === 'project' && !params.workDir?.trim()) return { ok: false, code: 'NO_WORKDIR' }
-  return { ok: true }
 }
 
 /**
@@ -263,6 +262,14 @@ export async function getMemoryOverview(
     manualName?: string
     cli?: string
     isMemorySummary?: boolean
+    /** 编排会话的编排 id，详情页据此回放运行画布 */
+    flowId?: string
+    /** 编排运行态归属的 workspace session id，用于定位归档目录 */
+    workspaceSessionId?: string
+    /** 会话跑在哪种终端；读 transcript 时按它解析家目录 */
+    shell?: TerminalKind
+    /** 会话所在 WSL 发行版 */
+    wslDistro?: string
   }>,
   locateTranscript?: (cli: string, nativeSessionId: string) => Promise<string | undefined>
 ): Promise<MemoryOverview> {
@@ -272,7 +279,7 @@ export async function getMemoryOverview(
   const projectDir = workDir ? resolveProjectMemoryDir(cfg, workDir) : ''
 
   // 确保基础目录与引导文件初始化
-  ensureMemoryFiles(globalDir, projectDir || undefined)
+  ensureMemoryFiles(globalDir, projectDir || undefined, workDir)
 
   // 若传入了历史会话记录，先清洗再增量补全
   if (projectDir) {
@@ -339,14 +346,19 @@ export async function getMemoryOverview(
     }
   }
 
-  const globalPitfalls = readSafe(join(globalDir, 'PITFALLS.md'))
-  const projectPitfalls = projectDir ? readSafe(join(projectDir, 'PITFALLS.md')) : ''
+  // 库不可用时退回镜像文件解析：页面不能因为原生模块缺失就整块空白
+  const storeReady = ensureMemoryStore(globalDir, projectDir || undefined, workDir || undefined)
+  const entries = (storeReady ? listMemoryEntries(globalDir, workDir) : undefined)
+    ?? legacyEntriesFromFiles(globalDir, projectDir, workDir)
+  const globalEntries = entries.filter((entry) => entry.scope === 'global' && entry.kind === 'pitfall')
+  const projectEntries = entries.filter((entry) => entry.scope === 'project' && entry.kind === 'pitfall')
+  const userEntries = entries.filter((entry) => entry.scope === 'global' && entry.kind === 'user')
   const tasksIndex = projectDir ? readSafe(join(projectDir, 'tasks', 'INDEX.md')) : ''
-  const userProfile = readSafe(join(globalDir, 'USER.md'))
-  // 页面要能看见「规则库有没有膨胀到快照会被截断」，否则超限后只会静默丢尾部规则
-  const snapshot = workDir ? buildMemorySnapshot(cfg, workDir, 'full') : { chars: 0, truncated: false }
+  const taskCount = projectDir ? listTaskArchiveFiles(projectDir).length : 0
+  // 复用本次已读到的条目构造快照，避免为了统计再查一遍库
+  const snapshot = workDir ? buildMemorySnapshot(cfg, workDir, 'full', entries) : { chars: 0, truncated: false }
   // agy 的 rules 文件只承载全局层，页面需要分别给出两个口径，否则用户看到的数字和实际注入对不上
-  const globalSnapshot = workDir ? buildMemorySnapshot(cfg, workDir, 'global') : { chars: 0 }
+  const globalSnapshot = workDir ? buildMemorySnapshot(cfg, workDir, 'global', entries) : { chars: 0 }
 
   // 收集当前项目的未总结会话（status === 'pending'）、已总结会话（status === 'summarized'）和已跳过会话（status === 'skipped'），并按会话主标识做唯一性去重
   const pendingSessions: SessionMemoryRecord[] = []
@@ -386,7 +398,12 @@ export async function getMemoryOverview(
         title: hist ? taskName(hist, item.title || id).text : item.title || id,
         cli,
         nativeSessionId,
-        transcriptFile
+        // 编排会话的详情走运行画布：带上 flowId 与归档定位 id，读不到时才退回正文
+        flowId: hist?.flowId,
+        workspaceSessionId: hist ? (hist.workspaceSessionId ?? hist.sessionId) : undefined,
+        transcriptFile,
+        shell: hist?.shell,
+        wslDistro: hist?.wslDistro
       }
 
       if (item.status === 'pending') {
@@ -416,21 +433,20 @@ export async function getMemoryOverview(
 
   return {
     enabled: cfg.memory?.enabled === true,
+    storeReady,
     globalDir,
     projectRootDir,
     currentProjectMemoryDir: projectDir,
-    globalPitfalls,
-    projectPitfalls,
+    globalEntries,
+    projectEntries,
+    userEntries,
     tasksIndex,
-    globalPitfallsVersion: versionOf(globalPitfalls),
-    projectPitfallsVersion: versionOf(projectPitfalls),
-    userProfile,
-    userProfileVersion: versionOf(userProfile),
+    taskCount,
     candidates: getMemoryCandidates(cfg, workDir),
     usage: usageOf(
-      globalPitfalls,
-      projectPitfalls,
-      userProfile,
+      flatText(globalEntries),
+      flatText(projectEntries),
+      flatText(userEntries),
       snapshot.chars,
       globalSnapshot.chars,
       snapshot.truncated
@@ -439,6 +455,11 @@ export async function getMemoryOverview(
     summarizedSessions,
     skippedSessions
   }
+}
+
+/** 页面占用统计用的纯条目文本：不含 Markdown 标题，避免空库也算出几十字 */
+function flatText(entries: MemoryEntry[]): string {
+  return entries.map((entry) => `- ${entry.content}`).join('\n')
 }
 
 /** 获取单个工作目录下的未总结会话数 */
@@ -537,23 +558,51 @@ export function getMemoryContext(cfg: AppConfig, workDir: string): {
   globalPitfalls: string
   projectPitfalls: string
   tasksIndex: string
+  /** 结构化条目：AI 可按 id 引用、编辑或删除 */
+  entries: MemoryEntry[]
   globalDir: string
   projectDir: string
 } {
   const globalDir = resolveGlobalMemoryDir(cfg)
   const projectDir = resolveProjectMemoryDir(cfg, workDir)
-  ensureMemoryFiles(globalDir, projectDir)
+  ensureMemoryFiles(globalDir, projectDir, workDir)
+  const ready = ensureMemoryStore(globalDir, projectDir, workDir)
+  const entries = (ready ? listMemoryEntries(globalDir, workDir) : undefined)
+    ?? legacyEntriesFromFiles(globalDir, projectDir, workDir)
+  const globalEntries = entries.filter((entry) => entry.scope === 'global' && entry.kind === 'pitfall')
+  const projectEntries = entries.filter((entry) => entry.scope === 'project' && entry.kind === 'pitfall')
+  const userEntries = entries.filter((entry) => entry.scope === 'global' && entry.kind === 'user')
 
   return {
     ok: true,
     // 快照被截断时，画像只能通过这个端点补看，不能漏
-    userProfile: readSafe(join(globalDir, 'USER.md')),
-    globalPitfalls: readSafe(join(globalDir, 'PITFALLS.md')),
-    projectPitfalls: readSafe(join(projectDir, 'PITFALLS.md')),
+    userProfile: renderEntriesMarkdown(userEntries, 'user'),
+    globalPitfalls: renderEntriesMarkdown(globalEntries, 'pitfall'),
+    projectPitfalls: renderEntriesMarkdown(projectEntries, 'pitfall'),
     tasksIndex: readSafe(join(projectDir, 'tasks', 'INDEX.md')),
+    entries,
     globalDir,
     projectDir
   }
+}
+
+/** 按条件列出条目（全局 + 当前项目），供页面与 bridge 读取 */
+export function listEntries(
+  cfg: AppConfig,
+  workDir: string,
+  filter?: { scope?: MemoryScope; kind?: MemoryEntryKind }
+): MemoryEntry[] {
+  const globalDir = resolveGlobalMemoryDir(cfg)
+  const projectDir = workDir ? resolveProjectMemoryDir(cfg, workDir) : ''
+  ensureMemoryFiles(globalDir, projectDir || undefined, workDir || undefined)
+  const ready = ensureMemoryStore(globalDir, projectDir || undefined, workDir || undefined)
+  const entries = (ready ? listMemoryEntries(globalDir, workDir, filter) : undefined)
+    ?? legacyEntriesFromFiles(globalDir, projectDir, workDir)
+  if (!filter?.scope && !filter?.kind) return entries
+  return entries.filter(
+    (entry) =>
+      (!filter.scope || entry.scope === filter.scope) && (!filter.kind || entry.kind === filter.kind)
+  )
 }
 
 /** 单次检索最多返回的条数：它是 AI 的上下文成本，不是索引能力问题 */
@@ -602,55 +651,53 @@ function snippetAt(content: string, index: number): string {
 
 /**
  * 深度检索历史任务详情与防错铁律。
- * 优先走 SQLite 索引（命中片段、相关度排序）；索引不可用时自动退回子串扫描。
+ * 规则/画像直接查条目库（与启动注入同源）：镜像文件在待导入、冲突屏蔽或写失败时可能是旧内容，
+ * 不能再拿它当检索数据源。任务归档本身就以文件形态存在，继续走 FTS 索引，索引不可用时退回扫描。
  */
 export function searchMemory(cfg: AppConfig, workDir: string, query: string): MemorySearchResult {
   if (!query.trim()) return { engine: 'fts', results: [] }
   const globalDir = resolveGlobalMemoryDir(cfg)
   const projectDir = resolveProjectMemoryDir(cfg, workDir)
   // 先把目录和模板准备好，否则索引库没地方建，第一次检索会白降级一次
-  ensureMemoryFiles(globalDir, projectDir)
-  const indexed = searchMemoryFts(cfg, workDir, query)
-  if (indexed) return { engine: indexed.engine, results: indexed.results }
-
+  ensureMemoryFiles(globalDir, projectDir, workDir)
+  const ready = ensureMemoryStore(globalDir, projectDir || undefined, workDir || undefined)
   const q = query.trim().toLowerCase()
-  // 1 个字符会扫全库并回满 10 条片段（约 3000 字），对 AI 是噪音而不是帮助
-  if (Array.from(q).length < 2) return { engine: 'scan', results: [] }
-  const results: { source: string; file: string; matchText: string; kind: 'pitfall' | 'user' | 'task' }[] = []
-  const push = (
-    source: string,
-    file: string,
-    kind: 'pitfall' | 'task',
-    content: string,
-    index: number
-  ): void => {
-    if (results.length >= SEARCH_LIMIT) return
-    results.push({ source, file, kind, matchText: snippetAt(content, index) })
+  // 1 个字符会命中满屏条目（每条约 300 字），对 AI 是噪音而不是帮助
+  if (Array.from(q).length < 2) return { engine: ready ? 'fts' : 'scan', results: [] }
+  const results: MemorySearchHit[] = []
+
+  // 1. 防错规则与用户画像：库是唯一数据源；库不可用时才退回解析镜像文件
+  const entries = (ready ? listMemoryEntries(globalDir, workDir) : undefined)
+    ?? legacyEntriesFromFiles(globalDir, projectDir, workDir)
+  const ordered = [...entries].sort((a, b) => (b.usedCount || 0) - (a.usedCount || 0))
+  for (const entry of ordered) {
+    if (results.length >= SEARCH_LIMIT) break
+    const hay = `${entry.category} ${entry.content}`.toLowerCase()
+    if (!hay.includes(q)) continue
+    const kindLabel = entry.kind === 'user' ? '用户画像' : entry.scope === 'project' ? '防错规则（项目）' : '防错规则（全局）'
+    const file = entry.scope === 'project'
+      ? join(projectDir, 'PITFALLS.md')
+      : entry.kind === 'user' ? join(globalDir, 'USER.md') : join(globalDir, 'PITFALLS.md')
+    results.push({
+      source: `${kindLabel}: ${entry.category}`,
+      file,
+      matchText: clipChars(`${entry.category}：${entry.content}`, SEARCH_SNIPPET_CHARS),
+      kind: entry.kind,
+      score: entry.usedCount || 0
+    })
   }
 
-  /** 同一份 PITFALLS 最多回 3 条命中行：只回第一条会让 AI 换词再搜一轮 */
-  const pushHits = (source: string, file: string, content: string): void => {
-    const hay = content.toLowerCase()
-    let from = 0
-    let lastLine = -1
-    for (let i = 0; i < 3 && results.length < SEARCH_LIMIT; i += 1) {
-      const at = hay.indexOf(q, from)
-      if (at < 0) break
-      // 同一行里同一个词出现多次，不要占掉 3 个名额
-      const lineStart = content.lastIndexOf('\n', at) + 1
-      if (lineStart !== lastLine) {
-        push(source, file, 'pitfall', content, at)
-        lastLine = lineStart
-      }
-      from = at + q.length
+  // 2. 任务归档：优先走索引（命中片段 + 相关度），不可用时逐文件扫描
+  const indexed = searchMemoryFts(cfg, workDir, query)
+  if (indexed) {
+    for (const hit of indexed.results) {
+      if (results.length >= SEARCH_LIMIT) break
+      if (hit.kind !== 'task') continue
+      results.push(hit)
     }
+    return { engine: 'fts', results }
   }
 
-  // 1. 全局 / 2. 项目 PITFALLS：回命中行，规则正文本身在启动快照里，这里是补充定位
-  pushHits('全局防错规则', join(globalDir, 'PITFALLS.md'), readSafe(join(globalDir, 'PITFALLS.md')))
-  pushHits('项目防错规则', join(projectDir, 'PITFALLS.md'), readSafe(join(projectDir, 'PITFALLS.md')))
-
-  // 3. 任务归档：每个文件只取第一条命中
   const tasksDir = join(projectDir, 'tasks')
   if (existsSync(tasksDir)) {
     try {
@@ -660,7 +707,14 @@ export function searchMemory(cfg: AppConfig, workDir: string, query: string): Me
         const filePath = join(tasksDir, f)
         const content = readSafe(filePath).replace(/\r\n?/g, '\n')
         const index = content.toLowerCase().indexOf(q)
-        if (index >= 0) push(`任务归档: ${f}`, filePath, 'task', content, index)
+        if (index >= 0) {
+          results.push({
+            source: `任务归档: ${f}`,
+            file: filePath,
+            matchText: snippetAt(content, index),
+            kind: 'task'
+          })
+        }
       }
     } catch {
       // 容错忽略
@@ -670,139 +724,174 @@ export function searchMemory(cfg: AppConfig, workDir: string, query: string): Me
   return { engine: 'scan', results }
 }
 
-/** 向 PITFALLS.md 的特定分类追加防错规则（幂等防重，永不因长度失败） */
-export function addOrUpdatePitfall(
+/** 条目写入前的目录准备：全局总是初始化，项目按 scope 才初始化 */
+function prepareStore(
   cfg: AppConfig,
-  params: { workDir?: string; category: string; rule: string; scope: 'global' | 'project' }
-): { ok: boolean; code?: 'BAD_REQUEST' | 'NO_WORKDIR'; path: string; warning?: string; usage: { chars: number } } {
-  const invalid = validatePitfallParams(params)
-  if (!invalid.ok) {
-    return { ok: false, code: invalid.code, path: '', usage: { chars: 0 } }
-  }
-
+  workDir: string,
+  scope: MemoryScope
+): { globalDir: string; projectDir: string; ready: boolean } {
   const globalDir = resolveGlobalMemoryDir(cfg)
-  const projectDir = params.workDir ? resolveProjectMemoryDir(cfg, params.workDir) : ''
-  ensureMemoryFiles(globalDir, projectDir || undefined)
-
-  const targetPath = params.scope === 'global'
-    ? join(globalDir, 'PITFALLS.md')
-    : join(projectDir, 'PITFALLS.md')
-
-  let content = readSafe(targetPath) || '# 踩坑与防错铁律 (PITFALLS)\n'
-  const categoryHeader = `## ${params.category.trim()}`
-  const rule = params.rule.trim()
-  const ruleBullet = `- ${rule}`
-
-  // 幂等防重：按整行精确比较，不用子串包含。
-  // 子串判定会把「新规则是某条长规则的片段」误判成重复，静默丢掉这条规则。
-  // 剥掉行首的 bullet / 序号再比，覆盖用户手改成 * 或 1. 的情况；行尾统一后再比。
-  const bareLine = (line: string): string =>
-    line.trim().replace(/^[-*+]\s+/, '').replace(/^\d+[.)]\s+/, '')
-  const normalizedLines = content.replace(/\r\n?/g, '\n').split('\n')
-  // 超长不拒写，但把提醒带回给调用方：AI 只有收到反馈，下一次写入才会主动压缩
-  const ruleChars = Array.from(rule).length
-  const warning = ruleChars > RULE_SOFT_MAX
-    ? `单条规则 ${ruleChars} 字，超过建议上限 ${RULE_SOFT_MAX} 字（已写入）；请压缩为「触发场景 + 必须遵守的规则」，现象与排查过程写入 tasks/ 归档`
-    : undefined
-  if (normalizedLines.some((line) => bareLine(line) === rule)) {
-    return { ok: true, path: targetPath, warning, usage: { chars: Array.from(content).length } }
-  }
-
-  // 按整行匹配分类标题：子串 replace 会把「## 环境与构建」插进「### 环境与构建」或
-  // 「## 环境与构建 补充」中间，产出坏掉的 Markdown。
-  const eol = content.includes('\r\n') ? '\r\n' : '\n'
-  const lines = normalizedLines
-  const at = lines.findIndex((line) => line.trim() === categoryHeader)
-  if (at >= 0) {
-    lines.splice(at + 1, 0, ruleBullet)
-  } else {
-    if (lines.length > 0 && lines[lines.length - 1].trim() !== '') lines.push('')
-    lines.push(categoryHeader, ruleBullet, '')
-  }
-  content = lines.join(eol)
-
-  writeFileAtomic(targetPath, content)
-  return { ok: true, path: targetPath, warning, usage: { chars: Array.from(content).length } }
+  const projectDir = scope === 'project' && workDir ? resolveProjectMemoryDir(cfg, workDir) : ''
+  ensureMemoryFiles(globalDir, projectDir || undefined, workDir || undefined)
+  const ready = ensureMemoryStore(globalDir, projectDir || undefined, workDir || undefined)
+  return { globalDir, projectDir, ready }
 }
 
 /**
- * 直接保存 PITFALLS.md 的纯文本内容（供前端页面编辑）。
- *
- * baseVersion 是页面打开时读到的内容 sha1，必填：页面停留期间 AI 可能已经追加过规则，
- * 不校验就会把新规则整文件覆盖掉。冲突时不写盘，把最新内容回给页面让用户决定。
+ * 新增或编辑一条记忆；带 id 编辑，不带 id 新增（同分组同正文自动去重）。
+ * 不因正文长度或条目数量拒绝写入：只保留空正文、类型、scope/kind、归属与项目层校验。
  */
-export function savePitfallsContent(
+export function saveMemoryEntry(
   cfg: AppConfig,
-  params: { workDir?: string; scope: 'global' | 'project'; content: string; baseVersion: string }
-): MemorySaveResult {
-  if (params.scope === 'project' && !params.workDir?.trim()) return { ok: false, code: 'NO_WORKDIR' }
-  const globalDir = resolveGlobalMemoryDir(cfg)
-  const projectDir = params.workDir ? resolveProjectMemoryDir(cfg, params.workDir) : ''
-  ensureMemoryFiles(globalDir, projectDir || undefined)
-
-  const targetPath = params.scope === 'global'
-    ? join(globalDir, 'PITFALLS.md')
-    : join(projectDir, 'PITFALLS.md')
-
-  const current = readSafe(targetPath)
-  const latestVersion = versionOf(current)
-  if (params.baseVersion !== latestVersion) {
-    return { ok: false, code: 'MEMORY_CONFLICT', latestContent: current, latestVersion }
+  params: { workDir?: string; entry: MemoryEntryInput }
+): MemoryEntrySaveResult {
+  const entry = params?.entry
+  if (!entry || typeof entry !== 'object') {
+    return { ok: false, code: 'BAD_REQUEST', message: '缺少条目内容' }
   }
-
-  writeFileAtomic(targetPath, params.content)
-  return { ok: true, version: versionOf(params.content) }
+  if (entry.scope !== 'global' && entry.scope !== 'project') {
+    return { ok: false, code: 'BAD_REQUEST', message: 'scope 只能是 global 或 project' }
+  }
+  if (entry.kind !== 'pitfall' && entry.kind !== 'user') {
+    return { ok: false, code: 'BAD_REQUEST', message: 'kind 只能是 pitfall 或 user' }
+  }
+  if (entry.kind === 'user' && entry.scope !== 'global') {
+    return { ok: false, code: 'BAD_REQUEST', message: '用户画像只能存在全局层' }
+  }
+  if (typeof entry.content !== 'string' || !entry.content.trim()) {
+    return { ok: false, code: 'BAD_REQUEST', message: '条目正文不能为空' }
+  }
+  const workDir = (params.workDir || '').trim()
+  if (entry.scope === 'project' && !workDir) {
+    return { ok: false, code: 'NO_WORKDIR', message: '项目条目缺少 workDir' }
+  }
+  // 不知道条目的真实归属：有 workDir 就一并准备项目层。
+  // 编辑/搬移项目条目时若按「请求里的 scope」准备，项目镜像不会刷新，文件与库会短时不一致。
+  const { globalDir, projectDir, ready } = prepareStore(cfg, workDir, workDir ? 'project' : 'global')
+  if (!ready) return { ok: false, code: 'MEMORY_WRITE_FAILED', message: '长期记忆库不可用' }
+  // 编辑已有条目时校验归属：另一个项目的条目不能被当前目录的请求改写（否则条目会凭空“搬家”）
+  if (entry.id) {
+    const existing = findEntryRecord(globalDir, entry.id)
+    if (!existing) return { ok: false, code: 'NOT_FOUND', message: '条目不存在或已被删除' }
+    if (existing.scope === 'project') {
+      if (!workDir) return { ok: false, code: 'NO_WORKDIR', message: '编辑项目条目缺少 workDir' }
+      if (existing.projectKey !== getProjectFolderSlug(workDir)) {
+        return { ok: false, code: 'BAD_REQUEST', message: '该条目属于另一个项目，不能在当前目录编辑' }
+      }
+    }
+  }
+  const result = upsertMemoryEntry(globalDir, workDir, entry)
+  if (result.ok) exportMemoryMirror(globalDir, projectDir || undefined, workDir || undefined)
+  return result
 }
 
-/** 读取全局用户画像 */
-export function getUserProfile(cfg: AppConfig): string {
-  ensureMemoryFiles(resolveGlobalMemoryDir(cfg))
-  return readSafe(join(resolveGlobalMemoryDir(cfg), 'USER.md'))
+/** 删除一条记忆；使用记录一并清理，镜像随即刷新 */
+export function removeMemoryEntry(
+  cfg: AppConfig,
+  params: { workDir?: string; id: string }
+): { ok: boolean; message?: string } {
+  const id = (params?.id || '').trim()
+  if (!id) return { ok: false, message: '缺少条目 id' }
+  const workDir = (params?.workDir || '').trim()
+  // 不知道条目的 scope：按有 workDir 就一并准备项目层，镜像才能刷新到最新
+  const { globalDir, projectDir, ready } = prepareStore(cfg, workDir, workDir ? 'project' : 'global')
+  if (!ready) return { ok: false, message: '长期记忆库不可用' }
+  // 按 id 删除同样校验归属：项目条目只能由它所属的项目删除
+  const existing = findEntryRecord(globalDir, id)
+  if (!existing) return { ok: false, message: '条目不存在或已被删除' }
+  if (existing.scope === 'project') {
+    if (!workDir) return { ok: false, message: '删除项目条目缺少 workDir' }
+    if (existing.projectKey !== getProjectFolderSlug(workDir)) {
+      return { ok: false, message: '该条目属于另一个项目，不能在当前目录删除' }
+    }
+  }
+  const result = deleteMemoryEntry(globalDir, id)
+  if (result.ok) exportMemoryMirror(globalDir, projectDir || undefined, workDir || undefined)
+  return result
 }
 
 /**
- * 保存用户画像（页面手动编辑）。
- * 与 PITFALLS 不同，画像只由人确认后写入，所以这里不做长度拦截，超长由页面标红提示。
+ * 整组替换某个 scope + kind 下的条目（CLI 精简回写用）。
+ * 直接覆盖旧条目；空提交/全无效提交/一次删掉过半都需要显式确认。
  */
-export function saveUserProfile(
+export function replaceAllMemoryEntries(
   cfg: AppConfig,
-  params: { content: string; baseVersion: string }
-): MemorySaveResult {
-  const globalDir = resolveGlobalMemoryDir(cfg)
-  ensureMemoryFiles(globalDir)
-  const path = join(globalDir, 'USER.md')
-  const current = readSafe(path)
-  const latestVersion = versionOf(current)
-  if (params.baseVersion !== latestVersion) {
-    return { ok: false, code: 'MEMORY_CONFLICT', latestContent: current, latestVersion }
+  params: {
+    workDir?: string
+    scope: MemoryScope
+    kind: MemoryEntryKind
+    entries: MemoryEntryInput[]
+    confirmDeleteAll?: boolean
+    confirmLargeDelete?: boolean
+    /** 精简会话由主进程签发的一次性授权：命中时放行删除过半 */
+    largeDeleteAuthorized?: boolean
   }
-  writeFileAtomic(path, params.content)
-  return { ok: true, version: versionOf(params.content) }
+): MemoryEntryReplaceResult {
+  if (params?.scope !== 'global' && params?.scope !== 'project') {
+    return { ok: false, count: 0, code: 'BAD_REQUEST', message: 'scope 只能是 global 或 project' }
+  }
+  if (params?.kind !== 'pitfall' && params?.kind !== 'user') {
+    return { ok: false, count: 0, code: 'BAD_REQUEST', message: 'kind 只能是 pitfall 或 user' }
+  }
+  if (params.kind === 'user' && params.scope !== 'global') {
+    return { ok: false, count: 0, code: 'BAD_REQUEST', message: '用户画像只能存在全局层' }
+  }
+  // 画像必须逐条确认，不允许 AI 一次整组改写或删除
+  if (params.kind === 'user') {
+    return {
+      ok: false,
+      count: 0,
+      code: 'BAD_REQUEST',
+      message: '用户画像不支持整组替换：请在记忆页逐条维护，或提交候选由用户确认'
+    }
+  }
+  if (params.scope === 'project' && !(params.workDir || '').trim()) {
+    return { ok: false, count: 0, code: 'NO_WORKDIR', message: '项目条目缺少 workDir' }
+  }
+  if (!Array.isArray(params.entries)) {
+    return { ok: false, count: 0, code: 'BAD_REQUEST', message: 'entries 必须是数组' }
+  }
+  // 条目元素必须是对象：字符串/数字/null 会让正文与分组归一化失去意义，
+  // 直接整单拒绝，避免静默跳过导致整组替换少写条目
+  if (params.entries.some((entry) => !entry || typeof entry !== 'object' || Array.isArray(entry))) {
+    return { ok: false, count: 0, code: 'BAD_REQUEST', message: 'entries 里的条目必须是对象，且 content 为字符串' }
+  }
+  const workDir = (params.workDir || '').trim()
+  const { globalDir, projectDir, ready } = prepareStore(cfg, workDir, params.scope)
+  if (!ready) return { ok: false, count: 0, code: 'MEMORY_WRITE_FAILED', message: '长期记忆库不可用' }
+  const result = replaceMemoryEntries(
+    globalDir,
+    workDir,
+    params.scope,
+    params.kind,
+    params.entries.map((entry) => ({ ...entry, scope: params.scope, kind: params.kind })),
+    {
+      confirmDeleteAll: params.confirmDeleteAll,
+      confirmLargeDelete: params.confirmLargeDelete === true || params.largeDeleteAuthorized === true
+    }
+  )
+  if (result.ok) {
+    if (params.largeDeleteAuthorized === true) result.largeDeleteAuthorized = true
+    exportMemoryMirror(globalDir, projectDir || undefined, workDir || undefined)
+  }
+  return result
 }
 
-/** 把一条画像按分类追加进 USER.md（采纳候选时使用），整行去重 */
-function appendUserProfile(cfg: AppConfig, category: string, content: string): void {
-  const globalDir = resolveGlobalMemoryDir(cfg)
-  ensureMemoryFiles(globalDir)
-  const path = join(globalDir, 'USER.md')
-  const text = readSafe(path) || '# 用户画像 (User Profile)\n'
-  const header = `## ${category}`
-  // 候选正文可能带换行，画像里必须压成一条，否则去重与 Markdown 结构都会坏
-  const flat = content.replace(/\s*\n\s*/g, ' ').trim()
-  const bullet = `- ${flat}`
-  const bareLine = (line: string): string =>
-    line.trim().replace(/^[-*+]\s+/, '').replace(/^\d+[.)]\s+/, '')
-  const lines = text.replace(/\r\n?/g, '\n').split('\n')
-  if (lines.some((line) => bareLine(line) === flat)) return
-  const eol = text.includes('\r\n') ? '\r\n' : '\n'
-  const at = lines.findIndex((line) => line.trim() === header)
-  if (at >= 0) {
-    lines.splice(at + 1, 0, bullet)
-  } else {
-    while (lines.length > 0 && lines[lines.length - 1].trim() === '') lines.pop()
-    lines.push('', header, bullet, '')
+/** 规则型条目的便捷写入：候选采纳与旧 bridge 协议共用 */
+export function upsertPitfallEntry(
+  cfg: AppConfig,
+  params: { workDir?: string; category: string; rule: string; scope: MemoryScope }
+): MemoryEntrySaveResult {
+  if (typeof params?.category !== 'string' || !params.category.trim()) {
+    return { ok: false, code: 'BAD_REQUEST', message: '缺少分类' }
   }
-  writeFileAtomic(path, lines.join(eol))
+  if (typeof params?.rule !== 'string' || !params.rule.trim()) {
+    return { ok: false, code: 'BAD_REQUEST', message: '缺少规则正文' }
+  }
+  return saveMemoryEntry(cfg, {
+    workDir: params.workDir,
+    entry: { scope: params.scope, kind: 'pitfall', category: params.category, content: params.rule }
+  })
 }
 
 /** 新增一条候选（bridge /memory/candidate 与总结流程使用） */
@@ -820,7 +909,7 @@ export function addMemoryCandidate(
   }
 ): { ok: boolean; code?: string; message?: string; candidate?: MemoryCandidate; deduped?: boolean } {
   const globalDir = resolveGlobalMemoryDir(cfg)
-  ensureMemoryFiles(globalDir, workDir ? resolveProjectMemoryDir(cfg, workDir) : undefined)
+  ensureMemoryFiles(globalDir, workDir ? resolveProjectMemoryDir(cfg, workDir) : undefined, workDir)
   return addCandidate(globalDir, workDir ? resolveProjectMemoryDir(cfg, workDir) : '', input)
 }
 
@@ -828,8 +917,16 @@ export function addMemoryCandidate(
 export function getMemoryCandidates(cfg: AppConfig, workDir: string): MemoryCandidate[] {
   const globalDir = resolveGlobalMemoryDir(cfg)
   const projectDir = workDir ? resolveProjectMemoryDir(cfg, workDir) : ''
-  ensureMemoryFiles(globalDir, projectDir || undefined)
+  ensureMemoryFiles(globalDir, projectDir || undefined, workDir)
   return listCandidates(globalDir, projectDir)
+}
+
+/**
+ * 统计待确认候选条数：全局与指定项目合并后仅计 status === 'pending' 的项。
+ * 侧边栏 / 菜单红点需要轻量查询，直接复用 getMemoryCandidates，未传 workDir 时只看全局。
+ */
+export function getPendingCandidateCount(cfg: AppConfig, workDir?: string): number {
+  return getMemoryCandidates(cfg, workDir || '').filter((item) => item.status === 'pending').length
 }
 
 /**
@@ -843,7 +940,7 @@ export function resolveMemoryCandidate(
 ): { ok: boolean; code?: string; message?: string } {
   const globalDir = resolveGlobalMemoryDir(cfg)
   const projectDir = params.workDir ? resolveProjectMemoryDir(cfg, params.workDir) : ''
-  ensureMemoryFiles(globalDir, projectDir || undefined)
+  ensureMemoryFiles(globalDir, projectDir || undefined, params.workDir)
   const found = findCandidate(globalDir, projectDir, params.id)
   if (!found) return { ok: false, code: 'NOT_FOUND', message: '候选不存在或已被清理' }
 
@@ -857,9 +954,13 @@ export function resolveMemoryCandidate(
       const category = (USER_PROFILE_CATEGORIES as readonly string[]).includes(candidate.category ?? '')
         ? candidate.category!
         : '代码与协作偏好'
-      appendUserProfile(cfg, category, candidate.content)
+      const result = saveMemoryEntry(cfg, {
+        workDir: params.workDir,
+        entry: { scope: 'global', kind: 'user', category, content: candidate.content }
+      })
+      if (!result.ok) return { ok: false, code: result.code || 'WRITE_FAILED', message: '画像没有写入' }
     } else if (candidate.kind === 'pitfall') {
-      const result = addOrUpdatePitfall(cfg, {
+      const result = upsertPitfallEntry(cfg, {
         workDir: params.workDir,
         category: candidate.category || '其他经验',
         rule: candidate.content,
@@ -903,7 +1004,7 @@ export function setSessionStatus(
   // 没有工作目录时宁可报错，也不要回落成 slug "project" 在记忆根下建出脏目录
   if (!params.workDir?.trim()) throw new Error('缺少 workDir：无法登记会话状态')
   const projectDir = resolveProjectMemoryDir(cfg, params.workDir)
-  ensureMemoryFiles(resolveGlobalMemoryDir(cfg), projectDir)
+  ensureMemoryFiles(resolveGlobalMemoryDir(cfg), projectDir, params.workDir)
 
   const sessionsDir = join(projectDir, 'sessions')
   const reg = readRegistry(sessionsDir)
@@ -975,7 +1076,7 @@ export function registerSession(
   }
 ): void {
   const projectDir = resolveProjectMemoryDir(cfg, session.workDir)
-  ensureMemoryFiles(resolveGlobalMemoryDir(cfg), projectDir)
+  ensureMemoryFiles(resolveGlobalMemoryDir(cfg), projectDir, session.workDir)
 
   const sessionsDir = join(projectDir, 'sessions')
   const reg = readRegistry(sessionsDir)
@@ -1048,7 +1149,7 @@ export function addTaskArchive(
 ): { filePath: string; sessionStatusUpdated: boolean } {
   if (!workDir?.trim()) throw new Error('缺少 workDir：无法归档任务')
   const projectDir = resolveProjectMemoryDir(cfg, workDir)
-  ensureMemoryFiles(resolveGlobalMemoryDir(cfg), projectDir)
+  ensureMemoryFiles(resolveGlobalMemoryDir(cfg), projectDir, workDir)
 
   const tasksDir = join(projectDir, 'tasks')
   const today = new Date().toISOString().slice(0, 10)
@@ -1108,4 +1209,354 @@ ${summary.decisionsAndTodos}
   }
 
   return { filePath, sessionStatusUpdated }
+}
+
+// ---- 任务归档列表与 CLI 精简回写 ----
+
+/** tasks/ 下真正承载归档的文件名（不含 INDEX.md） */
+function listTaskArchiveFiles(projectDir: string): string[] {
+  const dir = join(projectDir, 'tasks')
+  if (!existsSync(dir)) return []
+  try {
+    return readdirSync(dir)
+      .filter((name) => name.toLowerCase().endsWith('.md') && name.toLowerCase() !== 'index.md')
+      .sort()
+  } catch {
+    return []
+  }
+}
+
+/** 解析归档的日期、摘要与标签：frontmatter 优先，其次文件名前缀与首个标题 */
+function parseTaskMeta(fileName: string, content: string): { date: string; summary: string; tags: string[] } {
+  let date = ''
+  let summary = ''
+  let tags: string[] = []
+  const fm = /^---\r?\n([\s\S]*?)\r?\n---/.exec(content)
+  if (fm) {
+    for (const line of fm[1].split(/\r?\n/)) {
+      const match = /^(\w+):\s*(.*)$/.exec(line.trim())
+      if (!match) continue
+      const key = match[1].toLowerCase()
+      const value = match[2].trim()
+      if (key === 'date') date = value
+      else if (key === 'summary') summary = value
+      else if (key === 'tags') {
+        tags = value
+          .replace(/^\[|\]$/g, '')
+          .split(',')
+          .map((item) => item.trim())
+          .filter(Boolean)
+      }
+    }
+  }
+  if (!date) {
+    const fromName = /^(\d{4}-\d{2}-\d{2})/.exec(fileName)
+    date = fromName ? fromName[1] : ''
+  }
+  if (!summary) {
+    const heading = /^#\s+(.+)$/m.exec(content)
+    summary = heading ? heading[1].trim() : fileName.replace(/\.md$/i, '')
+  }
+  return { date: date || '未知日期', summary, tags }
+}
+
+/** 列出任务归档摘要，供 CLI 精简前先看规模（不必盲读整目录） */
+export function listTaskArchives(cfg: AppConfig, workDir: string): MemoryTaskArchiveInfo[] {
+  if (!workDir?.trim()) return []
+  const projectDir = resolveProjectMemoryDir(cfg, workDir)
+  const tasksDir = join(projectDir, 'tasks')
+  const out: MemoryTaskArchiveInfo[] = []
+  for (const name of listTaskArchiveFiles(projectDir)) {
+    try {
+      const full = join(tasksDir, name)
+      const content = readSafe(full)
+      const meta = parseTaskMeta(name, content)
+      out.push({ file: name, date: meta.date, summary: meta.summary, tags: meta.tags, size: statSync(full).size })
+    } catch {
+      // 单个文件读失败不影响其它归档展示
+    }
+  }
+  return out.sort((a, b) => b.date.localeCompare(a.date) || a.file.localeCompare(b.file))
+}
+
+/** 按文件内容重建 INDEX.md：精简后如果不重建，索引会指向已删除的文件 */
+function rebuildTaskIndex(tasksDir: string, files: Map<string, string>): void {
+  const rows = [...files.entries()].map(([name, content]) => {
+    const meta = parseTaskMeta(name, content)
+    return { name, ...meta }
+  })
+  rows.sort((a, b) => b.date.localeCompare(a.date) || a.name.localeCompare(b.name))
+  const header = `# 任务归档索引表 (Task Index)\n\n| 日期 | 标签 | 任务摘要 | 详情文件 |\n| :--- | :--- | :--- | :--- |\n`
+  const body = rows
+    .map((row) => {
+      const tags = row.tags.map((tag) => `\`${tag}\``).join(', ')
+      return `| ${row.date} | ${tags} | ${row.summary.replace(/\|/g, '/')} | \`tasks/${row.name}\` |`
+    })
+    .join('\n')
+  writeFileAtomic(join(tasksDir, 'INDEX.md'), `${header}${body ? `${body}\n` : ''}`)
+}
+
+/**
+ * 整组替换任务归档（任务归档的 CLI 精简回写）。
+ * 与条目精简分开：归档是文件、没有使用次数，按显式文件名回写并重建 INDEX.md。
+ *
+ * mode:
+ * - replace（缺省）当前整组语义：未提交的旧归档会被删除；
+ * - merge 只覆盖/新增提交的文件名，未提交的旧归档保持原样，适合大目录分批精简。
+ * replace 的空提交/删掉过半同样要求显式确认。
+ */
+export function replaceTaskArchives(
+  cfg: AppConfig,
+  params: {
+    workDir?: string
+    files: { name: string; content: string }[]
+    mode?: 'merge' | 'replace'
+    confirmDeleteAll?: boolean
+    confirmLargeDelete?: boolean
+    /** 精简会话的一次性授权：命中时放行删除过半 */
+    largeDeleteAuthorized?: boolean
+  }
+): {
+  ok: boolean
+  written?: number
+  deleted?: number
+  mode?: 'merge' | 'replace'
+  largeDeleteAuthorized?: boolean
+  message?: string
+} {
+  const workDir = (params?.workDir || '').trim()
+  if (!workDir) return { ok: false, message: '缺少 workDir' }
+  if (!Array.isArray(params.files)) return { ok: false, message: 'files 必须是数组' }
+  if (params.files.length > 200) return { ok: false, message: '单次最多回写 200 个归档文件' }
+  const mode: 'merge' | 'replace' = params.mode === 'merge' ? 'merge' : 'replace'
+  const projectDir = resolveProjectMemoryDir(cfg, workDir)
+  ensureMemoryFiles(resolveGlobalMemoryDir(cfg), projectDir, workDir)
+  const tasksDir = join(projectDir, 'tasks')
+  // 目录读不出来时 listTaskArchiveFiles 会静默返回空数组：replace 模式会把「读不到」误判成
+  // 「本来就没有旧归档」，随后用提交内容重建 INDEX，把旧归档从索引里抹掉。这里必须先拒绝。
+  if (existsSync(tasksDir)) {
+    try {
+      readdirSync(tasksDir)
+    } catch (error) {
+      return {
+        ok: false,
+        message: `任务归档目录暂时无法读取，已取消（${error instanceof Error ? error.message : String(error)}）`
+      }
+    }
+  }
+  const oldFiles = listTaskArchiveFiles(projectDir)
+  const submitted = new Map<string, string>()
+  for (const item of params.files) {
+    const name = typeof item?.name === 'string' ? item.name.trim() : ''
+    const content = typeof item?.content === 'string' ? item.content : ''
+    if (!name || name !== basename(name) || /[\\/:*?"<>|\r\n]/.test(name)) {
+      return { ok: false, message: `文件名不合法：${name || '（空）'}` }
+    }
+    if (!name.toLowerCase().endsWith('.md') || name.toLowerCase() === 'index.md') {
+      return { ok: false, message: `文件名必须以 .md 结尾且不能是 INDEX.md：${name}` }
+    }
+    if (!content.trim()) return { ok: false, message: `文件正文不能为空：${name}` }
+    if (Array.from(content).length > 200_000) return { ok: false, message: `文件正文过长（上限 20 万字）：${name}` }
+    if (submitted.has(name)) return { ok: false, message: `文件名重复：${name}` }
+    submitted.set(name, content)
+  }
+  if (submitted.size === 0) {
+    if (mode === 'merge') {
+      return { ok: false, message: 'mode=merge 至少需要提交一个要覆盖或新增的归档文件' }
+    }
+    if (params.confirmDeleteAll !== true) {
+      return {
+        ok: false,
+        message: `files 为空会删除全部 ${oldFiles.length} 个归档；确需清空请显式传 confirmDeleteAll=true`
+      }
+    }
+  }
+  // merge 的完整集合 = 旧归档 + 本次提交；replace 的完整集合 = 本次提交
+  const next = new Map<string, string>()
+  if (mode === 'merge') {
+    for (const name of oldFiles) {
+      // readSafe 读失败会退化成空串，重建 INDEX 时该归档的日期与摘要会变成空行，
+      // 看起来像「已精简掉」但文件其实还在；宁可整单取消也不写坏索引。
+      try {
+        next.set(name, readFileSync(join(tasksDir, name), 'utf-8'))
+      } catch (error) {
+        return {
+          ok: false,
+          message: `读取旧归档 ${name} 失败，已取消合并：${error instanceof Error ? error.message : String(error)}`
+        }
+      }
+    }
+  }
+  for (const [name, content] of submitted) next.set(name, content)
+  const deleted = mode === 'merge' ? 0 : oldFiles.filter((name) => !submitted.has(name)).length
+  const largeDeleteAuthorized = params.largeDeleteAuthorized === true
+  // confirmDeleteAll 是「清空整个 tasks 目录」的显式授权，不能再要求额外传 confirmLargeDelete
+  const clearingAll = mode === 'replace' && submitted.size === 0 && params.confirmDeleteAll === true
+  if (
+    deleted > 0 &&
+    oldFiles.length > 0 &&
+    deleted / oldFiles.length > 0.5 &&
+    params.confirmLargeDelete !== true &&
+    !largeDeleteAuthorized &&
+    !clearingAll
+  ) {
+    return {
+      ok: false,
+      message: `本次会删除 ${deleted}/${oldFiles.length} 个归档（超过一半）；确需这样做请显式传 confirmLargeDelete=true`
+    }
+  }
+
+  try {
+    // merge 只写提交的文件，避免为未改动的大文件重复落盘
+    for (const [name, content] of submitted) writeFileAtomic(join(tasksDir, name), content)
+    if (mode === 'replace') {
+      for (const name of oldFiles) {
+        if (!submitted.has(name)) unlinkSync(join(tasksDir, name))
+      }
+    }
+    rebuildTaskIndex(tasksDir, next)
+    return { ok: true, written: submitted.size, deleted, mode, largeDeleteAuthorized }
+  } catch (error) {
+    return { ok: false, largeDeleteAuthorized, message: error instanceof Error ? error.message : String(error) }
+  }
+}
+
+// ---- AI 自主评价反馈（只累计使用次数，不保存评价记录） ----
+
+/** 单次评价最多处理的条目数：防止一次提交携带过多使用项 */
+const FEEDBACK_USAGE_MAX = 50
+const FEEDBACK_CONTENT_MAX = 500
+const FEEDBACK_NOTE_MAX = 100
+
+/** 单条使用记录归一：缺正文的条目直接丢弃，字段长度按展示需要截断 */
+function normalizeUsage(raw: unknown): MemoryFeedbackUsage | undefined {
+  if (!raw || typeof raw !== 'object') return undefined
+  // 旧版 scores 结构里只有 label / example，兼容成「正文 / 说明」，历史记录不至于读不出来
+  const item = raw as Partial<MemoryFeedbackUsage> & { label?: unknown; example?: unknown }
+  const content =
+    typeof item.content === 'string' && item.content.trim()
+      ? item.content.trim()
+      : typeof item.label === 'string' ? item.label.trim() : ''
+  if (!content) return undefined
+  const scope: MemoryScope = item.scope === 'project' ? 'project' : 'global'
+  const kind: MemoryEntryKind = item.kind === 'user' ? 'user' : 'pitfall'
+  const note =
+    typeof item.note === 'string' && item.note.trim()
+      ? item.note.trim()
+      : typeof item.example === 'string' && item.example.trim() ? item.example.trim() : ''
+  return {
+    entryId: typeof item.entryId === 'string' ? item.entryId.trim() : '',
+    scope,
+    kind,
+    category: typeof item.category === 'string' ? item.category.trim().slice(0, 40) : '',
+    content: content.slice(0, FEEDBACK_CONTENT_MAX),
+    note: note ? note.slice(0, FEEDBACK_NOTE_MAX) : undefined
+  }
+}
+
+/** AI 自主评价提交的原始请求体：字段全部来自 bridge，视为外部输入 */
+export interface MemoryFeedbackInput {
+  workDir?: string
+  sessionId?: string
+  /** 本轮实际用到的记忆条目；没用到时传空数组 */
+  used?: unknown
+  /** 来源：自主评价（缺省 self）或会话总结（summary）；两种来源分开保存 */
+  source?: unknown
+  /** 显式清空该来源在本会话下的旧记录：仅用于纠错，缺省 false */
+  overwrite?: unknown
+}
+
+export interface MemoryFeedbackSubmitResult {
+  ok: boolean
+  code?: 'BAD_REQUEST' | 'NO_WORKDIR' | 'MEMORY_WRITE_FAILED'
+  message?: string
+  /** 本轮命中并计入使用次数的条目数 */
+  matchedCount?: number
+  /** 本轮提交但没能匹配到条目的数量：AI 应据此修正 content/entryId，而不是反复重试 */
+  unmatchedCount?: number
+  /** 本轮没有写入新使用记录（used 为空或全不命中），旧记录被保留 */
+  usageRetained?: boolean
+}
+
+/** 目录等值比较用的规范化键：Windows/WSL 两种斜杠和末尾分隔符都不该影响归属校验 */
+function dirKeyOf(dir: string): string {
+  return dir.replace(/\\/g, '/').replace(/\/+$/, '').toLowerCase()
+}
+
+/**
+ * 保存一次 AI 自主评价：只累计条目使用次数，不再生成或保存评价记录。
+ *
+ * 使用次数统一按工作区会话 id（resume 后不变）归属：调用方传终端 id 或原生 id 时，
+ * 这里用历史记录归一，并把同一会话的其它 id 作为别名一起回收，避免同一段对话被记两份。
+ * 同一会话、同一条目、同来源只计一次，重复提交不会累加。
+ */
+export function addMemoryFeedback(
+  cfg: AppConfig,
+  input: MemoryFeedbackInput,
+  historyRecords?: Array<{
+    sessionId: string
+    nativeSessionId?: string
+    workspaceSessionId?: string
+    title?: string
+    manualName?: string
+    initialQuery?: string
+    workDir?: string
+  }>
+): MemoryFeedbackSubmitResult {
+  const workDir = (input.workDir || '').trim()
+  if (!workDir) return { ok: false, code: 'NO_WORKDIR', message: '缺少 workDir：使用次数没有写入' }
+  const rawSessionId = (input.sessionId || '').trim()
+  if (!rawSessionId) return { ok: false, code: 'BAD_REQUEST', message: '缺少 sessionId：使用次数没有写入' }
+  if (!Array.isArray(input.used)) {
+    return { ok: false, code: 'BAD_REQUEST', message: 'used 必须是数组；本轮没用到记忆就传空数组' }
+  }
+  const used = input.used
+    .map(normalizeUsage)
+    .filter((usage): usage is MemoryFeedbackUsage => !!usage)
+    .slice(0, FEEDBACK_USAGE_MAX)
+  // 来源只认两个值：自主评价（self）与总结（summary）；两种来源分开存，避免互相覆盖
+  const source: MemoryFeedbackSource = input.source === 'summary' ? 'summary' : 'self'
+  const overwrite = input.overwrite === true
+
+  // 归一：终端 id / 原生 id / 工作区 id 都指向同一段对话；历史的 sessionId 就是终端 id
+  const hist = historyRecords?.find(
+    (record) =>
+      record.sessionId === rawSessionId ||
+      record.nativeSessionId === rawSessionId ||
+      record.workspaceSessionId === rawSessionId
+  )
+  if (hist?.workDir && dirKeyOf(hist.workDir) !== dirKeyOf(workDir)) {
+    return {
+      ok: false,
+      code: 'BAD_REQUEST',
+      message: '该会话不属于当前工作目录：使用次数没有写入'
+    }
+  }
+  const workspaceSessionId = hist?.workspaceSessionId || hist?.sessionId || rawSessionId
+  const sessionAliases = Array.from(
+    new Set(
+      [rawSessionId, hist?.sessionId, hist?.nativeSessionId, hist?.workspaceSessionId]
+        .map((id) => (typeof id === 'string' ? id.trim() : ''))
+        .filter(Boolean)
+    )
+  )
+
+  const globalDir = resolveGlobalMemoryDir(cfg)
+  const projectDir = resolveProjectMemoryDir(cfg, workDir)
+  ensureMemoryFiles(globalDir, projectDir)
+  // 只累计使用次数；库不可用时命中数留空而不是写 0，避免调用方误报「本轮命中 0 条」
+  let matchedCount: number | undefined
+  let unmatchedCount: number | undefined
+  let usageRetained: boolean | undefined
+  if (ensureMemoryStore(globalDir, projectDir, workDir)) {
+    const usage = recordMemoryUsage(globalDir, workDir, workspaceSessionId, used, sessionAliases, {
+      source,
+      overwrite
+    })
+    matchedCount = usage.matched.length
+    unmatchedCount = usage.unmatched.length
+    usageRetained = usage.retained
+  }
+
+  return { ok: true, matchedCount, unmatchedCount, usageRetained }
 }

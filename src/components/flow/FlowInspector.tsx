@@ -1,5 +1,5 @@
 import { useEffect, useMemo, useState } from 'react'
-import type { CliConfig, CliStatus, FlowBranch, FlowConfig, FlowDocRef, FlowEdge, FlowNode } from '@shared/types'
+import type { CliConfig, CliStatus, FlowBranch, FlowConfig, FlowDocRef, FlowEdge, FlowNode, PromptInfo } from '@shared/types'
 import {
   DEFAULT_JUDGE_MAX_RUNS,
   defaultOutputFile,
@@ -12,7 +12,9 @@ import {
   upstreamIds
 } from '@shared/flow'
 import { profileFullLabel } from '@shared/profile'
+import { ipcErrorText } from '../../notes'
 import { generateFlowId } from './useFlowGraph'
+import { SelectCombo } from '../SelectCombo'
 
 interface FlowInspectorProps {
   selectedNode: FlowNode | null
@@ -83,6 +85,32 @@ export function FlowInspector({
   onReorderSuccessor,
   onUpdateEdgeBranch
 }: FlowInspectorProps): JSX.Element {
+  // 知识库里的文件列表：属性面板只负责选名字，正文由主进程在执行时读取
+  const [prompts, setPrompts] = useState<PromptInfo[]>([])
+  const [promptsLoaded, setPromptsLoaded] = useState(false)
+  const [promptError, setPromptError] = useState('')
+
+  useEffect(() => {
+    let alive = true
+    void window.clichilds
+      .promptList()
+      .then((list) => {
+        if (alive) {
+          setPrompts(list)
+          setPromptsLoaded(true)
+        }
+      })
+      .catch((err: unknown) => {
+        if (alive) {
+          setPromptError(ipcErrorText(err))
+          setPromptsLoaded(false)
+        }
+      })
+    return () => {
+      alive = false
+    }
+  }, [])
+
   // 当前节点的所有出边（按 rank 排序）
   const successors = useMemo(() => {
     if (!selectedNode) return []
@@ -283,6 +311,92 @@ export function FlowInspector({
     )
   }
 
+  // CLI 目标与判断节点共用的知识引用选择器：只保存文件名，执行时由主进程内联正文
+  const renderPromptRefPicker = (
+    refs: string[],
+    onChange: (next: string[]) => void
+  ): JSX.Element => {
+    const lowerRefs = new Set(refs.map((ref) => ref.toLowerCase()))
+    const available = prompts.filter((prompt) => !lowerRefs.has(prompt.name.toLowerCase()))
+    // 列表未加载完成或读取失败时不做缺失判定，避免把全部引用误标成「已不存在」
+    const canCheckMissing = promptsLoaded && !promptError
+    const missing = canCheckMissing
+      ? refs.filter((ref) => !prompts.some((prompt) => prompt.name.toLowerCase() === ref.toLowerCase()))
+      : []
+    return (
+      <div className="flow-prompt-refs">
+        <div className="flow-prompt-refs-head">
+          <span>引用知识（{refs.length}）</span>
+          <span className="flow-prompt-refs-hint">可只引用、正文留空；执行时自动内联全文，AI 无需再读文件</span>
+        </div>
+        {refs.length > 0 && (
+          <div className="flow-prompt-ref-chips">
+            {refs.map((ref) => {
+              const stale = missing.includes(ref)
+              return (
+                <span
+                  key={ref}
+                  className={`flow-prompt-ref-chip${stale ? ' is-missing' : ''}`}
+                  title={stale ? '知识文件不存在，执行会失败；请移除或到「能力与集成 → 知识库」重新创建' : ref}
+                >
+                  <span className="flow-prompt-ref-name">{ref.replace(/\.md$/i, '')}</span>
+                  <button
+                    type="button"
+                    className="flow-prompt-ref-remove"
+                    title="移除这条知识引用"
+                    onClick={() => onChange(refs.filter((item) => item !== ref))}
+                  >
+                    ✕
+                  </button>
+                </span>
+              )
+            })}
+          </div>
+        )}
+        <SelectCombo
+          className="flow-select flow-select-sm"
+          variant="compact"
+          value=""
+          disabled={prompts.length === 0}
+          title={prompts.length === 0 ? '还没有知识，可到「能力与集成 → 知识库」新建' : '选择要引用的知识'}
+          placeholder={
+            promptError
+              ? '读取知识列表失败'
+              : prompts.length === 0
+                ? '暂无知识，可到「能力与集成 → 知识库」新建'
+                : '添加引用知识…'
+          }
+          onChange={(name) => {
+            if (name) onChange([...refs, name])
+          }}
+          options={[
+            {
+              value: '',
+              label: promptError
+                ? '读取知识列表失败'
+                : prompts.length === 0
+                  ? '暂无知识，可到「能力与集成 → 知识库」新建'
+                  : '添加引用知识…'
+            },
+            ...available.map((prompt) => ({
+              value: prompt.name,
+              label:
+                prompt.tags.length > 0
+                  ? `${prompt.name}（${prompt.tags.map((tag) => tag.name).join('、')}）`
+                  : prompt.name
+            }))
+          ]}
+        />
+        {missing.length > 0 && (
+          <p className="flow-prompt-refs-missing">
+            有 {missing.length} 份知识已不存在，节点执行时会因此失败；请移除引用或重新创建同名文件。
+          </p>
+        )}
+        {promptError && <p className="flow-prompt-refs-missing">读取知识列表失败：{promptError}</p>}
+      </div>
+    )
+  }
+
   return (
     <aside className="flow-inspector">
       <div className="flow-inspector-head">
@@ -372,28 +486,26 @@ export function FlowInspector({
                 return (
                   <div key={target.id} className="flow-target-card">
                     <div className="flow-target-head">
-                      <select
+                      <SelectCombo
                         className="flow-select flow-select-sm"
+                        variant="compact"
                         value={target.profileId}
-                        onChange={(e) => {
+                        placeholder="选择 CLI 档案…"
+                        onChange={(profileId) => {
                           const nextTargets = (node.cli?.targets ?? []).map((t, i) =>
-                            i === idx ? { ...t, profileId: e.target.value } : t
+                            i === idx ? { ...t, profileId } : t
                           )
                           updateCli({ targets: nextTargets })
                         }}
-                      >
-                        <option value="">选择 CLI 档案…</option>
-                        {cliConfigs.map((c) => (
-                          <option
-                            key={c.id}
-                            value={c.id}
-                            disabled={otherSelectedIds.has(c.id)}
-                          >
-                            {profileFullLabel(c, clis)}
-                            {otherSelectedIds.has(c.id) ? ' (已选)' : ''}
-                          </option>
-                        ))}
-                      </select>
+                        options={[
+                          { value: '', label: '选择 CLI 档案…' },
+                          ...cliConfigs.map((c) => ({
+                            value: c.id,
+                            label: `${profileFullLabel(c, clis)}${otherSelectedIds.has(c.id) ? ' (已选)' : ''}`,
+                            disabled: otherSelectedIds.has(c.id)
+                          }))
+                        ]}
+                      />
                       <button
                         type="button"
                         className="flow-btn-icon-del"
@@ -409,7 +521,7 @@ export function FlowInspector({
                     </div>
                     <textarea
                       className="flow-textarea flow-textarea-sm"
-                      placeholder="步骤提示词…"
+                      placeholder="步骤提示词…（可留空，只引用下方提示词，执行时自动内联）"
                       rows={3}
                       value={target.prompt}
                       onChange={(e) => {
@@ -419,6 +531,12 @@ export function FlowInspector({
                         updateCli({ targets: nextTargets })
                       }}
                     />
+                    {renderPromptRefPicker(target.promptRefs ?? [], (refs) => {
+                      const nextTargets = (node.cli?.targets ?? []).map((t, i) =>
+                        i === idx ? { ...t, promptRefs: refs.length > 0 ? refs : undefined } : t
+                      )
+                      updateCli({ targets: nextTargets })
+                    })}
                     <input
                       type="text"
                       className="flow-input flow-input-sm"
@@ -451,21 +569,22 @@ export function FlowInspector({
         <>
           <div className="flow-field-group">
             <label className="flow-field-label">判断 CLI</label>
-            <select
+            <SelectCombo
               className="flow-select"
               value={node.judge?.profileId ?? ''}
-              onChange={(e) => updateJudge({ profileId: e.target.value })}
-            >
-              <option value="">选择 CLI 档案…</option>
-              {!!node.judge?.profileId && !cliConfigs.some((c) => c.id === node.judge?.profileId) && (
-                <option value={node.judge.profileId}>档案已失效：{node.judge.profileId}</option>
-              )}
-              {cliConfigs.map((c) => (
-                <option key={c.id} value={c.id}>
-                  {profileFullLabel(c, clis)}
-                </option>
-              ))}
-            </select>
+              placeholder="选择 CLI 档案…"
+              onChange={(profileId) => updateJudge({ profileId })}
+              options={[
+                { value: '', label: '选择 CLI 档案…' },
+                ...(node.judge?.profileId && !cliConfigs.some((c) => c.id === node.judge?.profileId)
+                  ? [{ value: node.judge.profileId, label: `档案已失效：${node.judge.profileId}` }]
+                  : []),
+                ...cliConfigs.map((c) => ({
+                  value: c.id,
+                  label: profileFullLabel(c, clis)
+                }))
+              ]}
+            />
             <p className="flow-field-hint">
               判断节点只拉起一个 CLI 按提示词给出结论；MyClis 不会强制只读，建议选择仅审查权限的档案。
               它必须在结果文件的最后一行输出 {JUDGE_PASS_LINE} 或 {JUDGE_FAIL_LINE}。
@@ -482,11 +601,17 @@ export function FlowInspector({
             <textarea
               className="flow-textarea"
               rows={5}
-              placeholder="例如：检查测试是否全部通过、缺陷是否已修复；满足则通过，否则不通过…"
+              placeholder="例如：检查测试是否全部通过、缺陷是否已修复；满足则通过，否则不通过…（可留空，只引用下方提示词）"
               value={node.judge?.prompt ?? ''}
               onChange={(e) => updateJudge({ prompt: e.target.value })}
             />
-            <p className="flow-field-hint">提示词会连同引用文档一起下发给判断 CLI；结论驱动「通过 / 不通过」两条出边。</p>
+            <p className="flow-field-hint">
+              提示词会连同引用文档一起下发给判断 CLI；正文与引用至少填一项，也可只引用提示词、正文留空，执行时自动内联全文。
+              结论驱动「通过 / 不通过」两条出边。
+            </p>
+            {renderPromptRefPicker(node.judge?.promptRefs ?? [], (refs) =>
+              updateJudge({ promptRefs: refs.length > 0 ? refs : undefined })
+            )}
           </div>
 
           <div className="flow-field-group">

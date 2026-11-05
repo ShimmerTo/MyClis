@@ -1,6 +1,6 @@
 import { useCallback, useState } from 'react'
 import type { ClipboardEvent as ReactClipboardEvent, DragEvent as ReactDragEvent } from 'react'
-import { toast } from './components/ToastHost'
+import { toast, toastOk, toastFail } from './components/ToastHost'
 
 function errorText(error: unknown): string {
   return (error instanceof Error ? error.message : String(error)).replace(
@@ -35,7 +35,7 @@ export function useNoteIntake(workDir: string): NoteIntake {
   const addPaths = useCallback(
     async (paths: string[]): Promise<void> => {
       if (!workDir) {
-        toast('没有可归属的工作目录')
+        toastFail('没有可归属的工作目录')
         return
       }
       let ok = 0
@@ -49,8 +49,8 @@ export function useNoteIntake(workDir: string): NoteIntake {
           if (!firstError) firstError = errorText(error)
         }
       }
-      if (ok > 0) toast(`已加入 ${ok} 条便签`)
-      if (firstError) toast(firstError)
+      if (ok > 0) toastOk(`已加入 ${ok} 条便签`)
+      if (firstError) toastFail(firstError)
     },
     [workDir]
   )
@@ -58,14 +58,14 @@ export function useNoteIntake(workDir: string): NoteIntake {
   const addText = useCallback(
     async (text: string): Promise<void> => {
       if (!workDir) {
-        toast('没有可归属的工作目录')
+        toastFail('没有可归属的工作目录')
         return
       }
       try {
         const note = await window.clichilds.notesAdd({ workDir, kind: 'text', content: text })
-        toast(`已加入便签：${note.title}`)
+        toastOk(`已加入便签：${note.title}`)
       } catch (error) {
-        toast(errorText(error))
+        toastFail(errorText(error))
       }
     },
     [workDir]
@@ -81,7 +81,7 @@ export function useNoteIntake(workDir: string): NoteIntake {
         else if (payload.kind === 'text') await addText(payload.text)
         else toast('剪贴板里没有可加入便签的内容')
       })
-      .catch((error: unknown) => toast(errorText(error)))
+      .catch((error: unknown) => toastFail(errorText(error)))
       .finally(() => setBusy(false))
   }, [addPaths, addText])
 
@@ -105,7 +105,7 @@ export function useNoteIntake(workDir: string): NoteIntake {
       setDragging(false)
       const files = Array.from(event.dataTransfer?.files ?? [])
       if (files.length === 0) {
-        toast('只支持本地文件')
+        toastFail('只支持本地文件')
         return
       }
       const paths: string[] = []

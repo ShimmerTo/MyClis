@@ -2,6 +2,7 @@ import { useEffect, useRef, useState } from 'react'
 import type { SshAuth, SshChallenge, SshConnectionInfo, SshProfile, SshProfileInput, SshSnapshot } from '../../packages/ssh/src/contracts'
 import { dirBase } from '../notes'
 import { isExpired, ModalFrame } from '../components/approval'
+import { SelectCombo } from '../components/SelectCombo'
 import { pushSshToast, refreshSsh, saveSshAction, setSshUi, sshApi, useSshAction, useSshStore, type SshScopeInfo } from './store'
 import { ConnectionPermissionsEditor } from './Grants'
 import { ActionFeedback, authKindLabel, Field, runtimeLabel, sshTarget } from './ui'
@@ -57,7 +58,7 @@ export function SshConnectionEditor({ profile, duplicate, revision, onClose }: {
         <Field label="主机地址"><input required maxLength={255} list="ssh-host-choices" placeholder="192.168.1.10 或 server.example.com" value={host} onChange={(event) => setHost(event.target.value)} /><datalist id="ssh-host-choices">{hostChoices.map((item) => <option key={item} value={item} />)}</datalist></Field>
         <Field label="端口"><input required type="number" min={1} max={65535} step={1} list="ssh-port-choices" value={port} onChange={(event) => setPort(event.target.value)} /><datalist id="ssh-port-choices">{portChoices.map((item) => <option key={item} value={item} />)}</datalist></Field>
         <Field label="用户名"><input required maxLength={128} autoComplete="off" list="ssh-user-choices" value={username} onChange={(event) => setUsername(event.target.value)} /><datalist id="ssh-user-choices">{userChoices.map((item) => <option key={item} value={item} />)}</datalist></Field>
-        <Field label="登录方式"><select value={kind} onChange={(event) => setKind(event.target.value as typeof kind)}><option value="password">密码</option><option value="key">私钥文件</option></select></Field>
+        <Field label="登录方式"><SelectCombo value={kind} onChange={(val) => setKind(val as typeof kind)} options={[{ value: 'password', label: '密码' }, { value: 'key', label: '私钥文件' }]} /></Field>
         {kind === 'key' && <div className="ssh-wide"><Field label="私钥文件" hint="这里只记路径，私钥内容和口令都不保存；口令在连接时临时输入。"><input readOnly required value={keyPath} /></Field><button type="button" onClick={() => { void action.run(async () => {
           const picked = await window.clichilds.sshPickIdentity()
           if (picked) setKeyPath(picked)

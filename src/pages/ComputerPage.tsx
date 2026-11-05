@@ -4,7 +4,7 @@ import { AppShell } from '../components/AppShell'
 import type { View } from '../components/AppShell'
 import { Section } from '../components/SettingsSections'
 import { saveConfig, useSettings } from '../store'
-import { toast } from '../components/ToastHost'
+import { toastOk, toastFail } from '../components/ToastHost'
 import { ErrorBoundary } from '../components/ErrorBoundary'
 
 interface Props {
@@ -58,7 +58,7 @@ export default function ComputerPage({ onNav }: Props): JSX.Element {
         okTimer.current = window.setTimeout(() => setSaveOk(false), 2000)
       })
       .catch((err: unknown) => {
-        toast(`保存失败: ${err instanceof Error ? err.message : String(err)}`)
+        toastFail(`保存失败: ${err instanceof Error ? err.message : String(err)}`)
       })
   }
 
@@ -67,9 +67,9 @@ export default function ComputerPage({ onNav }: Props): JSX.Element {
       setTestingShot(true)
       const res = await window.clichilds.computerScreenshot()
       setShotResult(res)
-      toast(`截屏成功！分辨率: ${res.width}x${res.height} (缩放比: ${res.scaleFactor})`)
+      toastOk(`截屏成功！分辨率: ${res.width}x${res.height} (缩放比: ${res.scaleFactor})`)
     } catch (err: unknown) {
-      toast(`截屏失败: ${err instanceof Error ? err.message : String(err)}`)
+      toastFail(`截屏失败: ${err instanceof Error ? err.message : String(err)}`)
     } finally {
       setTestingShot(false)
     }
@@ -79,9 +79,9 @@ export default function ComputerPage({ onNav }: Props): JSX.Element {
     try {
       await window.clichilds.computerResetEmergency()
       setEmergencyTripped(false)
-      toast('急停熔断状态已重置，控制已恢复正常')
+      toastOk('急停熔断状态已重置，控制已恢复正常')
     } catch (err: unknown) {
-      toast(`重置失败: ${err instanceof Error ? err.message : String(err)}`)
+      toastFail(`重置失败: ${err instanceof Error ? err.message : String(err)}`)
     }
   }
 

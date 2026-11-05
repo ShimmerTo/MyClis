@@ -1,4 +1,5 @@
 import { join } from 'path'
+import type { CliDetectedModel } from '../../shared/types'
 import { reserveFreePort } from './portpool'
 import { MODEL_TEST_PROMPT } from './types'
 import type { CliAdapter, DeliveryProfile } from './types'
@@ -30,6 +31,23 @@ const codebuddyDelivery: DeliveryProfile = {
   allowSilentFallback: true,
   // 判据跑在去掉空白的文本上，所以词间一律用 \s*
   foldedEcho: /\[\s*Pasted\s*text\s*#\d+/i
+}
+
+/**
+ * 解析 `codebuddy --help` 里 `--model` 选项的说明：
+ * `Currently supported: (hy4-preview, hy3, ...)`，括号内逗号分隔、去空白即为可用模型 id。
+ * help 按终端宽度可能折行，所以先压平空白再抓括号；找不到就返回空数组。
+ */
+function parseCodebuddyModels(stdout: string): CliDetectedModel[] {
+  const flat = stdout.replace(/\s+/g, ' ')
+  const hit = /Currently supported:\s*\(([^)]*)\)/i.exec(flat)
+  if (!hit) return []
+  const models: CliDetectedModel[] = []
+  for (const item of hit[1].split(',')) {
+    const id = item.trim()
+    if (id) models.push({ id, label: id })
+  }
+  return models
 }
 
 export const codebuddyAdapter: CliAdapter = {
@@ -78,8 +96,21 @@ export const codebuddyAdapter: CliAdapter = {
   },
   // 弹选项让你挑、不弹权限框：停在它上面时任务栏该显示「待选择」
   hookQuestionTools: ['AskUserQuestion'],
-  // codebuddy 没有列模型的子命令（只有 --help 里那句「Currently supported」），模型名照旧手输
+  /*
+   * codebuddy 没有独立的列模型子命令，但 --help 的 --model 说明里写着
+   * 「Currently supported: (...)」，那就是官方给出的可用清单。
+   */
+  modelCatalog: { args: (bin) => [bin, '--help'], parse: parseCodebuddyModels },
   testArgs: (bin, model) => [bin, '-p', ...(model ? ['--model', model] : []), MODEL_TEST_PROMPT],
+  // 一次性格式优化：headless 下工具调用必须预授权（-y），否则任务文件读不到任何内容
+  oneShotArgs: (bin, model, ref) => [
+    bin,
+    '-p',
+    '--no-session-persistence',
+    ...(model ? ['--model', model] : []),
+    '-y',
+    `${ref.lead} @${ref.file}`
+  ],
   // 每个实例都要独占一个 web-ui 端口，撞了就静默挂死；设了 SERVER__PORT 它就不读自己的池文件
   launchEnv: async () => ({ SERVER__PORT: String(await reserveFreePort()) }),
   // <id>/subagents/agent-x.jsonl 是子代理的分叉，不属于本页要展示的主会话

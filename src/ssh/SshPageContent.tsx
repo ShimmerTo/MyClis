@@ -48,8 +48,16 @@ function IconSsh(): JSX.Element {
   )
 }
 
-/** 工作台状态入口：始终可打开，持续显示当前项目全部已启用免审批数。 */
-export function SshStatusTrigger({ workDir }: { workDir: string }): JSX.Element {
+/** 工作台状态入口：始终可打开，持续显示当前项目全部已启用免审批数。支持直接挂接停靠面板 onClick 回调。 */
+export function SshStatusTrigger({
+  workDir,
+  active,
+  onClick
+}: {
+  workDir: string
+  active?: boolean
+  onClick?: () => void
+}): JSX.Element {
   const { snapshot, loadError } = useSshStore()
   const { scope, error } = useSshScope(workDir)
   const [open, setOpen] = useState(false)
@@ -64,15 +72,67 @@ export function SshStatusTrigger({ workDir }: { workDir: string }): JSX.Element 
   const status = loadError || error || snapshot?.error ? '有报错' : connected ? `已连接 ${connected}` : unresolved ? '等待处理' : '未连接'
   return <>
     <button
-      className={`ssh-status-trigger ${allowCount ? 'ssh-warning' : ''}`}
+      className={`right-rail-btn ssh-status-trigger ${active ? 'is-active' : ''} ${allowCount ? 'ssh-warning' : ''}`}
       type="button"
-      onClick={() => setOpen(true)}
+      onClick={onClick ?? (() => setOpen(true))}
       title={`${workDir}\nSSH ${connected}/${connectionIds.length}（已连接/已关联） · ${status} · 等你批准 ${pending} 条 · 正在执行 ${running} 条`}
       aria-label={`SSH：已连接 ${connected} / 已关联 ${connectionIds.length}`}
     >
       <IconSsh />
       <span className="status-count">{connected}/{connectionIds.length}</span>
     </button>
-    {open && <ModalFrame title="SSH" className="ssh-manager-modal" backdropClose onClose={() => setOpen(false)}><ErrorBoundary label="SSH 面板"><SshPageContent workDir={workDir} /></ErrorBoundary></ModalFrame>}
+    {!onClick && open && (
+      <ModalFrame title="SSH" className="ssh-manager-modal" backdropClose onClose={() => setOpen(false)}>
+        <ErrorBoundary label="SSH 面板">
+          <SshPageContent workDir={workDir} />
+        </ErrorBoundary>
+      </ModalFrame>
+    )}
   </>
+}
+
+/**
+ * SSH 停靠面板视图：右侧栏内嵌展开，非弹窗模式，支持实时调宽与就地操作。
+ */
+export function SshDockContent({
+  workDir,
+  onClose
+}: {
+  workDir: string
+  onClose: () => void
+}): JSX.Element {
+  const { snapshot, loadError } = useSshStore()
+  const { scope, error } = useSshScope(workDir)
+  const access = snapshot?.config.scopes.find((item) => item.scopeId === scope?.scopeId)
+  const connectionIds = access?.connectionIds ?? []
+  const runtimes = snapshot?.connections.filter((connection) => connection.scopeId === scope?.scopeId && !!scope) ?? []
+  const connected = runtimes.filter((runtime) => runtime.state === 'connected').length
+  const statusHint = loadError || error || snapshot?.error ? '状态异常' : `已连接 ${connected} / 已关联 ${connectionIds.length}`
+
+  return (
+    <div className="dock-content ssh-dock">
+      <header className="dock-head ssh-dock-head">
+        <div className="dock-head-title">
+          <IconSsh />
+          <b>SSH</b>
+          <span className="hint">{statusHint}</span>
+        </div>
+        <span className="spacer" />
+        <button
+          type="button"
+          className="dock-tool-btn close"
+          onClick={onClose}
+          title="收起 SSH 面板"
+          aria-label="收起 SSH 面板"
+        >
+          ✕
+        </button>
+      </header>
+      <div className="dock-body ssh-dock-body">
+        <ErrorBoundary label="SSH 面板">
+          <SshPageContent workDir={workDir} />
+        </ErrorBoundary>
+      </div>
+    </div>
+  )
 }

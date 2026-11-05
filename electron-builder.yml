@@ -16,6 +16,8 @@ asarUnpack:
   - 'out/main/notes-selection.exe'
   - '**/node_modules/@lydell/node-pty/**'
   - '**/node_modules/@lydell/node-pty-win32-x64/**'
+  # better-sqlite3 的 .node 原生二进制不能进 asar，长期记忆库依赖它
+  - '**/node_modules/better-sqlite3/**'
 win:
   # exe 内嵌图标（任务栏用的就是它），与托盘图标同一套设计
   icon: build/icon.ico

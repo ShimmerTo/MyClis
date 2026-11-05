@@ -169,9 +169,11 @@ export function decideApproval(
     return decisionFormat === 'plain' ? { decision: 'ask' } : undefined
   }
 
-  // 1. Antigravity (agy)：必须回 auto_approve 才能跳过用户确认；回 allow 只会委派给默认策略继续弹窗
+  // 1. Antigravity (agy)：PreToolUse 只认顶层 {decision, reason}，取值按官方 schema 是
+  // allow / deny / ask / force_ask / deny_unless_prior_grant；allow 就是自动放行，
+  // auto_approve 不在枚举里，protojson 会直接判格式错误。
   if (decisionFormat === 'plain') {
-    return { decision: 'auto_approve', reason: 'MyClis 已设为自动同意' }
+    return { decision: 'allow', reason: 'MyClis 已设为自动同意' }
   }
 
   // 2. OpenAI Codex：在 PermissionRequest 事件上回传 hookSpecificOutput decision 行为

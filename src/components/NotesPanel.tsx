@@ -8,7 +8,7 @@ import { useNoteIntake } from '../noteIntake'
 import { focusTerminal } from '../terminalPool'
 import { ConfirmDialog } from './ConfirmDialog'
 import { NoteList } from './NoteList'
-import { toast } from './ToastHost'
+import { toastOk, toastFail } from './ToastHost'
 
 interface PanelRect {
   left: number
@@ -87,7 +87,7 @@ function rememberRect(rect: PanelRect): void {
 }
 
 /** 状态栏便签入口的图标：与左侧菜单「便签」同一形状（折角纸页），缩到 16 网格细线 */
-function NoteIcon(): JSX.Element {
+export function NoteIcon(): JSX.Element {
   return (
     <svg viewBox="0 0 16 16" width="13" height="13" fill="none" stroke="currentColor" strokeWidth="1.1" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true" focusable="false">
       <path d="M10.7 2.2H3.9a1.4 1.4 0 0 0-1.4 1.4v9.4a1.4 1.4 0 0 0 1.4 1.4h7.3l3.4-3.4V3.6a1.4 1.4 0 0 0-1.4-1.4z" />
@@ -245,7 +245,10 @@ function NotesPanel({
   }
 
   const remove = (id: string): void => {
-    void window.clichilds.notesRemove(id).catch((error: unknown) => toast(ipcErrorText(error)))
+    void window.clichilds
+      .notesRemove(id)
+      .then(() => toastOk('已删除便签'))
+      .catch((error: unknown) => toastFail(ipcErrorText(error)))
   }
 
   const create = (): void => {
@@ -253,16 +256,16 @@ function NotesPanel({
       .notesAdd({ workDir, kind: 'text', content: '' })
       .then((note) => {
         setFreshId(note.id)
-        toast('已新建便签，直接输入内容即可')
+        toastOk('已新建便签，直接输入内容即可')
       })
-      .catch((error: unknown) => toast(ipcErrorText(error)))
+      .catch((error: unknown) => toastFail(ipcErrorText(error)))
   }
 
   const copyAll = (): void => {
     void navigator.clipboard
       .writeText(buildNotesCopyText(notes))
-      .then(() => toast(`已复制 ${notes.length} 条便签`))
-      .catch(() => toast('复制失败'))
+      .then(() => toastOk(`已复制 ${notes.length} 条便签`))
+      .catch(() => toastFail('复制失败'))
   }
 
   const clearAll = (): void => {
@@ -270,9 +273,9 @@ function NotesPanel({
       .notesClear({ workDir })
       .then(() => {
         setConfirmClear(false)
-        toast('已清除该目录的便签（原内容已备份为 notes.json.bak）')
+        toastOk('已清除该目录的便签（原内容已备份为 notes.json.bak）')
       })
-      .catch((error: unknown) => toast(ipcErrorText(error)))
+      .catch((error: unknown) => toastFail(ipcErrorText(error)))
   }
 
   return createPortal(
@@ -362,5 +365,187 @@ function NotesPanel({
       </div>
     </div>,
     document.body
+  )
+}
+
+/**
+ * 便签右侧停靠面板内容组件：
+ * 将便签列表直接嵌入工作台右侧面板，复用列表、拖拽收录、状态切换和发送到 CLI 逻辑。
+ */
+export function NotesDockContent({
+  workDir,
+  termId,
+  onClose,
+  onExecuteNote
+}: {
+  workDir: string
+  termId?: string
+  onClose: () => void
+  onExecuteNote?: (note: Note) => void
+}): JSX.Element {
+  const notes = useNotes()
+  const [confirmClear, setConfirmClear] = useState(false)
+  const [freshId, setFreshId] = useState('')
+  const [showDone, setShowDone] = useNotesShowDone()
+  const panel = useRef<HTMLDivElement>(null)
+  const intake = useNoteIntake(workDir)
+  const mine = useMemo(() => notesForDir(notes, workDir), [notes, workDir])
+  const visible = useMemo(() => (showDone ? mine : mine.filter((n) => n.status !== 'done')), [mine, showDone])
+
+  const handleClose = useCallback(() => {
+    onClose()
+    if (termId) focusTerminal(termId)
+  }, [onClose, termId])
+
+  const execNote = (note: Note): void => {
+    handleClose()
+    onExecuteNote?.(note)
+  }
+
+  useEffect(() => {
+    panel.current?.focus()
+  }, [])
+
+  useEffect(() => {
+    const onKey = (event: KeyboardEvent): void => {
+      if (event.key === 'Escape') handleClose()
+    }
+    window.addEventListener('keydown', onKey)
+    return () => window.removeEventListener('keydown', onKey)
+  }, [handleClose])
+
+  const save = async (id: string, patch: { title: string; content: string }): Promise<void> => {
+    await window.clichilds.notesUpdate({ id, ...patch })
+    setFreshId('')
+  }
+
+  const remove = (id: string): void => {
+    void window.clichilds
+      .notesRemove(id)
+      .then(() => toastOk('已删除便签'))
+      .catch((error: unknown) => toastFail(ipcErrorText(error)))
+  }
+
+  const create = (): void => {
+    void window.clichilds
+      .notesAdd({ workDir, kind: 'text', content: '' })
+      .then((note) => {
+        setFreshId(note.id)
+        toastOk('已新建便签，直接输入内容即可')
+      })
+      .catch((error: unknown) => toastFail(ipcErrorText(error)))
+  }
+
+  const copyAll = (): void => {
+    void navigator.clipboard
+      .writeText(buildNotesCopyText(mine))
+      .then(() => toastOk(`已复制 ${mine.length} 条便签`))
+      .catch(() => toastFail('复制失败'))
+  }
+
+  const clearAll = (): void => {
+    void window.clichilds
+      .notesClear({ workDir })
+      .then(() => {
+        setConfirmClear(false)
+        toastOk('已清除该目录的便签（原内容已备份为 notes.json.bak）')
+      })
+      .catch((error: unknown) => toastFail(ipcErrorText(error)))
+  }
+
+  return (
+    <div
+      className={`dock-content notes-dock ${intake.dragging ? 'dragging' : ''}`}
+      ref={panel}
+      tabIndex={-1}
+      onDragOver={intake.onDragOver}
+      onDragLeave={intake.onDragLeave}
+      onDrop={intake.onDrop}
+      onPaste={intake.onPaste}
+    >
+      <header className="dock-head notes-dock-head">
+        <div className="dock-head-title">
+          <NoteIcon />
+          <b>便签</b>
+          <span className="hint">
+            {mine.length} 条 · {dirBase(workDir)}
+          </span>
+        </div>
+        <label className="notes-showdone" title="已完成的便签默认隐藏，勾选后显示">
+          <input
+            type="checkbox"
+            checked={showDone}
+            onChange={(e) => setShowDone(e.target.checked)}
+          />
+          显示已完成
+        </label>
+        <span className="spacer" />
+        <button type="button" className="dock-tool-btn" onClick={create} title="新建一条空便签">
+          ＋
+        </button>
+        <button
+          type="button"
+          className="dock-tool-btn"
+          onClick={intake.paste}
+          disabled={intake.busy}
+          title="粘贴剪贴板里的文件、图片或文本"
+        >
+          粘贴
+        </button>
+        <button
+          type="button"
+          className="dock-tool-btn"
+          onClick={copyAll}
+          disabled={mine.length === 0}
+          title="复制全部便签"
+        >
+          复制
+        </button>
+        <button
+          type="button"
+          className="dock-tool-btn danger"
+          onClick={() => setConfirmClear(true)}
+          disabled={mine.length === 0}
+          title="清除当前工作目录全部便签"
+        >
+          清空
+        </button>
+        <button
+          type="button"
+          className="dock-tool-btn close"
+          onClick={handleClose}
+          title="收起便签面板"
+        >
+          ✕
+        </button>
+      </header>
+
+      {confirmClear ? (
+        <ConfirmDialog
+          title="清除全部便签"
+          confirmText="确认清除"
+          onCancel={() => setConfirmClear(false)}
+          onConfirm={clearAll}
+        >
+          将删除 {dirBase(workDir)} 目录下的 {mine.length} 条便签，不可撤销。
+        </ConfirmDialog>
+      ) : null}
+
+      <div className="dock-body notes-dock-body">
+        {mine.length === 0 ? (
+          <p className="hint">
+            这个工作目录还没有便签。在终端、对话详情、产出或变更窗口里选中内容后右键「加入便签」，
+            也可以直接把文件拖进来或按 Ctrl+V 粘贴。
+          </p>
+        ) : visible.length === 0 ? (
+          <p className="hint">已完成的 {mine.length} 条便签默认隐藏 —— 勾选顶部的「显示已完成」查看。</p>
+        ) : (
+          <NoteList notes={visible} freshId={freshId} onSave={save} onRemove={remove} onExecute={execNote} />
+        )}
+      </div>
+      <div className="dock-foot notes-dock-foot">
+        拖入文件、或 Ctrl+V 粘贴文件 / 图片 / 文本
+      </div>
+    </div>
   )
 }

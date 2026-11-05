@@ -247,7 +247,14 @@ interface Managed {
   info: TerminalInfo
   proc: IPty
   startedAt: number
+  /** 最近一次活动时间（pty 输出或 hook 心跳）；静默通知与最近会话排序用 */
   lastOutputAt: number
+  /**
+   * 最近一次 pty 输出时间（不包含 hook 心跳）。
+   * runner 判「CLI 是否真的安静下来」只认它：误归属的 hook 不能把死会话续命，
+   * 也不能让还在吐字的会话被当成长期静默。
+   */
+  lastPtyOutputAt: number
   /** 渲染层是否有终端挂载在此会话上 */
   attached: boolean
   /** 未挂载期间攒下的原始输出（含 ANSI），挂载时回放 */
@@ -302,6 +309,12 @@ interface Managed {
   interruptedAt?: number
   /** 中断后延迟确认就绪的兜底定时器 */
   interruptTimer?: NodeJS.Timeout
+  /** 结束态被 pty 输出拉回执行中后，静默一段时间仍无新输出再收回结束态 */
+  endSettleTimer?: NodeJS.Timeout
+  /** 当前 running 是「结束态被输出拉回」的临时状态：每次输出都要顺延收回定时器 */
+  revivedFromEnd?: boolean
+  /** 投递确认回来之前 CLI 已经结束了一轮（Stop / idle）：确认回调不得再把界面拉回转圈 */
+  finishedBeforeConfirm?: boolean
 }
 
 /** 终端中断/取消回显的特征模式（匹配 agy 交互中断提示、通用 Ctrl+C 回显等） */
@@ -322,6 +335,13 @@ const NUDGE_QUIET_MS = 45_000
 const NUDGE_ECHO_MS = 1_500
 /** 屏幕尾部保留长度（nudge 的探针只需要一小段） */
 const NUDGE_TAIL = 4096
+/**
+ * 结束态被 pty 输出拉回执行中后，静默这么久仍没有新输出/hook，再收回结束态。
+ * 退出后的 shell 提示符只是一次输出；真结束会在该窗口后重新落红点，
+ * 而误报的 SessionEnd 会被持续输出或 hook 事件不断续命。
+ * 取 15 秒：明显短于 runner 的结束静默窗（45 秒），两处不会互相抢判。
+ */
+const ENDED_SETTLE_MS = 15_000
 
 type Emitter = (channel: string, payload: unknown) => void
 
@@ -349,6 +369,7 @@ export class TerminalManager {
   private nativeIdListeners = new Set<(termId: string, nativeSessionId: string) => void>()
   private sessionHeadListeners = new Set<(termId: string, head: { title?: string; initialQuery?: string }) => void>()
   private idleListeners = new Set<(info: TerminalInfo, silentMs: number) => void>()
+  private interruptListeners = new Set<(termId: string) => void>()
   private idleTimer: NodeJS.Timeout
   private notifiedAt = 0
 
@@ -362,6 +383,15 @@ export class TerminalManager {
   onIdle(cb: (info: TerminalInfo, silentMs: number) => void): () => void {
     this.idleListeners.add(cb)
     return () => this.idleListeners.delete(cb)
+  }
+
+  /**
+   * 用户在终端里按下 Esc / Ctrl+C 时回调（只上报按键，不改写编排状态）。
+   * 编排引擎与子任务台账据此收敛，避免「终端已停、节点还在转圈」。
+   */
+  onUserInterrupt(cb: (termId: string) => void): () => void {
+    this.interruptListeners.add(cb)
+    return () => this.interruptListeners.delete(cb)
   }
 
   private checkIdle(): void {
@@ -409,6 +439,11 @@ export class TerminalManager {
     return m ? { ...m.runtime, approval: m.approvalScreen?.current() } : undefined
   }
 
+  /** 终端最后一次 pty 输出的时刻；判「结束态是否已稳定」时区分收尾输出与真正静默 */
+  lastPtyOutputAtOf(id: string): number | undefined {
+    return this.map.get(id)?.lastPtyOutputAt
+  }
+
   chooseApproval(sessionId: string, termId: string, approvalId: string, option: string): void {
     const m = this.map.get(termId)
     if (!this.mainById(sessionId) || m?.info.role !== 'child' || m.info.parentTermId !== sessionId) {
@@ -417,7 +452,7 @@ export class TerminalManager {
     if (!m.approvalScreen) throw new Error('此子 CLI 没有可控制的审批菜单')
     const keys = m.approvalScreen.choose(approvalId, option)
     m.proc.write(keys)
-    this.notify()
+    this.emitSessions()
   }
 
   /** 「用原生窗口打开一份」需要的参数：工作目录、该终端自己的 Shell，以及 CLI 会话的同一行启动命令 */
@@ -444,7 +479,7 @@ export class TerminalManager {
    * byId=false 表示只是按工作目录猜的，调用方不能拿它做权限裁决。
    */
   applyHookEvent(event: HookEventPayload): { cli?: CliId; byId: boolean } {
-    const found = this.locateHookTarget(event.sessionId, event.cwd)
+    const found = this.locateHookTarget(event.sessionId, event.cwd, event.name)
     const m = found.managed
     if (!m || m.info.cli === 'shell' || m.info.role === 'shell') {
       if (!m) {
@@ -458,21 +493,56 @@ export class TerminalManager {
       }
       return { byId: false }
     }
-    // 若此前尚未绑定原生 session id，而本次 hook 上报带来了原生 id（如 agy 的 conversationId）：
-    // 立即为该终端补齐原生 id，并解除 nativeWatch 轮询，避免后台无谓巡检
-    if (event.sessionId && !m.info.nativeSessionId) {
-      if (m.nativeWatch) {
-        m.nativeWatch.stop()
-        m.nativeWatch = undefined
+    // 只按目录猜出来的 SessionEnd：仅当该目录里只有一个 CLI、且终端还没绑定原生会话时，
+    // 才当作「疑似结束」采用（否则 codex/agy 这类没有精确 id 的场景永远只能等超时）。
+    // 已绑定的终端绝不接受猜测结束 —— 同目录里嵌套 CLI / 外部会话的结束都可能被猜到这里。
+    const guessedEnd = event.name === 'SessionEnd' && !found.byId
+    if (guessedEnd && (!!m.info.nativeSessionId || !this.onlyCliInDir(m))) {
+      hookMissWarn(`hook-guess-end:${event.sessionId ?? 'no-id'}`, 'SessionEnd 未精确命中终端，已丢弃', {
+        hasSessionId: Boolean(event.sessionId),
+        cwd: event.cwd ?? ''
+      })
+      return { byId: false }
+    }
+    // 可信事件到了：结束态复活后的收回定时器作废（能发事件说明 CLI 还活着）
+    this.clearEndSettle(m)
+    // 命中方式判定：若为全新终端自动认领绑定，在完成 ID 写入后升级为精确命中（byId = true）
+    let isMatchedById = found.byId
+    if (event.sessionId && event.name !== 'SessionEnd') {
+      if (found.rebind) {
+        // /clear、pi 会话切换：旧会话已结束，CLI 用新 id 继续上报，必须换绑而不是丢弃
+        this.rebindNativeSessionId(m, event.sessionId)
+      } else if (!m.info.nativeSessionId && (found.byId || found.autoBind)) {
+        // 此前尚未绑定原生 session id（如 agy 的 conversationId）：
+        // 立即为该终端补齐原生 id，并解除 nativeWatch 轮询，避免后台无谓巡检
+        if (m.nativeWatch) {
+          m.nativeWatch.stop()
+          m.nativeWatch = undefined
+        }
+        this.setNativeSessionId(m.info.id, event.sessionId)
+        isMatchedById = true
       }
-      this.setNativeSessionId(m.info.id, event.sessionId)
     }
     const now = Date.now()
     m.lastOutputAt = now
+    if (event.name === 'SessionEnd') {
+      // 「偶现」的结束误报只能靠日志定性：记住来源、命中方式与输出间隔，不记任何正文
+      console.log('[hook] SessionEnd 已采用', {
+        cli: m.info.cli,
+        term: m.info.id.slice(0, 8),
+        session: event.sessionId ? event.sessionId.slice(0, 8) : '',
+        cwd: event.cwd ?? '',
+        byId: found.byId,
+        suspect: guessedEnd,
+        sincePtyOutputMs: now - m.lastPtyOutputAt,
+        phase: m.runtime.phase
+      })
+    }
+    // 结束时间默认清空；SessionEnd 分支会重新写入，其它事件则等于撤销上一轮的结束标记
     const next: TerminalRuntimeState = {
       ...m.runtime,
       hookAt: now,
-      sessionEndedAt: event.name === 'SessionEnd' ? now : undefined
+      sessionEndedAt: undefined
     }
     // 工具栈的增删都在这里做，runtime 上只暴露栈尾（界面要的那一个）
     const syncTool = (): void => {
@@ -481,16 +551,21 @@ export class TerminalManager {
     }
     if (event.name === 'UserPromptSubmit') {
       this.clearInterrupt(m)
+      // 新的一轮真正开始了：投递阶段那次「已结束」不再压制阶段迁移
+      m.finishedBeforeConfirm = false
       if (event.prompt?.trim()) next.hookPrompt = event.prompt.trim()
       // 用户又开口了：上一轮要是停在提问上，说明已经答过了
       if (next.hookApproval?.kind === 'question') next.hookApproval = undefined
-      if (!m.done && next.phase === 'ready') {
+      // ended 也拉回 running：已结束的会话不可能再提交提问，能收到这条事件就说明它还活着
+      if (!m.done && (next.phase === 'ready' || next.phase === 'ended')) {
         next.phase = 'running'
         next.message = '正在执行'
         next.changedAt = now
       }
     } else if (event.name === 'PreToolUse') {
       this.clearInterrupt(m)
+      // 工具真的开始执行了：CLI 显然没结束，撤销投递阶段的结束标记
+      m.finishedBeforeConfirm = false
       const isQuestion = isQuestionTool(m.info.cli, event.tool)
       if (isQuestion) {
         // 提问工具：保留待选择标识供等待输入时兜底展示
@@ -505,8 +580,8 @@ export class TerminalManager {
       this.clearToolFlash(m)
       // CLI 明确报「正在执行工具」= 它还在干活。Stop 已经把阶段打回就绪（等用户输入），
       // 而不等用户输入就自己接着跑的下一轮，界面按「busy」判据就画不出工具图标，只剩静态点。
-      // ended（CLI 已退出）不拉：那时候再来事件也该保持结束态。
-      if (!m.done && next.phase === 'ready') {
+      // ended 也拉回 running：能来工具事件说明会话没真结束（SessionEnd 可能是误报）。
+      if (!m.done && (next.phase === 'ready' || next.phase === 'ended')) {
         next.phase = 'running'
         next.message = isQuestion ? '正在提问' : '正在执行工具'
         next.changedAt = now
@@ -544,7 +619,9 @@ export class TerminalManager {
         m.hookTools = []
         if (next.hookApproval?.kind !== 'question') next.hookApproval = undefined
         next.hookTool = undefined
-        if (!m.done && next.phase === 'running') {
+        if (!m.done && (next.phase === 'running' || next.phase === 'ended' || next.phase === 'delivering')) {
+          // 短任务可能在投递确认回来之前就结束了：记下来，确认回调不得再把它拉回转圈
+          if (next.phase === 'delivering') m.finishedBeforeConfirm = true
           next.phase = 'ready'
           next.message = '等待输入'
           next.changedAt = now
@@ -562,7 +639,11 @@ export class TerminalManager {
       m.hookTools = []
       if (next.hookApproval?.kind !== 'question') next.hookApproval = undefined
       next.hookTool = undefined
-      if (!m.done && next.phase === 'running') {
+      // ended 也拉回就绪：误报的 SessionEnd 被这一轮真正的 Stop 纠正，红点随之消失。
+      // delivering 阶段就到来的 Stop 说明任务已经跑完、只是投递确认还没回来，
+      // 必须记下并复位，否则确认回调随后置 running 会让界面永久转圈。
+      if (!m.done && (next.phase === 'running' || next.phase === 'ended' || next.phase === 'delivering')) {
+        if (next.phase === 'delivering') m.finishedBeforeConfirm = true
         next.phase = 'ready'
         next.message = '等待输入'
         next.changedAt = now
@@ -573,28 +654,33 @@ export class TerminalManager {
       this.clearToolFlash(m)
       m.hookTools = []
       next.hookTool = undefined
-      if (!m.done && next.phase === 'ready') {
-        next.phase = 'running'
-        next.message = '正在执行'
-        next.changedAt = now
-      } else if (!m.done && next.phase === 'running') {
+      // 绝不能把「就绪」拉回执行中：PostInvocation 是单步收尾事件，可能紧跟在真实 Stop 之后到达
+      // （也可能来自同目录别的 CLI），而 CLI 已经停在输入框、不会再有下一次 Stop 来收敛 ——
+      // 一旦拉成 running 就永远转圈。真正「开新回合」的证据只有新提问与新工具。
+      if (!m.done && next.phase === 'running') {
         next.message = '正在执行'
       }
     } else if (event.name === 'SessionEnd') {
-      // CLI 会话终止：pty 里只剩 shell 提示符，不会再有输出静默可等
+      // CLI 会话终止：pty 里只剩 shell 提示符，不会再有输出静默可等。
+      // SessionEnd 也可能来自嵌套探测/同目录别的会话，因此后续任何 hook 或 pty 输出都会把 ended 拉回
+      // （死会话不可能再有动作），配合 runner 的宽限期避免误判把编排节点直接判死。
       this.clearToolFlash(m)
       this.clearInterrupt(m)
+      m.finishedBeforeConfirm = false
       m.hookTools = []
       next.hookApproval = undefined
       next.hookTool = undefined
+      // 重复的 SessionEnd 不刷新时间戳：红点已经点亮过，就不能因重复事件再次弹出
+      next.sessionEndedAt = m.runtime.phase === 'ended' ? m.runtime.sessionEndedAt ?? now : now
       m.stopStartup?.()
       if (!m.done && next.phase !== 'error') {
         next.phase = 'ended'
-        next.message = 'CLI 会话已结束'
+        next.message = guessedEnd ? 'CLI 会话可能已结束（按目录推断）' : 'CLI 会话已结束'
         next.changedAt = now
       }
     } else if (event.name === 'SessionStart') {
       this.clearInterrupt(m)
+      m.finishedBeforeConfirm = false
       // /clear 或 pi 的会话切换会先发 SessionEnd 再发 SessionStart：把 ended 拉回就绪
       if (!m.done && next.phase === 'ended') {
         next.phase = 'ready'
@@ -603,9 +689,9 @@ export class TerminalManager {
       }
     }
     m.runtime = next
-    this.notify()
+    this.emitSessions()
     // 认领到的 CLI 交回调用方：裁决能不能回话由各家自己的能力决定
-    return { cli: m.info.cli, byId: found.byId }
+    return { cli: m.info.cli, byId: isMatchedById }
   }
 
   /**
@@ -622,7 +708,7 @@ export class TerminalManager {
           hookTool: undefined,
           message: m.runtime.phase === 'running' ? '正在执行' : m.runtime.message
         }
-        this.notify()
+        this.emitSessions()
       }
     }, wait)
     m.toolFlashTimer.unref?.()
@@ -643,11 +729,53 @@ export class TerminalManager {
     m.interruptedAt = undefined
   }
 
+  /** 取消「结束态复活后再收回」的定时器；收到可信 hook 或回到就绪时调用 */
+  private clearEndSettle(m: Managed): void {
+    m.revivedFromEnd = false
+    if (!m.endSettleTimer) return
+    clearTimeout(m.endSettleTimer)
+    m.endSettleTimer = undefined
+  }
+
+  /**
+   * 结束态被 pty 输出拉回执行中后，启一个收回定时器：
+   * ENDED_SETTLE_MS 内仍没有新输出，再把阶段落回 ended。
+   * 退出后的 shell 提示符只有这一次输出，会被收回；仍在运行的 CLI 会持续输出或发 hook 续命。
+   */
+  private armEndSettle(m: Managed): void {
+    if (m.endSettleTimer) clearTimeout(m.endSettleTimer)
+    const timer = setTimeout(() => {
+      if (m.endSettleTimer !== timer) return
+      m.endSettleTimer = undefined
+      if (this.map.get(m.info.id) !== m || m.done || !m.revivedFromEnd) return
+      if (Date.now() - m.lastPtyOutputAt < ENDED_SETTLE_MS) {
+        this.armEndSettle(m)
+        return
+      }
+      m.revivedFromEnd = false
+      if (m.runtime.phase !== 'running') return
+      const now = Date.now()
+      m.runtime = {
+        ...m.runtime,
+        phase: 'ended',
+        message: 'CLI 会话已结束',
+        changedAt: now,
+        sessionEndedAt: now
+      }
+      this.notifiedAt = now
+      this.emitSessions()
+    }, ENDED_SETTLE_MS)
+    timer.unref?.()
+    m.endSettleTimer = timer
+  }
+
   /** 将正在执行的终端重置回就绪态（等待输入），清空工具旋转与残留审批 */
   private resetToReady(m: Managed, message = '等待输入'): void {
     if (m.done) return
     this.clearToolFlash(m)
     this.clearInterrupt(m)
+    // 已经回到就绪 = 不是「结束态被输出临时复活」，收回定时器不能再把状态改回结束
+    this.clearEndSettle(m)
     m.hookTools = []
     const now = Date.now()
     m.runtime = {
@@ -658,7 +786,7 @@ export class TerminalManager {
       hookTool: undefined,
       hookApproval: undefined
     }
-    this.notify()
+    this.emitSessions()
   }
 
   /** 先按原生 session id 命中（最准），再退回工作目录匹配；纯 shell 终端绝不认领 CLI 的 hook 事件 */
@@ -666,9 +794,13 @@ export class TerminalManager {
    * hook 上报该落到哪个终端。
    * byId = 拿 sessionId 精确命中的；false = 只按工作目录兜底猜的。
    * 猜出来的只能用来刷新状态，绝不能拿去做权限裁决 —— 同目录跑着另一家 CLI 时，
-   * 会把别家的裁决格式回给这一家（agy 的 auto_approve 回给 qodercli 就是这么来的）。
+   * 会把别家的裁决格式回给这一家（agy 的顶层 {decision:allow} 回给 qodercli 就是这么来的）。
    */
-  private locateHookTarget(sessionId?: string, cwd?: string): { managed?: Managed; byId: boolean } {
+  private locateHookTarget(
+    sessionId?: string,
+    cwd?: string,
+    eventName?: string
+  ): { managed?: Managed; byId: boolean; rebind?: boolean; autoBind?: boolean } {
     const isCliTarget = (m: Managed): boolean => m.info.cli !== 'shell' && m.info.role !== 'shell'
     const id = sessionId?.trim()
     if (id) {
@@ -677,6 +809,26 @@ export class TerminalManager {
       for (const m of this.map.values()) {
         if (m.info.nativeSessionId === id && isCliTarget(m)) return { managed: m, byId: true }
       }
+      const dir = cwd?.trim()
+      if (!dir) return { byId: false }
+      // 带了 sessionId 却没有任何终端精确命中：只允许认领「还没绑定原生会话」的活动终端。
+      // 已经绑定的终端绝不能按目录兜底 —— 同目录里的嵌套 CLI / 外部会话一报 SessionEnd，
+      // 就会把正在跑的主/子会话误标成结束（界面上终端还在跑，状态却显示「会话已结束」）。
+      const inDir = [...this.map.values()]
+        .filter((m) => isCliTarget(m) && sameWorkDir(m.info.workDir, dir))
+      const unbound = inDir
+        .filter((m) => !m.info.nativeSessionId && m.runtime.phase !== 'ended')
+        .sort((a, b) => b.lastOutputAt - a.lastOutputAt)
+      if (unbound.length > 0) {
+        return { managed: unbound[0], byId: false, autoBind: true }
+      }
+      // /clear、pi 会话切换会让同一个终端带着新 id 继续上报：只认「已经结束（或被收尾输出
+      // 临时复活）」且同目录唯一的绑定终端，避免把新会话挂到还在跑的终端上。
+      if (eventName === 'SessionStart') {
+        const ended = inDir.filter((m) => m.info.nativeSessionId && (m.runtime.phase === 'ended' || !!m.revivedFromEnd))
+        if (ended.length === 1) return { managed: ended[0], byId: false, rebind: true }
+      }
+      return { byId: false }
     }
     const dir = cwd?.trim()
     if (!dir) return { byId: false }
@@ -685,6 +837,47 @@ export class TerminalManager {
       .filter((m) => isCliTarget(m) && sameWorkDir(m.info.workDir, dir))
       .sort((a, b) => b.lastOutputAt - a.lastOutputAt)[0]
     return guess ? { managed: guess, byId: false } : { byId: false }
+  }
+
+  /** 该终端的工作目录里是否只有一个 CLI 终端：按目录猜结束事件时必须唯一才敢采用 */
+  private onlyCliInDir(target: Managed): boolean {
+    let count = 0
+    for (const m of this.map.values()) {
+      if (m.info.cli === 'shell' || m.info.role === 'shell') continue
+      if (!sameWorkDir(m.info.workDir, target.info.workDir)) continue
+      count += 1
+      if (count > 1) return false
+    }
+    return count === 1
+  }
+
+  /**
+   * 受控重绑：/clear 或 pi 会话切换后 CLI 用新 id 继续上报，旧绑定会让后续 hook 全部丢失。
+   * 调用方已保证终端处于结束态且同目录候选唯一；这里连同用量/标题跟随器一起换到新会话，
+   * 并把新 id 通知历史记录，避免「界面还挂在旧对话上」。
+   */
+  private rebindNativeSessionId(m: Managed, nativeSessionId: string): void {
+    const previous = m.info.nativeSessionId
+    if (!previous || previous === nativeSessionId) return
+    m.info.nativeSessionId = nativeSessionId
+    m.nativeWatch?.stop()
+    m.nativeWatch = undefined
+    m.usageWatch?.stop()
+    m.usageWatch = undefined
+    if (m.queryTimer) clearTimeout(m.queryTimer)
+    m.queryTimer = undefined
+    // 新会话是另一段对话：旧标题/首问不能继续挂在新会话上
+    m.initialQuery = undefined
+    m.title = undefined
+    this.startUsageWatch(m.info.id, m)
+    this.startHeadWatch(m.info.id, m)
+    this.emitSessions()
+    console.log('[hook] 原生会话已重绑', {
+      term: m.info.id.slice(0, 8),
+      from: previous.slice(0, 8),
+      to: nativeSessionId.slice(0, 8)
+    })
+    for (const cb of this.nativeIdListeners) cb(m.info.id, nativeSessionId)
   }
 
   /** 终端挂载：取回未挂载期间攒下的输出，此后改为实时转发 */
@@ -743,7 +936,7 @@ export class TerminalManager {
     if (!managed) throw new Error(`会话标识无效或已结束：${id}；请使用本次启动注入的「本会话 id」`)
     if (managed.info.role !== 'main') throw new Error(`只能给主会话改名：${id} 是${managed.info.role === 'child' ? '子 CLI 会话' : '系统终端'}`)
     managed.manualName = name
-    this.notify()
+    this.emitSessions()
     return managed.info
   }
 
@@ -816,9 +1009,10 @@ export class TerminalManager {
     if (!m || m.done) return
     m.done = true
     m.stopStartup?.()
+    this.clearEndSettle(m)
     m.runtime = { phase: 'done', message: '结果已生成', changedAt: Date.now() }
     if (resultFile) m.info.resultFile = resultFile
-    this.notify()
+    this.emitSessions()
   }
 
   retryPrompt(id: string): boolean {
@@ -842,22 +1036,60 @@ export class TerminalManager {
     if (m.runtime.phase === 'ended') return false
     if (Date.now() - m.lastOutputAt < NUDGE_QUIET_MS) return false
     if (m.delivery?.ready && !m.delivery.ready.test(m.plainTail)) return false
-    const body = text.replace(/\u001b/g, '')
+    void this.pasteWithConfirm(m, text)
+    return true
+  }
+
+  /**
+   * 给主终端或子终端补投一行提醒（编排气泡应答回灌用）。
+   * 与 nudge 的有意差异：额外拒绝 done / error —— 回灌绝不能往已完成或投递失败的终端敲字。
+   * 「停在输入框」不能只看 phase：停在 wait 循环里的 CLI 同样是 ready，
+   * 所以仍要求无工具在跑、静默够久，有就绪锚点时必须命中。
+   * 返回 Promise：只有回显确认并按下回车才算投递成功，调用方据此决定是否写 notifiedAt。
+   */
+  async notify(id: string, text: string): Promise<boolean> {
+    const m = this.map.get(id)
+    if (!m) return false
+    if (m.info.cli === 'shell') return false
+    if (m.runtime.phase === 'booting' || m.runtime.phase === 'delivering') return false
+    if (m.runtime.phase === 'done' || m.runtime.phase === 'ended' || m.runtime.phase === 'error') return false
+    if (m.hookTools.length > 0) return false
+    if (Date.now() - m.lastOutputAt < NUDGE_QUIET_MS) return false
+    if (m.delivery?.ready && !m.delivery.ready.test(m.plainTail)) return false
+    return this.pasteWithConfirm(m, text)
+  }
+
+  /**
+   * 粘贴一段文本并靠回显确认提交：命中就回车，没回显就清空撤回，绝不盲按回车。
+   * 控制字符（尤其 \r）会让终端提前提交，先统一剥掉。
+   */
+  private pasteWithConfirm(m: Managed, text: string): Promise<boolean> {
+    const body = text.replace(/[\u0000-\u001f\u007f]/g, ' ')
     const probe = plainKey(body.slice(0, 24))
     m.proc.write(`\x1b[200~${body}\x1b[201~`)
-    setTimeout(() => {
-      if (!this.map.has(id)) return
-      if (probe && plainKey(m.plainTail).includes(probe)) m.proc.write('\r')
-      else m.proc.write('\x15')
-    }, NUDGE_ECHO_MS)
-    return true
+    return new Promise<boolean>((resolveOk) => {
+      const timer = setTimeout(() => {
+        if (!this.map.has(m.info.id)) {
+          resolveOk(false)
+          return
+        }
+        if (probe && plainKey(m.plainTail).includes(probe)) {
+          m.proc.write('\r')
+          resolveOk(true)
+        } else {
+          m.proc.write('\x15')
+          resolveOk(false)
+        }
+      }, NUDGE_ECHO_MS)
+      timer.unref?.()
+    })
   }
 
   setUsage(id: string, usage: TokenUsage): void {
     const m = this.map.get(id)
     if (!m) return
     m.usage = usage
-    this.notify()
+    this.emitSessions()
   }
 
   /** 事后补上的原生 session id；终端已退出也要通知订阅方，历史记录还得补 */
@@ -867,7 +1099,7 @@ export class TerminalManager {
       m.info.nativeSessionId = nativeSessionId
       this.startUsageWatch(id, m)
       this.startHeadWatch(id, m)
-      this.notify()
+      this.emitSessions()
     }
     for (const cb of this.nativeIdListeners) cb(id, nativeSessionId)
     if (m && (m.title || m.initialQuery)) {
@@ -926,7 +1158,7 @@ export class TerminalManager {
             if (initialQuery !== managed.initialQuery || title !== managed.title) {
               managed.initialQuery = initialQuery
               managed.title = title
-              this.notify()
+              this.emitSessions()
               this.notifySessionHead(id, { title: managed.title, initialQuery: managed.initialQuery })
             }
           }
@@ -968,7 +1200,8 @@ export class TerminalManager {
     let confirming = false
     managed.deliveryTimer = setInterval(() => {
       // 会话没了、已结束、或已经判过异常，都不要再改状态
-      if (this.map.get(id) !== managed || managed.done || managed.runtime.phase === 'error') {
+      if (this.map.get(id) !== managed || managed.done ||
+        managed.runtime.phase === 'error' || managed.runtime.phase === 'ended') {
         stop()
         return
       }
@@ -996,7 +1229,8 @@ export class TerminalManager {
         })
         .then((hit) => {
           // 判据是异步拿到的，用之前先看一眼会话还在不在、有没有已经结束
-          if (this.map.get(id) !== managed || managed.done || managed.runtime.phase === 'error') return
+          if (this.map.get(id) !== managed || managed.done ||
+            managed.runtime.phase === 'error' || managed.runtime.phase === 'ended') return
           if (hit) {
             stop()
             // 终端存活期间始终保留任务文件，供用户查阅与模型复读，不设定时器提前删除；
@@ -1019,22 +1253,42 @@ export class TerminalManager {
   }
 
   /** 会话列表推送（输出会高频触发，这里限流到 1s 一次） */
-  private notify(): void {
+  private emitSessions(): void {
     this.emit(CH.sessionsChanged, this.sessions())
   }
 
   private touch(m: Managed): void {
     const now = Date.now()
     m.lastOutputAt = now
+    m.lastPtyOutputAt = now
     // 出过输出才算「活跃过」；有新输出就重新武装静默通知
     m.hadOutput = true
     m.idleNotified = false
-    if (m.runtime.sessionEndedAt) {
-      m.runtime = { ...m.runtime, sessionEndedAt: undefined }
+    let revived = false
+    if (!m.done && m.runtime.phase === 'ended') {
+      // CLI 退出后 shell 提示符也会产出数据，单凭一次输出不能断定会话还活着。
+      // 先拉回执行中，避免「已结束标题 + 终端仍在跑」；真结束由收回定时器在静默后落回。
+      m.runtime = {
+        ...m.runtime,
+        phase: 'running',
+        message: '正在执行',
+        changedAt: now,
+        sessionEndedAt: undefined,
+        hookTool: undefined
+      }
+      m.revivedFromEnd = true
+      revived = true
+    }
+    if (m.revivedFromEnd) this.armEndSettle(m)
+    // 复活是关键状态变化，不能被 1s 限流吞掉：否则最后一条输出之后界面可能一直停在「已结束」
+    if (revived) {
+      this.notifiedAt = now
+      this.emitSessions()
+      return
     }
     if (now - this.notifiedAt < 1000) return
     this.notifiedAt = now
-    this.notify()
+    this.emitSessions()
   }
 
   reparentChildren(oldId: string, newId: string, workspaceSessionId: string): void {
@@ -1043,7 +1297,7 @@ export class TerminalManager {
       managed.info.parentTermId = newId
       managed.info.workspaceSessionId = workspaceSessionId
     }
-    this.notify()
+    this.emitSessions()
   }
 
   /** 异步：启动前可能要向 adapter 取端口这类现探测的资源（见 CliAdapter.launchEnv） */
@@ -1100,6 +1354,7 @@ export class TerminalManager {
       startedAt,
       home: opts.cliHome ?? homedir(),
       lastOutputAt: startedAt,
+      lastPtyOutputAt: startedAt,
       attached: false,
       raw: '',
       plainTail: '',
@@ -1120,12 +1375,12 @@ export class TerminalManager {
     this.map.set(id, managed)
     if (opts.role === 'child') {
       managed.approvalScreen = new ApprovalScreen(opts.cli, () => {
-        if (this.map.get(id) === managed) this.notify()
+        if (this.map.get(id) === managed) this.emitSessions()
       })
     }
     this.startUsageWatch(id, managed)
     this.startHeadWatch(id, managed)
-    this.notify()
+    this.emitSessions()
     // 没预分配 id 的 CLI（codex / agy）只能事后观测；纯 shell 会话没有 id 可观测
     if (opts.role !== 'shell' && !info.nativeSessionId) {
       managed.nativeWatch = watchNativeSession({
@@ -1148,14 +1403,25 @@ export class TerminalManager {
       phase: TerminalRuntimeState['phase'], message?: string, attempt?: number, submissionUncertain?: boolean
     ): void => {
       if (this.map.get(id) !== managed || managed.done) return
-      managed.runtime = { phase, message, changedAt: Date.now(), deliveryAttempt: attempt, submissionUncertain }
+      // 启动/投递链路是异步的：确认结果回来时 CLI 可能已经结束，不能把 ended 覆盖回转圈状态
+      if (managed.runtime.phase === 'ended' && phase !== 'ended') return
+      // 投递确认回来前 CLI 已经结束过一轮（Stop/idle）：确认回调不得再把界面拉回转圈，
+      // 否则这一轮已经结束、又不会再有 Stop，转圈会一直转到超时。
+      const effective = managed.finishedBeforeConfirm && phase === 'running' ? 'ready' : phase
+      managed.runtime = {
+        phase: effective,
+        message: effective === phase ? message : '等待输入',
+        changedAt: Date.now(),
+        deliveryAttempt: attempt,
+        submissionUncertain
+      }
       // 界面先显示加载层、等就绪才挂载终端：启动期（booting 与 delivering）攒下的回显（chcp、CLI 启动行）离开时丢弃；
       // 异常则保留原始输出，「查看终端」还能看到 CLI 自己报的错
-      if (managed.concealBoot && phase !== 'booting' && phase !== 'delivering' && phase !== 'error') {
+      if (managed.concealBoot && effective !== 'booting' && effective !== 'delivering' && effective !== 'error') {
         managed.concealBoot = false
         managed.raw = ''
       }
-      this.notify()
+      this.emitSessions()
     }
     const stopHandshake = (): void => {
       handshakeActive = false
@@ -1288,6 +1554,8 @@ export class TerminalManager {
       }
       const deliver = (): void => {
         attempt += 1
+        // 每次重试都是一次全新的投递：上一轮「确认前已结束」的标记不能压制这一轮
+        managed.finishedBeforeConfirm = false
         let state: 'boot' | 'typed' | 'verify' = 'boot'
         let typedAt = 0
         let verifyAt = 0
@@ -1349,6 +1617,8 @@ export class TerminalManager {
             state = 'typed'
             typedAt = now
             plain = ''
+            // 真正粘贴新任务了：这是新的一轮，之前（比如 resume 回放）的 Stop 不算数
+            managed.finishedBeforeConfirm = false
             setRuntime('delivering', '正在投递任务', attempt)
             promptTyped = true
             proc.write(`\x1b[200~${promptText}\x1b[201~`)
@@ -1422,6 +1692,17 @@ export class TerminalManager {
     const managed = this.map.get(id)
     if (!managed) return
     if (!/^\x1b\[(?:I|O|<\d+;\d+;\d+[Mm])$/.test(data)) managed.approvalScreen?.invalidate()
+    // 用户在终端里明确按下中断键（单独 ESC 或 Ctrl+C）：
+    // 严格排除 ANSI 控制序列（\x1b[... / \x1bO... 等方向键、鼠标和功能键序列）
+    const isInterruptKey =
+      data === '\x03' ||
+      data === '\x1b' ||
+      (/^\x1b+$/.test(data) && !/^\x1b(?:\[|\]|O)/.test(data))
+    if (isInterruptKey && managed.runtime.phase !== 'ended' && managed.runtime.phase !== 'done') {
+      // 先通知上层：编排会话要把节点收成失败，普通子任务要让台账收敛。
+      // 只改终端状态不够 —— 编排界面的转圈由节点状态驱动，节点不动就会一直转。
+      for (const cb of this.interruptListeners) cb(id)
+    }
     managed.proc.write(data)
     if (managed.runtime.phase === 'ready') {
       // 焦点上报（\x1b[I）、鼠标回传这类纯控制序列是终端挂载/TUI 带来的自动回包，
@@ -1431,31 +1712,36 @@ export class TerminalManager {
         .replace(/\x1b\[[0-9;:<=?>!]*[ -/]*[@-~]/g, '')
         .replace(/\x1b\][^\x07\x1b]*(?:\x07|\x1b\\)/g, '')
         .replace(/[\x00-\x1f\x7f\x80-\x9f]/g, '')
-      if (visible) {
+      // 能上报 hooks 的 CLI 会自己用 UserPromptSubmit 报「这一轮真开始了」。这里再按「敲了可见字符」
+      // 猜执行中就多了一条收不回来的路：用户往输入框粘一段没按回车就走开，CLI 不会开回合、
+      // 也就不会有 Stop，转圈会一直转到下次真正提问为止（团队里的团长节点就是这么卡住的）。
+      // 只有根本拿不到 hooks 的 CLI 才继续用敲键兜底点亮执行中；
+      // 判据与安装托管 hooks 的口径保持一致（hookConfig 或 hookExtensionArgs，pi 走的是后者）。
+      const hooksInstallable = (() => {
+        const adapter = getAdapter(managed.info.cli)
+        return !!adapter?.hookConfig || !!adapter?.hookExtensionArgs
+      })()
+      if (visible && !hooksInstallable) {
         managed.runtime = { phase: 'running', message: '已开始交互', changedAt: Date.now() }
-        this.notify()
+        this.emitSessions()
       }
-    } else if (managed.runtime.phase === 'running') {
-      // 运行中捕获用户明确的中断键输入（单独按 ESC 或 Ctrl+C）
-      // 严格排除 ANSI 控制序列（\x1b[... / \x1bO... 等方向键、鼠标和功能键序列）
-      const isInterruptKey =
-        data === '\x03' ||
-        data === '\x1b' ||
-        (/^\x1b+$/.test(data) && !/^\x1b(?:\[|\]|O)/.test(data))
-      if (isInterruptKey) {
-        this.clearInterrupt(managed)
-        managed.interruptedAt = Date.now()
-        // 兜底定时器：若 600ms 内终端进入静默且未再有正在执行的后台工具栈，自动复位为就绪
-        managed.interruptTimer = setTimeout(() => {
-          managed.interruptTimer = undefined
-          if (this.map.get(id) !== managed || managed.done) return
-          if (managed.runtime.phase !== 'running') return
-          if (managed.hookTools.length === 0) {
-            this.resetToReady(managed, '等待输入')
-          }
-        }, 600)
-        managed.interruptTimer.unref?.()
-      }
+    } else if (managed.runtime.phase === 'running' && isInterruptKey) {
+      this.clearInterrupt(managed)
+      // 用户已明确按下中断：立即撤掉转圈与工具栈，不再等 hookTools 清空 ——
+      // 被中断的工具往往收不到 PostToolUse，旧逻辑会永远等不到复位条件。
+      // 若 CLI 其实还在跑，后续 hook 事件会重新把阶段点亮。
+      this.resetToReady(managed, '等待输入')
+      managed.interruptedAt = Date.now()
+      // 兜底：复位后极短时间内若又被事件拉回 running 且没有工具在跑，再收敛一次
+      managed.interruptTimer = setTimeout(() => {
+        managed.interruptTimer = undefined
+        if (this.map.get(id) !== managed || managed.done) return
+        if (managed.runtime.phase !== 'running') return
+        if (managed.hookTools.length === 0) {
+          this.resetToReady(managed, '等待输入')
+        }
+      }, 600)
+      managed.interruptTimer.unref?.()
     }
   }
 
@@ -1496,6 +1782,7 @@ export class TerminalManager {
     if (managed.queryTimer) clearTimeout(managed.queryTimer)
     if (managed.toolFlashTimer) clearTimeout(managed.toolFlashTimer)
     this.clearInterrupt(managed)
+    this.clearEndSettle(managed)
     this.emit(CH.termExit, { id })
     for (const cb of this.exitListeners) cb(managed.info, managed.runtime)
     if (managed.info.role === 'main') {
@@ -1503,7 +1790,7 @@ export class TerminalManager {
         if (child.info.role === 'child' && child.info.parentTermId === id) this.kill(child.info.id)
       }
     }
-    this.notify()
+    this.emitSessions()
   }
 
   kill(id: string): void {

@@ -2,7 +2,7 @@ import { useEffect, useState } from 'react'
 import type { CliId, CliStatus } from '@shared/types'
 import { adoptCliStatus, refreshCliStatuses } from '../store'
 import { ipcErrorText } from '../notes'
-import { toast } from './ToastHost'
+import { toastOk } from './ToastHost'
 import { ConfirmDialog } from './ConfirmDialog'
 
 const pending = new Set<CliId>()
@@ -35,12 +35,12 @@ export function CliManagement({ status }: { status: CliStatus }): JSX.Element {
         const result = await window.clichilds.cliNodeInstall({ cli: status.id })
         if (result.cli) adoptCliStatus(result.cli)
         else await refreshCliStatuses()
-        toast(result.cli ? `Node.js ${result.version} 已就位 · ${result.cli.label} 当前版本：${result.cli.version ?? '未识别'}` : `Node.js ${result.version} 已装进 ${distroName}`)
+        toastOk(result.cli ? `Node.js ${result.version} 已就位 · ${result.cli.label} 当前版本：${result.cli.version ?? '未识别'}` : `Node.js ${result.version} 已装进 ${distroName}`)
         return
       }
       const result = await window.clichilds.cliManage({ cli: status.id, action: status.installed ? 'upgrade' : 'install' })
       adoptCliStatus(result)
-      toast(`${result.label} 当前版本：${result.version ?? '未识别'}`)
+      toastOk(`${result.label} 当前版本：${result.version ?? '未识别'}`)
     } catch (error) {
       setError(ipcErrorText(error))
     } finally {
@@ -105,7 +105,7 @@ export function WslNodeRow({ clis }: { clis: CliStatus[] }): JSX.Element | null 
     try {
       const result = await window.clichilds.cliNodeInstall({})
       await refreshCliStatuses()
-      toast(`Node.js ${result.version} 已装进 ${distroName}`)
+      toastOk(`Node.js ${result.version} 已装进 ${distroName}`)
     } catch (error) {
       setError(ipcErrorText(error))
     } finally {

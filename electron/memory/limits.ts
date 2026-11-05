@@ -1,23 +1,18 @@
-// 长期记忆的长度阈值：只用于提示，不用于拒绝写入。
+// 长期记忆的预算阈值：长度口径统一来自 shared/memoryLimits，这里只放本模块专属的预算与上限。
 //
 // 设计取舍：治理规则库是人的事，不能让正在干活的 AI 因为预算而重试、合并、删规则。
-// 所以这些值只影响页面标色与快照截断，任何写入接口都不会因为它们失败。
+// 所以长度阈值只影响页面标色与快照截断；唯一的硬上限（RULE_HARD_MAX）只用于整组精简回写的异常超长保护，
+// 新增/编辑单条不因长度或数量被拒绝，超限由人或 AI 在精简流程中处理。
+import { RULE_ADVICE_MAX, RULE_HARD_MAX, RULE_SOFT_MAX, USER_SOFT_MAX } from '../../shared/memoryLimits'
 
-/**
- * 单条规则的建议长度（字符）。超出只在页面标红与写入响应中提示，不拦截写入。
- * 取 100 而不是 400：快照预算固定 10000 字符，条目越短，常驻规则能容纳的条数越多；
- * 现象、根因与排查过程应写进 tasks/ 归档，PITFALLS 只留「触发场景 + 铁律」。
- */
-export const RULE_SOFT_MAX = 100
+export { RULE_ADVICE_MAX, RULE_HARD_MAX, RULE_SOFT_MAX, USER_SOFT_MAX }
+
 
 /** 全局规则文件超过该字数时页面提示整理（当前真实体量约 2717 字符） */
 export const WARN_GLOBAL_CHARS = 4000
 
 /** 项目规则文件超过该字数时页面提示整理（当前真实体量约 5896 字符） */
 export const WARN_PROJECT_CHARS = 8000
-
-/** 用户画像的建议长度（字符）。超出只提示，不拦截 */
-export const USER_SOFT_MAX = 1000
 
 /** 候选池上限（含已处理的），满了先淘汰最老的已处理条目 */
 export const CANDIDATES_MAX = 200

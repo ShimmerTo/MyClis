@@ -15,7 +15,7 @@ import {
 } from 'fs'
 import { extname, isAbsolute, join, sep } from 'path'
 import { fileURLToPath } from 'url'
-import type { ClipboardPayload, Note, NoteAssetResult } from '../../shared/types'
+import type { ClipboardPayload, Note, NoteAssetResult, NoteInlineImageResult } from '../../shared/types'
 import { loadConfig } from '../config/store'
 import { noteFilePathOf, notesAssetsDir, resolveNotePath } from './paths'
 
@@ -234,6 +234,34 @@ export function readNoteAsset(note: Note): NoteAssetResult {
   }
 
   return { media: 'binary', path: file, size }
+}
+
+/**
+ * 便签正文里引用的本地图片：按正文地址解析（绝对路径、WSL 路径、相对工作目录或 notes-assets）。
+ * 只放行图片扩展名与体积上限 —— 渲染层拿着正文地址来问，也不能借这个通道读任意文件。
+ */
+export function readInlineImage(raw: string, workDir?: string): NoteInlineImageResult {
+  const value = String(raw ?? '').trim()
+  // 网络图片由 MarkdownView 的链接白名单处理；data URL 本来就无需解析
+  if (!value || /^(?:https?:|data:)/i.test(value)) return { reason: 'unsupported' }
+  const distro = loadConfig().wslDistro
+  let file = resolveNotePath(value, { workDir, distro })
+  // 便签资产常写成 notes-assets/xxx.png：先按工作目录补，落空再按资产目录补
+  if ((!file || !existsSync(file)) && !isAbsolute(value) && !/^file:\/\//i.test(value)) {
+    const asset = resolveNotePath(join(notesAssetsDir(), value), { distro })
+    if (asset && existsSync(asset)) file = asset
+  }
+  if (!file) return { reason: 'missing' }
+  const mime = IMAGE_MIME[extname(file).toLowerCase()]
+  if (!mime) return { path: file, reason: 'unsupported' }
+  try {
+    const stat = statSync(file)
+    if (!stat.isFile()) return { path: file, reason: 'missing' }
+    if (stat.size > MAX_IMAGE_BYTES) return { path: file, reason: 'too-large' }
+    return { dataUrl: `data:${mime};base64,${readFileSync(file).toString('base64')}`, path: file }
+  } catch {
+    return { path: file, reason: 'unreadable' }
+  }
 }
 
 /** 剪贴板里的图片落盘到持久目录，返回绝对路径 */

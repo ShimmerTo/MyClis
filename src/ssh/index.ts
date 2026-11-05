@@ -1,5 +1,5 @@
 /** MyClis 宿主接线使用的公共 SSH 界面入口。 */
-export { SshPageContent, SshStatusTrigger } from './SshPageContent'
+export { SshPageContent, SshStatusTrigger, SshDockContent } from './SshPageContent'
 export { SshGlobalHost } from './SshGlobalHost'
 export { SshBadge, SshCardBadges } from './SshBadges'
 export type { SshBadgeKind } from './SshBadges'

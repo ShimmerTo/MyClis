@@ -28,11 +28,63 @@ export function decodeWslText(buf: Buffer): string {
 /** Docker Desktop 自建的两个发行版只服务容器，开成开发终端没有意义 */
 const DOCKER_DISTRO = /^docker-desktop/i
 
+/**
+ * wsl.exe 明确报告「没有已安装的分发版」或「WSL 未启用」：这属于确定结论，不是探测失败。
+ * 两类错误码都只在「本机确实用不了 WSL」时出现，界面据此给「启用 WSL / 装发行版」的指引。
+ */
+const NO_DISTRO = /(没有已安装的分发版|尚未安装任何发行版|no installed distributions|has no installed distributions|WSL_E_DISTRO_NOT_FOUND|WSL_E_WSL_OPTIONAL_COMPONENT_REQUIRED|optional component is not enabled)/i
+
+/**
+ * 拼出 wsl.exe 失败时的两路输出。
+ * wsl.exe 把错误正文写在 stdout（stderr 一般为空），只看 stderr 会把「零发行版 / 未启用 WSL」
+ * 误判成未知原因；spawn 本身失败时则只有 stderr。优先 stdout，再补 stderr。
+ */
+function decodeFailureText(err: unknown): string {
+  const typed = err as {
+    wslStdout?: Buffer
+    wslStderr?: Buffer
+    stdout?: string | Buffer | null
+    stderr?: string | Buffer | null
+  } | null
+  const parts: string[] = []
+  for (const buf of [typed?.wslStdout ?? typed?.stdout, typed?.wslStderr ?? typed?.stderr]) {
+    if (Buffer.isBuffer(buf)) parts.push(decodeWslText(buf))
+    else if (typeof buf === 'string') parts.push(buf)
+  }
+  return parts.join('\n').replace(/\u0000/g, '')
+}
+
+/**
+ * 探测失败归因：返回 undefined 表示「本机确实没有能用的发行版」，返回字符串表示「这次没查成」。
+ * 查不到 ≠ 没有：超时、IPC 异常、WSL 服务没起来都只算未知，由界面提示用户重试。
+ */
+function probeFailureReason(err: unknown): string | undefined {
+  const typed = err as { killed?: boolean; code?: string | number; message?: string } | null
+  // wsl.exe 都不存在：确定没装，按「没有发行版」报，不归为探测失败
+  if (typed?.code === 'ENOENT') return undefined
+  // 超时优先：被杀掉时输出可能只残留冷启动日志，拿它当原因反而误导
+  if (typed?.killed) return '探测超时（15 秒未返回），WSL 可能正在冷启动'
+  const output = decodeFailureText(err)
+  // 「没有已安装的分发版」对两路合起来的文本判定：这是确定结论，不该被当成探测失败
+  if (NO_DISTRO.test(output)) return undefined
+  const line = output
+    .split(/\r?\n/)
+    .map((s) => s.trim())
+    .find(Boolean)
+  if (line) return line
+  return typed?.message?.trim() || '未知原因'
+}
+
 function wslList(args: string[], timeoutMs = 15000): Promise<Buffer> {
   return new Promise((resolve, reject) => {
-    execFile('wsl.exe', args, { windowsHide, encoding: 'buffer', timeout: timeoutMs, maxBuffer: 1 << 20 }, (err, stdout) => {
-      if (err) reject(err)
-      else resolve(Buffer.isBuffer(stdout) ? stdout : Buffer.from(String(stdout ?? '')))
+    execFile('wsl.exe', args, { windowsHide, encoding: 'buffer', timeout: timeoutMs, maxBuffer: 1 << 20 }, (err, stdout, stderr) => {
+      const out = Buffer.isBuffer(stdout) ? stdout : Buffer.from(String(stdout ?? ''))
+      if (!err) return resolve(out)
+      // 失败时必须把 stdout 一并带上去：wsl.exe 的报错正文全在这路，丢了就只能归成「未知原因」
+      reject(Object.assign(err, {
+        wslStdout: out,
+        wslStderr: Buffer.isBuffer(stderr) ? stderr : Buffer.alloc(0)
+      }))
     })
   })
 }
@@ -73,8 +125,13 @@ async function probeWslStatus(): Promise<WslStatus> {
       .split(/\r?\n/)
       .map((s) => s.replace(/\u0000/g, '').trim())
       .filter((s) => s && !DOCKER_DISTRO.test(s))
-  } catch {
-    return (wslCache = status)
+  } catch (error: unknown) {
+    // 探测失败要如实往上透传：界面据此说「状态未知」，不能拿空列表冒充「本机没装」
+    const reason = probeFailureReason(error)
+    if (!reason) return (wslCache = status)
+    status.error = reason
+    // 失败结论不入缓存（与 cli/env.ts 的约定一致）：一次 15s 超时不该把「不可用」钉到重启为止
+    return status
   }
   status.available = status.distros.length > 0
   return (wslCache = status)

@@ -3,6 +3,7 @@ import { createPortal } from 'react-dom'
 import type { CSSProperties, PointerEvent as ReactPointerEvent, ReactNode } from 'react'
 import type {
   CliId,
+  DockPanelKey,
   HistoryChild,
   Note,
   ReviewerLayout,
@@ -13,32 +14,29 @@ import type {
 } from '@shared/types'
 import { latestHistoryChildren } from '@shared/children'
 import { TranscriptModal } from '../components/TranscriptModal'
-import { REVIEWER_LAYOUTS, TERMINALS } from '@shared/types'
+import { DOCK_WIDTH_DEFAULT, REVIEWER_LAYOUTS, TERMINALS } from '@shared/types'
 import TerminalView, { TerminalStatus } from '../components/TerminalView'
 import ReviewerPanel from '../components/ReviewerPanel'
 import BootOverlay from '../components/BootOverlay'
 import ToolIcon from '../components/ToolIcon'
-import { OutputDrawer, OutputMaxDrawer, OutputTrigger, forgetOutputSession, useOutputSession } from '../components/OutputDrawer'
-import { ChangesDrawer, ChangesMaxDrawer, ChangesTrigger, useChanges } from '../components/ChangesDrawer'
+import { OutputMaxDrawer, forgetOutputSession, useOutputSession } from '../components/OutputDrawer'
+import { ChangesMaxDrawer, useChanges } from '../components/ChangesDrawer'
 import { NewTabModal } from '../components/NewTabModal'
-import { NotesTrigger } from '../components/NotesPanel'
-import { ExplorerDrawer, ExplorerTrigger, useExplorer } from '../components/explorer'
-import { toast } from '../components/ToastHost'
+import { useExplorer } from '../components/explorer'
+import { RightRail } from '../components/RightRail'
+import { toast, toastFail } from '../components/ToastHost'
 import { sameDir } from '../notes'
 import { focusTerminal } from '../terminalPool'
 import { saveConfig, startMainSession, useHistory, useNotes, useSessions, useSettings } from '../store'
 import { PHASE_LABEL, isQuestionTool, outputState, runTime, shellLabel } from '../display'
 import { sessionPermission } from '@shared/profile'
-import { ModalFrame } from '../components/approval'
-import { ErrorBoundary } from '../components/ErrorBoundary'
-import { SshBadge, SshPageContent, SshStatusTrigger } from '../ssh'
+import { SshBadge } from '../ssh'
 import { mountSshTerminal } from '../ssh/terminalPool'
 import { setSshUi, useSshStore } from '../ssh/store'
-import { DatabaseBadge, DatabaseStatusTrigger } from '../database/DatabaseHost'
 import { sshRequestKey } from '../ssh/ui'
 import { clearDismissedSessionEnd, dismissSessionEnd, isSessionEndDot, useSessionEndTick } from '../sessionEndState'
 import { requestRailLocate } from '../railState'
-import { FlowRunner } from '../components/flow'
+import { FlowRunner, TeamRunner } from '../components/flow'
 
 interface Props {
   workDir: string
@@ -79,6 +77,9 @@ const DEFAULT_UI: UiConfig = {
   // 与主进程 schema 的默认值保持一致
   outputDrawerHeight: 324,
   changesDrawerHeight: 378,
+  dockWidth: DOCK_WIDTH_DEFAULT,
+  dockPanel: null,
+  dockExpandMode: 'inline',
   diffMode: 'unified',
   statusBarMode: 'always',
   autoOpenOutput: true
@@ -102,8 +103,9 @@ const DEFAULT_SIDE_W = 480
  * 按展示形式分桶 —— 纵向拖出来的右栏宽度不该被横向/窗格拿去用，切形式各用各的。
  */
 const layoutBySession = new Map<string, Partial<Record<ReviewerLayout, LayoutSizing>>>()
-/** 编排会话的展示模式：'flow' 画布执行模式 / 'term' 终端模式，按会话 id 记忆 */
-const flowModeBySession = new Map<string, 'flow' | 'term'>()
+type CanvasMode = 'flow' | 'team' | 'term'
+/** 编排 / 团队会话的展示模式：画布或终端，按会话 id 记忆 */
+const canvasModeBySession = new Map<string, CanvasMode>()
 
 /** 标签最小描述：会话刚启动、还没出现在会话列表时也要能画出标签本身 */
 interface TabDesc {
@@ -118,6 +120,8 @@ interface TabDesc {
   sshTerminalId?: string
   /** CLI 编排流程 id */
   flowId?: string
+  /** CLI 团队 id */
+  teamId?: string
   /** 已在会话列表里见过一次：只有“确认过的”标签才会因为会话消失而被摘掉 */
   confirmed?: boolean
 }
@@ -134,7 +138,7 @@ function forgetTab(id: string): void {
   tabDesc.delete(id)
   hiddenBySession.delete(id)
   layoutBySession.delete(id)
-  flowModeBySession.delete(id)
+  canvasModeBySession.delete(id)
   forgetOutputSession(id)
 }
 
@@ -181,7 +185,6 @@ export default function WorkbenchPage({
   /** 「发送到 CLI」预选：保留便签的目录、勾选与上次执行档案 */
   const [pickNote, setPickNote] = useState<Note | null>(null)
   const [closingId, setClosingId] = useState<string | null>(null)
-  const [sshPanelDir, setSshPanelDir] = useState<string | null>(null)
   const [gitBranch, setGitBranch] = useState<string | null>(null)
   const [stripErr, setStripErr] = useState('')
   /** 用户主动选择看原始输出的终端（error 阶段不再盖加载层） */
@@ -192,6 +195,22 @@ export default function WorkbenchPage({
   const { cfg, setCfg, clis } = useSettings()
   const sessions = useSessions()
   const history = useHistory()
+
+  // 启动或投递失败时加载层已挡住终端，再补一条 toast，收起面板后也能看到原因。
+  // 每个终端只报一次，恢复运行后清掉记录，允许下一次失败再次提示。
+  const failedNotified = useRef<Set<string>>(new Set())
+  useEffect(() => {
+    for (const term of sessions) {
+      if (term.runtime.phase !== 'error') {
+        failedNotified.current.delete(term.id)
+        continue
+      }
+      if (failedNotified.current.has(term.id)) continue
+      failedNotified.current.add(term.id)
+      const label = term.manualName || term.title || term.profileLabel || term.cli
+      toastFail(term.runtime.message || `${label} 启动失败`)
+    }
+  }, [sessions])
   const [historyChild, setHistoryChild] = useState<HistoryChild | null>(null)
   const [resumingChild, setResumingChild] = useState(false)
   // 同步锁拦住同一帧的连点；异步恢复结果不能打开到用户后来切换的主标签上。
@@ -259,12 +278,26 @@ export default function WorkbenchPage({
   const main = sessions.find((s) => s.id === mainId)
   const mains = sessions.filter((s) => s.role === 'main')
   const activeWorkDir = main?.workDir ?? workDir
-  const currentFlowId = main?.flowId || tabDesc.get(mainId ?? '')?.flowId || flowId
-  const flowMode = mainId ? (flowModeBySession.get(mainId) ?? (currentFlowId ? 'flow' : 'term')) : 'term'
-  const toggleFlowMode = (mode?: 'flow' | 'term'): void => {
+  /**
+   * 画布归属只看「当前页卡自己的身份」：会话快照 > 页卡登记 > 启动参数。
+   * flowId / teamId 是工作台启动入参，只对进入工作台时那一个会话成立，
+   * 切页卡后绝不能拿旧入参给别的会话套画布。
+   */
+  const tabInfo = tabDesc.get(mainId ?? '')
+  const launchOwnsCanvas = mainId !== null && mainId === sessionId
+  const currentFlowId = main?.flowId || tabInfo?.flowId || (launchOwnsCanvas ? flowId : undefined)
+  const currentTeamId = main?.teamId || tabInfo?.teamId || (launchOwnsCanvas ? teamId : undefined)
+  // 单一优先级判据：编排优先于团队；状态栏按钮显隐与画布渲染共用它
+  const supportedCanvas: CanvasMode = currentFlowId ? 'flow' : currentTeamId ? 'team' : 'term'
+  const rememberedCanvas = mainId ? canvasModeBySession.get(mainId) : undefined
+  const canvasMode: CanvasMode =
+    mainId && supportedCanvas !== 'term' && rememberedCanvas !== 'term' ? supportedCanvas : 'term'
+  const showFlowCanvas = canvasMode === 'flow'
+  const showTeamCanvas = canvasMode === 'team'
+  const toggleCanvasMode = (mode?: CanvasMode): void => {
     if (!mainId) return
-    const next = mode ?? (flowMode === 'flow' ? 'term' : 'flow')
-    flowModeBySession.set(mainId, next)
+    const next = mode ?? (canvasMode === 'term' ? supportedCanvas : 'term')
+    canvasModeBySession.set(mainId, next)
     setTabTick((v) => v + 1)
   }
   // 变更清单跟着当前标签的工作目录走（主进程已按会话拉起时的目录开始监听）
@@ -272,6 +305,30 @@ export default function WorkbenchPage({
     patchUi({ diffMode: v ? 'split' : 'unified' })
   )
   const explorer = useExplorer(activeWorkDir)
+  const [activeDock, setActiveDock] = useState<DockPanelKey | null>(() => ui.dockPanel ?? null)
+
+  // 当新产出发布且配置为自动展开时，联动展开停靠面板中的输出栏
+  useEffect(() => {
+    if (output.open && activeDock !== 'output') {
+      setActiveDock('output')
+    }
+  }, [output.open])
+
+  // 当终端点击路径或任务文档定位触发资源管理器打开时，联动切到停靠面板中的 explorer
+  useEffect(() => {
+    if (explorer.open && activeDock !== 'explorer') {
+      setActiveDock('explorer')
+    }
+  }, [explorer.open, activeDock])
+
+  const toggleDock = (key: DockPanelKey): void => {
+    const next = activeDock === key ? null : key
+    setActiveDock(next)
+    changes.setOpen(next === 'changes')
+    output.setOpen(next === 'output')
+    explorer.setOpen(next === 'explorer')
+    patchUi({ dockPanel: next })
+  }
   // 当工作目录变化时异步查 Git 分支（不必阻塞）
   useEffect(() => {
     setGitBranch(null)
@@ -341,6 +398,7 @@ export default function WorkbenchPage({
         profileId,
         plainLabel: plainLabel ?? (cli === 'shell' ? 'PowerShell' : undefined),
         flowId,
+        teamId,
         confirmed: true
       })
       setMainId(sessionId)
@@ -357,7 +415,7 @@ export default function WorkbenchPage({
       .then((id) => {
         if (!alive) return
         startedRef.current = true
-        rememberTab({ id, workDir, cli, profileId, flowId })
+        rememberTab({ id, workDir, cli, profileId, flowId, teamId })
         setMainId(id)
         setTabTick((v) => v + 1)
         requestRailLocate(id)
@@ -398,15 +456,30 @@ export default function WorkbenchPage({
       alive.add(s.id)
       const cur = tabDesc.get(s.id)
       if (!cur) {
-        rememberTab({ id: s.id, workDir: s.workDir, cli: s.cli, profileId: s.profileId, flowId: s.flowId, confirmed: true })
+        rememberTab({
+          id: s.id,
+          workDir: s.workDir,
+          cli: s.cli,
+          profileId: s.profileId,
+          flowId: s.flowId,
+          teamId: s.teamId,
+          confirmed: true
+        })
         changed = true
-      } else if (!cur.confirmed || cur.workDir !== s.workDir || cur.cli !== s.cli || cur.flowId !== s.flowId) {
+      } else if (
+        !cur.confirmed ||
+        cur.workDir !== s.workDir ||
+        cur.cli !== s.cli ||
+        cur.flowId !== s.flowId ||
+        cur.teamId !== s.teamId
+      ) {
         tabDesc.set(s.id, {
           id: s.id,
           workDir: s.workDir,
           cli: s.cli,
           profileId: s.profileId ?? cur.profileId,
           flowId: s.flowId ?? cur.flowId,
+          teamId: s.teamId ?? cur.teamId,
           confirmed: true
         })
         changed = true
@@ -916,114 +989,105 @@ export default function WorkbenchPage({
         </div>
       ) : (
         <>
-        {currentFlowId && flowMode === 'flow' && mainId && (
-          <div className="wb-flow-view">
-            {/* key 跟着会话走：换任务时重建，选中态从 FlowRunner 里按会话存的记忆恢复 */}
-            <FlowRunner
-              key={mainId}
-              sessionId={mainId}
-              mainSession={main}
-              sessions={sessions}
-              onSwitchToTerminal={() => toggleFlowMode('term')}
-            />
-          </div>
-        )}
-        {/* 画布模式下卸载终端视图：终端实例留在池子里，抽屉复用同一 termId 时不会抢 DOM */}
-        {!(currentFlowId && flowMode === 'flow') && (
-        <div className={`wb-body${horizontal ? ' horizontal' : ''}${pane ? ' pane' : ''}`}>
-          <div className="wb-main">
-            {mainId && tabDesc.get(mainId)?.sshTerminalId ? (
-              <SshTerminalPane terminalId={tabDesc.get(mainId)!.sshTerminalId!} />
-            ) : mainId && (main || isPlainMain) ? (
-              mainConcealed && main ? (
-                <BootOverlay
-                  info={main}
-                  label={mainLabel}
-                  onShowTerminal={() => setRevealed((old) => [...old, mainId])}
-                  onRetryPrompt={() => window.clichilds.termRetryPrompt(mainId)}
+        <div className="wb-workspace">
+          <div className="wb-center">
+            {showFlowCanvas && mainId && (
+              <div className="wb-flow-view">
+                {/* key 跟着会话走：换任务时重建，选中态从 FlowRunner 里按会话存的记忆恢复 */}
+                <FlowRunner
+                  key={mainId}
+                  sessionId={mainId}
+                  mainSession={main}
+                  sessions={sessions}
+                  onSwitchToTerminal={() => toggleCanvasMode('term')}
                 />
-              ) : (
-                <TerminalView termId={mainId} workDir={activeWorkDir} />
-              )
-            ) : tabOrder.length === 0 && runningChildren > 0 ? (
-              <div className="workbench-placeholder">
-                <p>没有运行中的主 CLI</p>
-                <p className="hint">还有 {runningChildren} 个子终端或手动终端在执行，全部结束后会自动返回来时的页面。</p>
-                <button onClick={goBack}>← 返回</button>
-              </div>
-            ) : (
-              <div className="term-boot">
-                <span className="term-boot-spin" />
-                <span className="term-boot-title">正在启动 {mainLabel}</span>
-                <span className="term-boot-msg">终端初始化中…</span>
               </div>
             )}
-            <div className="approval-slot" ref={setApprovalContainer} />
-          </div>
-          {visibleChildren.length > 0 && (
-            <div
-              className="pane-resizer main"
-              onPointerDown={(event) => {
-                const start = sideWidth
-                beginDrag(event, (delta) => setSideWidth(Math.max(300, Math.min(window.innerWidth * 0.78, start - delta))))
-              }}
-            />
-          )}
-          {visibleChildren.length > 0 && (
-            <div className={`wb-side${horizontal ? ' horizontal' : ''}${pane ? ' pane' : ''}`} style={sideStyle}>
-              {/* 窗格：最多两排，每排自己均分宽度，两排各占一半高度 */}
-              {pane
-                ? paneRows.map((row) => (
-                    <div className="pane-row" key={row[0]?.id ?? 'pane-row'}>
-                      {row.map(renderChild)}
-                    </div>
-                  ))
-                : visibleChildren.map(renderChild)}
-            </div>
-          )}
-        </div>
-        )}
-        {mainId ? (
-          <ChangesDrawer
-            session={changes}
-            dark={cfg?.theme === 'dark'}
-            savedHeight={ui.changesDrawerHeight}
-            onHeight={(h) => patchUi({ changesDrawerHeight: h })}
-          />
-        ) : null}
-        {mainId ? <ChangesMaxDrawer session={changes} dark={cfg?.theme === 'dark'} /> : null}
-        {mainId ? (
-          <OutputDrawer
-            session={output}
-            savedHeight={ui.outputDrawerHeight}
-            onHeight={(h) => patchUi({ outputDrawerHeight: h })}
-          />
-        ) : null}
-        {mainId ? <OutputMaxDrawer session={output} /> : null}
-        <ExplorerDrawer workDir={activeWorkDir} session={explorer} />
-        {/* 状态栏压在整个窗口最底部：输出栏/变更栏打开时也从它下面顶出来，不再被挤到抽屉上方。
-            SSH 页卡不是 pty 会话，没有 CLI 阶段/用量可言，不渲染这条 */}
-        {mainId && !tabDesc.get(mainId)?.sshTerminalId ? (
-          <TerminalStatus
-            info={main}
-            statusExtra={
-              <>
-                {currentFlowId && flowMode === 'term' && (
-                  <button
-                    type="button"
-                    className="status-flow-btn"
-                    onClick={() => toggleFlowMode('flow')}
-                    title="切换到 CLI 编排执行视图"
-                  >
-                    <svg viewBox="0 0 16 16" width="13" height="13" fill="none" stroke="currentColor" strokeWidth="1.6" strokeLinecap="round" strokeLinejoin="round">
-                      <rect x="2" y="2" width="4" height="4" rx="1" />
-                      <rect x="10" y="2" width="4" height="4" rx="1" />
-                      <rect x="6" y="10" width="4" height="4" rx="1" />
-                      <path d="M4 6v2a2 2 0 0 0 2 2h2m4-4v2a2 2 0 0 1-2 2" />
-                    </svg>
-                    <span>编排画布</span>
-                  </button>
+            {showTeamCanvas && mainId && (
+              <div className="wb-flow-view">
+                {/* 团队画布：团长 + 每个被调用的子 CLI 一个节点，实时连线和终端预览 */}
+                <TeamRunner
+                  key={mainId}
+                  sessionId={mainId}
+                  mainSession={main}
+                  children={children}
+                  historyChildren={historicalChildren}
+                  teamName={cfg?.teams?.find((team) => team.id === currentTeamId)?.name}
+                  onSwitchToTerminal={() => toggleCanvasMode('term')}
+                />
+              </div>
+            )}
+            {/* 画布模式下卸载终端视图：终端实例留在池子里，抽屉复用同一 termId 时不会抢 DOM */}
+            {!showFlowCanvas && !showTeamCanvas && (
+            <div className={`wb-body${horizontal ? ' horizontal' : ''}${pane ? ' pane' : ''}`}>
+              <div className="wb-main">
+                {mainId && tabDesc.get(mainId)?.sshTerminalId ? (
+                  <SshTerminalPane terminalId={tabDesc.get(mainId)!.sshTerminalId!} />
+                ) : mainId && (main || isPlainMain) ? (
+                  mainConcealed && main ? (
+                    <BootOverlay
+                      info={main}
+                      label={mainLabel}
+                      onShowTerminal={() => setRevealed((old) => [...old, mainId])}
+                      onRetryPrompt={() => window.clichilds.termRetryPrompt(mainId)}
+                    />
+                  ) : (
+                    <TerminalView termId={mainId} workDir={activeWorkDir} />
+                  )
+                ) : tabOrder.length === 0 && runningChildren > 0 ? (
+                  <div className="workbench-placeholder">
+                    <p>没有运行中的主 CLI</p>
+                    <p className="hint">还有 {runningChildren} 个子终端或手动终端在执行，全部结束后会自动返回来时的页面。</p>
+                    <button onClick={goBack}>← 返回</button>
+                  </div>
+                ) : (
+                  <div className="term-boot">
+                    <span className="term-boot-spin" />
+                    <span className="term-boot-title">正在启动 {mainLabel}</span>
+                    <span className="term-boot-msg">终端初始化中…</span>
+                  </div>
                 )}
+                <div className="approval-slot" ref={setApprovalContainer} />
+              </div>
+              {visibleChildren.length > 0 && (
+                <div
+                  className="pane-resizer main"
+                  onPointerDown={(event) => {
+                    const start = sideWidth
+                    beginDrag(event, (delta) => setSideWidth(Math.max(300, Math.min(window.innerWidth * 0.78, start - delta))))
+                  }}
+                />
+              )}
+              {visibleChildren.length > 0 && (
+                <div className={`wb-side${horizontal ? ' horizontal' : ''}${pane ? ' pane' : ''}`} style={sideStyle}>
+                  {/* 窗格：最多两排，每排自己均分宽度，两排各占一半高度 */}
+                  {pane
+                    ? paneRows.map((row) => (
+                        <div className="pane-row" key={row[0]?.id ?? 'pane-row'}>
+                          {row.map(renderChild)}
+                        </div>
+                      ))
+                    : visibleChildren.map(renderChild)}
+                </div>
+              )}
+            </div>
+            )}
+          </div>
+
+          {mainId && !tabDesc.get(mainId)?.sshTerminalId ? (
+            <RightRail
+              mainId={mainId}
+              workDir={activeWorkDir}
+              activeDock={activeDock}
+              onToggleDock={toggleDock}
+              dockWidth={ui.dockWidth ?? DOCK_WIDTH_DEFAULT}
+              onDockWidthChange={(w) => patchUi({ dockWidth: w })}
+              dockExpandMode={ui.dockExpandMode ?? 'inline'}
+              supportedCanvas={supportedCanvas}
+              showFlowCanvas={showFlowCanvas}
+              showTeamCanvas={showTeamCanvas}
+              onToggleCanvas={toggleCanvasMode}
+              childClisSlot={
                 <ChildClisTrigger
                   key={mainId}
                   children={children}
@@ -1033,22 +1097,24 @@ export default function WorkbenchPage({
                   onOpen={openChild}
                   onHistory={resumeHistoryChild}
                 />
-                <NotesTrigger
-                  workDir={activeWorkDir}
-                  termId={mainId ?? undefined}
-                  onExecuteNote={(note) => {
-                    setPickNote(note)
-                    setPickOpen(true)
-                  }}
-                />
-                <ChangesTrigger session={changes} />
-                <OutputTrigger session={output} />
-                <ExplorerTrigger session={explorer} />
-                <SshStatusTrigger workDir={activeWorkDir} />
-                <DatabaseStatusTrigger workDir={activeWorkDir} />
-                <DatabaseBadge sessionId={mainId ?? undefined} />
-              </>
-            }
+              }
+              onExecuteNote={(note) => {
+                setPickNote(note)
+                setPickOpen(true)
+              }}
+              changesSession={changes}
+              dark={cfg?.theme === 'dark'}
+              outputSession={output}
+              explorerSession={explorer}
+            />
+          ) : null}
+        </div>
+        {mainId ? <ChangesMaxDrawer session={changes} dark={cfg?.theme === 'dark'} /> : null}
+        {mainId ? <OutputMaxDrawer session={output} /> : null}
+        {/* 状态栏压在整个窗口最底部：操作类图标已移到右侧竖排工具栏，状态栏只留左侧/中间状态 */}
+        {mainId && !tabDesc.get(mainId)?.sshTerminalId ? (
+          <TerminalStatus
+            info={main}
             gitBranch={gitBranch}
           />
         ) : null}
@@ -1121,12 +1187,6 @@ export default function WorkbenchPage({
             </div>
           </div>
         </div>
-      )}
-
-      {sshPanelDir && (
-        <ModalFrame title="SSH" className="ssh-manager-modal" backdropClose onClose={() => setSshPanelDir(null)}>
-          <ErrorBoundary label="SSH 面板"><SshPageContent workDir={sshPanelDir} /></ErrorBoundary>
-        </ModalFrame>
       )}
     </div>
   )
@@ -1427,7 +1487,10 @@ function ChildClisTrigger(props: {
           }
           const box = trigger.current?.getBoundingClientRect()
           if (!box) return
-          setPop({ right: window.innerWidth - box.right, bottom: window.innerHeight - box.top + 6 })
+          setPop({
+            right: window.innerWidth - box.left + 6,
+            bottom: Math.max(12, Math.min(window.innerHeight - 80, window.innerHeight - box.bottom))
+          })
         }}
       >
         <svg viewBox="0 0 16 16" width="13" height="13" aria-hidden="true" focusable="false">

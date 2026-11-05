@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useMemo, useState } from 'react'
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import type { AppConfig, CliStatus, CliTeam, CliTeamMember } from '@shared/types'
 import {
   MAX_TEAM_MEMBERS,
@@ -10,7 +10,8 @@ import {
 import { profileFullLabel } from '@shared/profile'
 import { generateFlowId } from './useFlowGraph'
 import { ConfirmDialog } from '../ConfirmDialog'
-import { toast } from '../ToastHost'
+import { toast, toastOk, toastFail } from '../ToastHost'
+import { SelectCombo } from '../SelectCombo'
 
 /** 一次待确认的删除：本页所有删除动作都先挂成这个对象 */
 interface PendingDelete {
@@ -90,7 +91,7 @@ export function CliTeamPage({ cfg, clis, onSave }: CliTeamPageProps): JSX.Elemen
     const team = createTeam(cfg)
     onSave([...teams, team])
     setDraft(team)
-    toast(`已新建「${team.name}」`)
+    toastOk(`已新建「${team.name}」`)
   }
 
   /** 切换当前编辑的团队 */
@@ -102,15 +103,30 @@ export function CliTeamPage({ cfg, clis, onSave }: CliTeamPageProps): JSX.Elemen
   const handleSave = (): void => {
     if (!draft) return
     if (errors.length > 0) {
-      toast(`保存失败：${errors[0]}`)
+      toastFail(`保存失败：${errors[0]}`)
       return
     }
     const nextTeams = teams.some((team) => team.id === draft.id)
       ? teams.map((team) => (team.id === draft.id ? draft : team))
       : [...teams, draft]
     onSave(nextTeams)
-    toast(savedTeam ? '团队已保存' : `已新建「${draft.name}」`)
+    toastOk(savedTeam ? '团队已保存' : `已新建「${draft.name}」`)
   }
+
+  // Ctrl+S / Cmd+S 保存：与编排页一致，输入框里也生效
+  const saveRef = useRef(handleSave)
+  useEffect(() => {
+    saveRef.current = handleSave
+  }, [handleSave])
+  useEffect(() => {
+    const handleKeyDown = (e: KeyboardEvent): void => {
+      if (!(e.ctrlKey || e.metaKey) || e.altKey || e.key.toLowerCase() !== 's') return
+      e.preventDefault()
+      saveRef.current()
+    }
+    window.addEventListener('keydown', handleKeyDown)
+    return () => window.removeEventListener('keydown', handleKeyDown)
+  }, [])
 
   /** 删除整份团队（先确认） */
   const requestDeleteTeam = (): void => {
@@ -123,7 +139,7 @@ export function CliTeamPage({ cfg, clis, onSave }: CliTeamPageProps): JSX.Elemen
         const nextTeams = teams.filter((team) => team.id !== savedTeam.id)
         onSave(nextTeams)
         setDraft(nextTeams[0] ?? null)
-        toast('已删除团队')
+        toastOk('已删除团队')
       }
     })
   }
@@ -180,22 +196,19 @@ export function CliTeamPage({ cfg, clis, onSave }: CliTeamPageProps): JSX.Elemen
       <header className="flow-toolbar">
         <div className="flow-toolbar-left">
           <label className="flow-toolbar-label">当前团队</label>
-          <select
+          <SelectCombo
             className="flow-select flow-select-flow"
             value={draft?.id ?? ''}
             disabled={teams.length === 0 && !draft}
-            onChange={(e) => handleSelect(e.target.value)}
-          >
-            {teams.map((team) => (
-              <option key={team.id} value={team.id}>
-                {team.name}
-              </option>
-            ))}
-            {draft && !teams.some((team) => team.id === draft.id) && (
-              <option value={draft.id}>{draft.name}（未保存）</option>
-            )}
-            {!draft && <option value="">尚无团队</option>}
-          </select>
+            onChange={(val) => handleSelect(val)}
+            options={[
+              ...teams.map((team) => ({ value: team.id, label: team.name })),
+              ...(draft && !teams.some((team) => team.id === draft.id)
+                ? [{ value: draft.id, label: `${draft.name}（未保存）` }]
+                : []),
+              ...(!draft ? [{ value: '', label: '尚无团队' }] : [])
+            ]}
+          />
 
           <input
             type="text"
@@ -230,7 +243,7 @@ export function CliTeamPage({ cfg, clis, onSave }: CliTeamPageProps): JSX.Elemen
             className="flow-btn-primary"
             disabled={!draft || errors.length > 0}
             onClick={handleSave}
-            title={errors.length > 0 ? `存在校验错误：${errors[0]}` : '保存当前团队修改'}
+            title={errors.length > 0 ? `存在校验错误：${errors[0]}` : '保存当前团队修改（Ctrl+S）'}
           >
             保存团队
           </button>
@@ -264,21 +277,21 @@ export function CliTeamPage({ cfg, clis, onSave }: CliTeamPageProps): JSX.Elemen
             <section className="team-card">
               <div className="flow-field-group">
                 <label className="flow-field-label">主 CLI</label>
-                <select
+                <SelectCombo
                   className="flow-select"
                   value={draft.mainProfileId}
-                  onChange={(e) => {
-                    const mainProfileId = e.target.value
+                  placeholder="请选择主 CLI…"
+                  onChange={(mainProfileId) => {
                     setTeam((prev) => ({ ...prev, mainProfileId }))
                   }}
-                >
-                  <option value="">请选择主 CLI…</option>
-                  {cfg.cliConfigs.map((profile) => (
-                    <option key={profile.id} value={profile.id}>
-                      {profileFullLabel(profile, clis)}
-                    </option>
-                  ))}
-                </select>
+                  options={[
+                    { value: '', label: '请选择主 CLI…' },
+                    ...cfg.cliConfigs.map((profile) => ({
+                      value: profile.id,
+                      label: profileFullLabel(profile, clis)
+                    }))
+                  ]}
+                />
                 <p className="flow-field-hint">
                   主 CLI 负责接收任务、拆解分工并汇总结果；它使用的模型与运行权限就是该档案在
                   「CLI 配置」里的设置。
@@ -329,28 +342,26 @@ export function CliTeamPage({ cfg, clis, onSave }: CliTeamPageProps): JSX.Elemen
                     return (
                       <div key={member.id} className="team-member-card">
                         <div className="flow-target-head">
-                          <select
+                          <span className="team-member-badge">#{index + 1}</span>
+                          <SelectCombo
                             className="flow-select flow-select-sm"
+                            variant="compact"
                             value={member.profileId}
-                            onChange={(e) => updateMember(member.id, { profileId: e.target.value })}
-                          >
-                            <option value="">请选择子 CLI…</option>
-                            {cfg.cliConfigs.map((item) => {
-                              const isMain = item.id === draft.mainProfileId
-                              const duplicated = item.id !== member.profileId && usedByOthers.has(item.id)
-                              return (
-                                <option
-                                  key={item.id}
-                                  value={item.id}
-                                  disabled={duplicated}
-                                >
-                                  {profileFullLabel(item, clis)}
-                                  {isMain ? '（主 CLI）' : ''}
-                                  {duplicated ? '（已加入）' : ''}
-                                </option>
-                              )
-                            })}
-                          </select>
+                            placeholder="请选择子 CLI…"
+                            onChange={(profileId) => updateMember(member.id, { profileId })}
+                            options={[
+                              { value: '', label: '请选择子 CLI…' },
+                              ...cfg.cliConfigs.map((item) => {
+                                const isMain = item.id === draft.mainProfileId
+                                const duplicated = item.id !== member.profileId && usedByOthers.has(item.id)
+                                return {
+                                  value: item.id,
+                                  label: `${profileFullLabel(item, clis)}${isMain ? '（主 CLI）' : ''}${duplicated ? '（已加入）' : ''}`,
+                                  disabled: duplicated
+                                }
+                              })
+                            ]}
+                          />
                           <button
                             type="button"
                             className="flow-btn-icon-del"
@@ -361,15 +372,23 @@ export function CliTeamPage({ cfg, clis, onSave }: CliTeamPageProps): JSX.Elemen
                             ✕
                           </button>
                         </div>
-                        <input
-                          type="text"
-                          className="flow-input"
-                          maxLength={MAX_TEAM_SPECIALTIES}
-                          value={member.specialties}
-                          placeholder="擅长的任务类型，如：方案校验、代码开发、测试、代码检查"
-                          onChange={(e) => updateMember(member.id, { specialties: e.target.value })}
-                        />
-                        <p className="flow-field-hint">主 CLI 会据此决定把什么任务交给它。</p>
+                        <div className="team-member-field">
+                          <label className="team-member-label" htmlFor={`team-member-specialties-${member.id}`}>
+                            擅长任务与特点
+                          </label>
+                          <textarea
+                            id={`team-member-specialties-${member.id}`}
+                            className="flow-textarea team-member-specialties"
+                            rows={3}
+                            maxLength={MAX_TEAM_SPECIALTIES}
+                            value={member.specialties ?? ''}
+                            placeholder="擅长的任务类型，如：方案校验、代码开发、测试、代码检查"
+                            onChange={(e) => updateMember(member.id, { specialties: e.target.value })}
+                          />
+                          <p className="flow-field-hint">
+                            主 CLI 会据此决定把什么任务交给它（{(member.specialties ?? '').length}/{MAX_TEAM_SPECIALTIES}）。
+                          </p>
+                        </div>
                       </div>
                     )
                   })}

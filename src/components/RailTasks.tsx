@@ -19,7 +19,7 @@ import {
   useRailTaskQuery
 } from '../railState'
 import { useDiscovered, useHistory, useSessions, useSettings } from '../store'
-import { toast } from './ToastHost'
+import { toastFail } from './ToastHost'
 import { ConfirmDialog } from './ConfirmDialog'
 import ToolIcon from './ToolIcon'
 import { buildHistoryCards, cardName, dirBase } from './historyCards'
@@ -306,7 +306,7 @@ export function RailTasks(): JSX.Element {
     handledNote.current = noteTarget.seq
     consumeNoteSessionTarget(noteTarget.seq)
     if (!card) {
-      toast('关联会话记录已不可用')
+      toastFail('关联会话记录已不可用')
       return
     }
     updateRailOpenDirs((old) => new Set([...old, ...[card.cwd, ...(card.extraWorkDirs ?? [])].map(dirKey)]))
@@ -433,7 +433,7 @@ export function RailTasks(): JSX.Element {
     if (!name || !sessionId) return
     void window.clichilds
       .sessionRename({ sessionId, name })
-      .catch((error: unknown) => toast(ipcErrorText(error)))
+      .catch((error: unknown) => toastFail(ipcErrorText(error)))
   }
 
   return (
@@ -681,7 +681,7 @@ export function RailTasks(): JSX.Element {
               if (id) {
                 void window.clichilds
                   .historyDelete(id)
-                  .catch((error: unknown) => toast(ipcErrorText(error)))
+                  .catch((error: unknown) => toastFail(ipcErrorText(error)))
               }
             }
             setPendingDelete(null)

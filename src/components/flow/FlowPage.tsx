@@ -1,11 +1,13 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import type { AppConfig, CliStatus, FlowBranch, FlowConfig, FlowNodeKind } from '@shared/types'
+import { normalizePromptRefList, validateFlow } from '@shared/flow'
 import { createDefaultFlow, generateFlowId, useFlowGraph } from './useFlowGraph'
 import { AddNodeMenu } from './AddNodeMenu'
 import { FlowCanvas } from './FlowCanvas'
 import { FlowInspector } from './FlowInspector'
 import { ConfirmDialog } from '../ConfirmDialog'
-import { toast } from '../ToastHost'
+import { toast, toastOk, toastFail } from '../ToastHost'
+import { SelectCombo } from '../SelectCombo'
 
 /** 一次待确认的删除：页面内所有删除动作都先挂成这个对象 */
 interface PendingDelete {
@@ -19,6 +21,181 @@ interface FlowPageProps {
   cfg: AppConfig
   clis: CliStatus[]
   onSave: (flows: FlowConfig[]) => void
+}
+
+/** 避开已有编排名：重名时依次追加 -2、-3 … */
+function uniqueFlowName(base: string, flows: FlowConfig[]): string {
+  const name = base.trim() || '导入的编排'
+  if (!flows.some((flow) => flow.name === name)) return name
+  for (let n = 2; ; n += 1) {
+    const candidate = `${name}-${n}`
+    if (!flows.some((flow) => flow.name === candidate)) return candidate
+  }
+}
+
+/**
+ * 把一份编排深拷贝成新的编排：重编节点、执行目标与连线 id，
+ * 并同步改写节点间引用。名称由调用方决定，源编排不会被改动。
+ */
+function cloneFlowAsNew(source: FlowConfig, name: string): FlowConfig {
+  const nodeIds = new Map<string, string>()
+  for (const node of source.nodes) nodeIds.set(node.id, generateFlowId(node.kind))
+  const targetIds = new Map<string, string>()
+  for (const node of source.nodes) {
+    for (const target of node.cli?.targets ?? []) {
+      targetIds.set(`${node.id}:${target.id}`, generateFlowId('tgt'))
+    }
+  }
+
+  return {
+    id: generateFlowId('flow'),
+    name,
+    nodes: source.nodes.map((node) => ({
+      ...node,
+      id: nodeIds.get(node.id) ?? generateFlowId(node.kind),
+      cli: node.cli
+        ? {
+            ...node.cli,
+            targets: node.cli.targets.map((target) => ({
+              ...target,
+              id: targetIds.get(`${node.id}:${target.id}`) ?? generateFlowId('tgt')
+            })),
+            references: node.cli.references?.map((ref) => ({
+              nodeId: nodeIds.get(ref.nodeId) ?? ref.nodeId,
+              targetId: targetIds.get(`${ref.nodeId}:${ref.targetId}`) ?? ref.targetId
+            }))
+          }
+        : undefined,
+      judge: node.judge
+        ? {
+            ...node.judge,
+            references: node.judge.references?.map((ref) => ({
+              nodeId: nodeIds.get(ref.nodeId) ?? ref.nodeId,
+              targetId: targetIds.get(`${ref.nodeId}:${ref.targetId}`) ?? ref.targetId
+            }))
+          }
+        : undefined,
+      confirm: node.confirm ? { ...node.confirm } : undefined,
+      summary: node.summary ? { ...node.summary } : undefined
+    })),
+    edges: source.edges.map((edge) => ({
+      ...edge,
+      id: generateFlowId('edge'),
+      from: nodeIds.get(edge.from) ?? edge.from,
+      to: nodeIds.get(edge.to) ?? edge.to
+    })),
+    updatedAt: Date.now()
+  }
+}
+
+const FLOW_KINDS = new Set<FlowNodeKind>(['start', 'cli', 'judge', 'confirm', 'summary', 'end'])
+
+/** 把导入的 JSON 归一成编排配置；结构不合法时返回 null，交给调用方提示 */
+function parseImportedFlow(raw: unknown): FlowConfig | null {
+  if (!raw || typeof raw !== 'object') return null
+  const record = raw as Record<string, unknown>
+  if (!Array.isArray(record.nodes) || !Array.isArray(record.edges)) return null
+  const str = (value: unknown): string => (typeof value === 'string' ? value : '')
+  const refsOf = (value: unknown): { nodeId: string; targetId: string }[] | undefined => {
+    if (!Array.isArray(value)) return undefined
+    return value
+      .filter((ref): ref is Record<string, unknown> => !!ref && typeof ref === 'object')
+      .map((ref) => ({ nodeId: str(ref.nodeId), targetId: str(ref.targetId) }))
+  }
+  const promptRefsOf = (value: unknown): string[] | undefined => {
+    if (!Array.isArray(value)) return undefined
+    const refs = normalizePromptRefList(value)
+    return refs.length > 0 ? refs : undefined
+  }
+  const nodes: FlowConfig['nodes'] = []
+  for (const item of record.nodes) {
+    if (!item || typeof item !== 'object') return null
+    const node = item as Record<string, unknown>
+    const id = str(node.id)
+    const kind = node.kind as FlowNodeKind
+    if (!id || !FLOW_KINDS.has(kind)) return null
+    const x = Number(node.x)
+    const y = Number(node.y)
+    const cli = node.cli && typeof node.cli === 'object' ? (node.cli as Record<string, unknown>) : null
+    const targetSeen = new Set<string>()
+    const judge = node.judge && typeof node.judge === 'object' ? (node.judge as Record<string, unknown>) : null
+    const confirm = node.confirm && typeof node.confirm === 'object' ? (node.confirm as Record<string, unknown>) : null
+    const summary = node.summary && typeof node.summary === 'object' ? (node.summary as Record<string, unknown>) : null
+    nodes.push({
+      id,
+      kind,
+      title: str(node.title).trim() || id,
+      x: Number.isFinite(x) ? x : 64,
+      y: Number.isFinite(y) ? y : 64,
+      cli: cli
+        ? {
+            targets: (Array.isArray(cli.targets) ? cli.targets : [])
+              .filter((target): target is Record<string, unknown> => !!target && typeof target === 'object')
+              .map((target) => {
+                let targetId = str(target.id)
+                if (!targetId || targetSeen.has(targetId)) targetId = generateFlowId('tgt')
+                targetSeen.add(targetId)
+                return {
+                  id: targetId,
+                  profileId: str(target.profileId),
+                  prompt: str(target.prompt),
+                  promptRefs: promptRefsOf(target.promptRefs),
+                  outputFile: str(target.outputFile) || undefined
+                }
+              }),
+            readOnly: cli.readOnly === true,
+            references: refsOf(cli.references)
+          }
+        : undefined,
+      judge: judge
+        ? {
+            profileId: str(judge.profileId),
+            prompt: str(judge.prompt),
+            promptRefs: promptRefsOf(judge.promptRefs),
+            references: refsOf(judge.references),
+            maxRuns: Number.isFinite(Number(judge.maxRuns)) ? Number(judge.maxRuns) : undefined
+          }
+        : undefined,
+      confirm: confirm ? { question: str(confirm.question) } : undefined,
+      summary: summary ? { prompt: str(summary.prompt) } : undefined
+    })
+  }
+  const ids = new Set(nodes.map((node) => node.id))
+  if (ids.size !== nodes.length) return null
+  const edges: FlowConfig['edges'] = []
+  const seenEdgeIds = new Set<string>()
+  for (const item of record.edges) {
+    if (!item || typeof item !== 'object') return null
+    const edge = item as Record<string, unknown>
+    let id = typeof edge.id === 'string' ? edge.id : ''
+    const from = typeof edge.from === 'string' ? edge.from : ''
+    const to = typeof edge.to === 'string' ? edge.to : ''
+    if (!id || !ids.has(from) || !ids.has(to)) return null
+    // 重复的连线 id 会让画布 key 冲突：与目标 id 同款兜底重编，保证返回值是合法 FlowConfig
+    if (seenEdgeIds.has(id)) id = generateFlowId('edge')
+    seenEdgeIds.add(id)
+    const rank = Number(edge.rank)
+    edges.push({
+      id,
+      from,
+      to,
+      rank: Number.isFinite(rank) && rank > 0 ? rank : 1,
+      branch: edge.branch === 'pass' || edge.branch === 'fail' ? edge.branch : undefined
+    })
+  }
+  return {
+    id: typeof record.id === 'string' ? record.id : generateFlowId('flow'),
+    name: typeof record.name === 'string' ? record.name : '导入的编排',
+    nodes,
+    edges,
+    updatedAt: Date.now()
+  }
+}
+
+/** 导出文件名：去掉 Windows 不允许的字符，空名退回「编排」 */
+function flowFileName(name: string): string {
+  const safe = name.replace(/[\\/:*?"<>|]/g, '_').trim()
+  return `${safe || '编排'}.json`
 }
 
 export function FlowPage({ cfg, clis, onSave }: FlowPageProps): JSX.Element {
@@ -101,6 +278,8 @@ export function FlowPage({ cfg, clis, onSave }: FlowPageProps): JSX.Element {
 
   // 工具栏添加节点弹层
   const [addMenuOpen, setAddMenuOpen] = useState(false)
+  /** 导入 JSON 用的隐藏文件选择框 */
+  const importInputRef = useRef<HTMLInputElement>(null)
 
   /** 从节点输出端口添加：插到该节点之后，判断节点会带上拖拽的分支 */
   const handleAddAfter = useCallback(
@@ -187,7 +366,7 @@ export function FlowPage({ cfg, clis, onSave }: FlowPageProps): JSX.Element {
     const newFlow = createDefaultFlow(`编排-${flows.length + 1}`, cliIds[0] ?? '')
     onSave([...flows, newFlow])
     setDraftFlow(newFlow)
-    toast(`已新建「${newFlow.name}」`)
+    toastOk(`已新建「${newFlow.name}」`)
   }
 
   /**
@@ -196,68 +375,76 @@ export function FlowPage({ cfg, clis, onSave }: FlowPageProps): JSX.Element {
    */
   const handleDuplicateFlow = () => {
     if (errors.length > 0) {
-      toast(`复制失败：请先修复校验错误（${errors[0]}）`)
+      toastFail(`复制失败：请先修复校验错误（${errors[0]}）`)
       return
     }
-    const baseName = `${draftFlow.name}-副本`
-    let name = baseName
-    for (let n = 2; flows.some((f) => f.name === name); n += 1) name = `${baseName}${n}`
-
-    const nodeIds = new Map<string, string>()
-    for (const node of draftFlow.nodes) nodeIds.set(node.id, generateFlowId(node.kind))
-    const targetIds = new Map<string, string>()
-    for (const node of draftFlow.nodes) {
-      for (const target of node.cli?.targets ?? []) {
-        targetIds.set(`${node.id}:${target.id}`, generateFlowId('tgt'))
-      }
-    }
-
-    const copy: FlowConfig = {
-      id: generateFlowId('flow'),
-      name,
-      nodes: draftFlow.nodes.map((node) => ({
-        ...node,
-        id: nodeIds.get(node.id) ?? generateFlowId(node.kind),
-        cli: node.cli
-          ? {
-              ...node.cli,
-              targets: node.cli.targets.map((target) => ({
-                ...target,
-                id: targetIds.get(`${node.id}:${target.id}`) ?? generateFlowId('tgt')
-              })),
-              references: node.cli.references?.map((ref) => ({
-                nodeId: nodeIds.get(ref.nodeId) ?? ref.nodeId,
-                targetId: targetIds.get(`${ref.nodeId}:${ref.targetId}`) ?? ref.targetId
-              }))
-            }
-          : undefined,
-        judge: node.judge
-          ? {
-              ...node.judge,
-              references: node.judge.references?.map((ref) => ({
-                nodeId: nodeIds.get(ref.nodeId) ?? ref.nodeId,
-                targetId: targetIds.get(`${ref.nodeId}:${ref.targetId}`) ?? ref.targetId
-              }))
-            }
-          : undefined,
-        confirm: node.confirm ? { ...node.confirm } : undefined,
-        summary: node.summary ? { ...node.summary } : undefined
-      })),
-      edges: draftFlow.edges.map((edge) => ({
-        ...edge,
-        id: generateFlowId('edge'),
-        from: nodeIds.get(edge.from) ?? edge.from,
-        to: nodeIds.get(edge.to) ?? edge.to
-      })),
-      updatedAt: Date.now()
-    }
-
+    const name = uniqueFlowName(`${draftFlow.name}-副本`, flows)
+    const copy = cloneFlowAsNew(draftFlow, name)
     const nextFlows = flows.some((f) => f.id === draftFlow.id)
       ? [...flows.map((f) => (f.id === draftFlow.id ? draftFlow : f)), copy]
       : [...flows, draftFlow, copy]
     onSave(nextFlows)
     setDraftFlow(copy)
-    toast(`已复制为「${name}」`)
+    toastOk(`已复制为「${name}」`)
+  }
+
+  /** 把当前草稿导出成 JSON 文件；草稿没保存也按画布上看到的内容导出 */
+  const handleExportFlow = (): void => {
+    const json = JSON.stringify(draftFlow, null, 2)
+    const url = URL.createObjectURL(new Blob([json], { type: 'application/json' }))
+    const link = document.createElement('a')
+    link.href = url
+    link.download = flowFileName(draftFlow.name)
+    link.click()
+    window.setTimeout(() => URL.revokeObjectURL(url), 0)
+    toastOk(`已导出「${draftFlow.name}」`)
+  }
+
+  /**
+   * 导入 JSON：深拷贝成一份新编排（重编所有 id），不改动当前编排。
+   * 落盘前跑与保存相同的语义校验，非法编排不写进配置；当前可编辑草稿里的
+   * 未保存修改不再静默保存，只有确实有改动时才一并落盘并在提示里说明。
+   */
+  const handleImportFile = (file: File): void => {
+    if (isDirty && errors.length > 0) {
+      toastFail(`导入前请先修复当前编排的校验错误（${errors[0]}）`)
+      return
+    }
+    void file
+      .text()
+      .then((text) => {
+        let parsed: unknown
+        try {
+          parsed = JSON.parse(text)
+        } catch {
+          toastFail('导入失败：文件不是合法的 JSON')
+          return
+        }
+        const source = parseImportedFlow(parsed)
+        if (!source) {
+          toastFail('导入失败：JSON 不是可识别的编排结构（需要 nodes / edges 数组）')
+          return
+        }
+        const name = uniqueFlowName(source.name || '导入的编排', flows)
+        const imported = cloneFlowAsNew(source, name)
+        const problems = validateFlow(imported, { cliIds })
+        if (problems.length > 0) {
+          const summary =
+            problems.slice(0, 3).join('；') + (problems.length > 3 ? `；…还有 ${problems.length - 3} 处` : '')
+          toastFail(`导入失败：编排校验不通过（${summary}）`)
+          return
+        }
+        const keepsDraft = isDirty
+        const draftSaved = keepsDraft
+          ? flows.some((flow) => flow.id === draftFlow.id)
+            ? flows.map((flow) => (flow.id === draftFlow.id ? draftFlow : flow))
+            : [...flows, draftFlow]
+          : flows
+        onSave([...draftSaved, imported])
+        setDraftFlow(imported)
+        toastOk(`已导入为新编排「${name}」${keepsDraft ? '，当前编排的未保存修改已一并保存' : ''}`)
+      })
+      .catch(() => toastFail('导入失败：读取文件出错'))
   }
 
   /** 切换编排 */
@@ -280,7 +467,7 @@ export function FlowPage({ cfg, clis, onSave }: FlowPageProps): JSX.Element {
         const nextFlows = flows.filter((f) => f.id !== draftFlow.id)
         onSave(nextFlows)
         setDraftFlow(nextFlows[0])
-        toast('已删除编排')
+        toastOk('已删除编排')
       }
     })
   }
@@ -288,14 +475,14 @@ export function FlowPage({ cfg, clis, onSave }: FlowPageProps): JSX.Element {
   // 保存当前编排到配置
   const handleSave = () => {
     if (errors.length > 0) {
-      toast(`保存失败：${errors[0]}`)
+      toastFail(`保存失败：${errors[0]}`)
       return
     }
     const nextFlows = flows.some((f) => f.id === draftFlow.id)
       ? flows.map((f) => (f.id === draftFlow.id ? draftFlow : f))
       : [...flows, draftFlow]
     onSave(nextFlows)
-    toast('编排已保存')
+    toastOk('编排已保存')
   }
 
   // Ctrl+S / Cmd+S 保存：输入框里也生效，快捷键由本页统一接管
@@ -322,18 +509,17 @@ export function FlowPage({ cfg, clis, onSave }: FlowPageProps): JSX.Element {
       <header className="flow-toolbar">
         <div className="flow-toolbar-left">
           <label className="flow-toolbar-label">当前编排</label>
-          <select
+          <SelectCombo
             className="flow-select flow-select-flow"
             value={draftFlow.id}
-            onChange={(e) => handleSelectFlow(e.target.value)}
-          >
-            {flows.map((f) => (
-              <option key={f.id} value={f.id}>
-                {f.name}
-              </option>
-            ))}
-            {!flows.some((f) => f.id === draftFlow.id) && <option value={draftFlow.id}>{draftFlow.name}</option>}
-          </select>
+            onChange={(val) => handleSelectFlow(val)}
+            options={[
+              ...flows.map((f) => ({ value: f.id, label: f.name })),
+              ...(!flows.some((f) => f.id === draftFlow.id)
+                ? [{ value: draftFlow.id, label: draftFlow.name }]
+                : [])
+            ]}
+          />
 
           <input
             type="text"
@@ -369,6 +555,33 @@ export function FlowPage({ cfg, clis, onSave }: FlowPageProps): JSX.Element {
           <button type="button" className="flow-btn" onClick={autoLayout} title="分层排列节点，不影响执行顺序">
             自动布局
           </button>
+          <button
+            type="button"
+            className="flow-btn"
+            onClick={handleExportFlow}
+            title="把当前编排导出为 JSON 文件"
+          >
+            导出 JSON
+          </button>
+          <button
+            type="button"
+            className="flow-btn"
+            onClick={() => importInputRef.current?.click()}
+            title="从 JSON 文件导入一份新编排，不会覆盖现有编排"
+          >
+            导入 JSON
+          </button>
+          <input
+            ref={importInputRef}
+            type="file"
+            accept="application/json,.json"
+            style={{ display: 'none' }}
+            onChange={(e) => {
+              const file = e.target.files?.[0]
+              e.target.value = ''
+              if (file) handleImportFile(file)
+            }}
+          />
         </div>
 
         <div className="flow-toolbar-right">

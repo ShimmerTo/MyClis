@@ -7,6 +7,7 @@ import { registerOutputsScheme } from './outputs/protocol'
 import { registerExplorerScheme } from './explorer'
 import { loadConfig } from './config/store'
 import { dataDirectoryErrorMessage, initializeDataDirectory } from './config/dataDirectory'
+import { shutdownPromptOptimizer } from './prompts/optimize'
 import { CH, type ThemeKind } from '../shared/types'
 
 Menu.setApplicationMenu(null)
@@ -180,6 +181,8 @@ app.on('window-all-closed', () => {
 
 app.on('before-quit', () => {
   isQuitting = true
+  // 先终止优化任务再拆 IPC：dispose 里也会调一次，两边都幂等
+  shutdownPromptOptimizer()
   disposeIpc?.()
   disposeIpc = undefined
 })

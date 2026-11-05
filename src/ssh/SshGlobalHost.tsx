@@ -176,7 +176,16 @@ export function SshGlobalHost({ activeSessionId, inlineContainer }: { activeSess
   const closeQueue = (): void => setSshUi({ queueOpen: false })
   return <>
     {toasts.length > 0 && <div className="ssh-toasts" role="status">
-      {toasts.map((toast) => <div key={toast.id} className={`ssh-toast ssh-toast-${toast.kind}`}><span>{toast.message}</span><button type="button" onClick={() => dismissSshToast(toast.id)}>✕</button></div>)}
+      {toasts.map((toast) => {
+        const kind = toast.kind === 'success' ? 'ok' : toast.kind === 'error' ? 'fail' : 'info'
+        return (
+          <div key={toast.id} className={`app-toast app-toast--${kind}`}>
+            <span className="app-toast-icon" aria-hidden="true" />
+            <span className="app-toast-text">{toast.message}</span>
+            <button type="button" className="app-toast-close" onClick={() => dismissSshToast(toast.id)} aria-label="关闭提示">✕</button>
+          </div>
+        )
+      })}
     </div>}
     <ApprovalHost views={views} activeContext={activeSessionId} inlineContainer={inlineContainer} detailId={ui.approvalId}
       onOpenDetail={(approvalId) => setSshUi({ approvalId })} onDecision={decide}

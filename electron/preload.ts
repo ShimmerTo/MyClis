@@ -22,11 +22,22 @@ import type {
   HistoryRecord,
   Note,
   NoteAssetResult,
+  NoteInlineImageResult,
   NoteKind,
   NoteRemarkLink,
   NoteStatus,
   NoteWindowDraftPayload,
   OutputBundle,
+  PromptContent,
+  PromptHistoryContent,
+  PromptHistoryEntry,
+  PromptInfo,
+  PromptOpResult,
+  PromptOptimizeApplyResult,
+  PromptOptimizeJob,
+  PromptOptimizeJobDetail,
+  PromptTag,
+  ScheduledTask,
   SessionSummary,
   TermMenuAction,
   TerminalKind,
@@ -89,6 +100,7 @@ const api: ClichildsApi = {
   cliManage: (req) => ipcRenderer.invoke(CH.cliManage, req),
   cliNodeInstall: (req) => ipcRenderer.invoke(CH.cliNodeInstall, req),
   notesReorder: (req) => ipcRenderer.invoke(CH.notesReorder, req),
+  notesMove: (req: { id: string; workDir: string; beforeId?: string }) => ipcRenderer.invoke(CH.notesMove, req),
   cliModelTest: (req: { cli: CliId; model: string }) => ipcRenderer.invoke(CH.cliModelTest, req),
   cliDetectModels: (cli: CliId) => ipcRenderer.invoke(CH.cliDetectModels, cli),
   dirPick: (opts?: { create?: boolean }) => ipcRenderer.invoke(CH.dirPick, opts),
@@ -118,6 +130,38 @@ const api: ClichildsApi = {
   sessionRename: (payload: { sessionId: string; name: string }) => ipcRenderer.invoke(CH.sessionRename, payload),
   sessionDiscover: (req: DiscoverReq) => ipcRenderer.invoke(CH.sessionDiscover, req),
   transcriptRead: (req: TranscriptReq) => ipcRenderer.invoke(CH.transcriptRead, req),
+  promptList: (): Promise<PromptInfo[]> => ipcRenderer.invoke(CH.promptList),
+  promptSearch: (query: string): Promise<string[]> => ipcRenderer.invoke(CH.promptSearch, query),
+  promptRead: (name: string): Promise<PromptContent> => ipcRenderer.invoke(CH.promptRead, name),
+  promptCreate: (payload: { name: string; content?: string; tagIds?: string[] }): Promise<PromptContent> =>
+    ipcRenderer.invoke(CH.promptCreate, payload),
+  promptSave: (payload: { name: string; content: string }): Promise<PromptContent> =>
+    ipcRenderer.invoke(CH.promptSave, payload),
+  promptRename: (payload: { from: string; to: string }): Promise<PromptContent> =>
+    ipcRenderer.invoke(CH.promptRename, payload),
+  promptDelete: (name: string): Promise<PromptOpResult> => ipcRenderer.invoke(CH.promptDelete, name),
+  promptTagList: (): Promise<PromptTag[]> => ipcRenderer.invoke(CH.promptTagList),
+  promptTagCreate: (name: string): Promise<PromptTag> => ipcRenderer.invoke(CH.promptTagCreate, name),
+  promptTagRename: (payload: { id: string; name: string }): Promise<PromptTag> =>
+    ipcRenderer.invoke(CH.promptTagRename, payload),
+  promptTagDelete: (id: string): Promise<void> => ipcRenderer.invoke(CH.promptTagDelete, id),
+  promptSetTags: (payload: { name: string; tagIds: string[] }): Promise<PromptInfo> =>
+    ipcRenderer.invoke(CH.promptSetTags, payload),
+  promptHistoryList: (name: string): Promise<PromptHistoryEntry[]> =>
+    ipcRenderer.invoke(CH.promptHistoryList, name),
+  promptHistoryRead: (payload: { name: string; id: string }): Promise<PromptHistoryContent> =>
+    ipcRenderer.invoke(CH.promptHistoryRead, payload),
+  promptHistoryRestore: (payload: { name: string; id: string }): Promise<PromptContent> =>
+    ipcRenderer.invoke(CH.promptHistoryRestore, payload),
+  promptOptimizeStart: (payload: { name: string; profileId: string }): Promise<PromptOptimizeJob> =>
+    ipcRenderer.invoke(CH.promptOptimizeStart, payload),
+  promptOptimizeList: (): Promise<PromptOptimizeJob[]> => ipcRenderer.invoke(CH.promptOptimizeList),
+  promptOptimizeRead: (id: string): Promise<PromptOptimizeJobDetail> =>
+    ipcRenderer.invoke(CH.promptOptimizeRead, id),
+  promptOptimizeApply: (payload: { id: string; force?: boolean }): Promise<PromptOptimizeApplyResult> =>
+    ipcRenderer.invoke(CH.promptOptimizeApply, payload),
+  promptOptimizeDiscard: (id: string): Promise<void> => ipcRenderer.invoke(CH.promptOptimizeDiscard, id),
+  onPromptOptimizeChanged: (cb) => subscribe<PromptOptimizeJob[]>(CH.promptOptimizeChanged, cb),
   flowRunGet: (payload: { sessionId?: string; workDir?: string; workspaceSessionId?: string }) =>
     ipcRenderer.invoke(CH.flowRunGet, payload),
   flowControl: (payload: { sessionId: string; action: FlowControlAction }) => ipcRenderer.invoke(CH.flowControl, payload),
@@ -125,6 +169,12 @@ const api: ClichildsApi = {
     ipcRenderer.invoke(CH.flowUpdateNode, payload),
   flowOpenOutput: (payload: { sessionId?: string; path: string; workDir?: string; workspaceSessionId?: string }) =>
     ipcRenderer.invoke(CH.flowOpenOutput, payload),
+  flowAnswerBubble: (payload: {
+    sessionId: string
+    bubbleId: string
+    action: 'answer' | 'dismiss'
+    optionId?: string
+  }) => ipcRenderer.invoke(CH.flowAnswerBubble, payload),
   onFlowRunChanged: (cb) => subscribe<FlowRunState>(CH.flowRunChanged, cb),
   termWrite: (id: string, data: string) => ipcRenderer.send(CH.termWrite, { id, data }),
   termResize: (id: string, cols: number, rows: number) =>
@@ -166,6 +216,8 @@ const api: ClichildsApi = {
   noteWindowPin: (payload: { pinned: boolean }): Promise<boolean> => ipcRenderer.invoke(CH.noteWindowPin, payload),
   notesAsset: (payload: { noteId: string }): Promise<NoteAssetResult> =>
     ipcRenderer.invoke(CH.notesAsset, payload),
+  notesInlineImage: (payload: { src: string; workDir?: string }): Promise<NoteInlineImageResult> =>
+    ipcRenderer.invoke(CH.notesInlineImage, payload),
   notesSaveImage: (): Promise<string | null> => ipcRenderer.invoke(CH.notesSaveImage),
   notesPaste: (): Promise<ClipboardPayload> => ipcRenderer.invoke(CH.notesPaste),
   notesOpenFile: (payload: { noteId: string; reveal?: boolean }): Promise<void> =>
@@ -238,15 +290,22 @@ const api: ClichildsApi = {
   memoryGetOverview: (workDir?: string) => ipcRenderer.invoke(CH.memoryGetOverview, { workDir }),
   memoryGetGlobalPendingCount: () => ipcRenderer.invoke(CH.memoryGetGlobalPendingCount),
   memoryGetDirPendingCount: (workDir: string) => ipcRenderer.invoke(CH.memoryGetDirPendingCount, { workDir }),
+  memoryGetPendingCandidatesCount: (workDir?: string) => ipcRenderer.invoke(CH.memoryGetPendingCandidatesCount, { workDir }),
+  memorySummarizePrompt: (req) => ipcRenderer.invoke(CH.memorySummarizePrompt, req),
   memorySetSessionStatus: (req) => ipcRenderer.invoke(CH.memorySetSessionStatus, req),
   memoryRenameSession: (req) => ipcRenderer.invoke(CH.memoryRenameSession, req),
-  memorySavePitfalls: (req) => ipcRenderer.invoke(CH.memorySavePitfalls, req),
-  memoryAddPitfallRule: (req) => ipcRenderer.invoke(CH.memoryAddPitfallRule, req),
-  memorySaveUserProfile: (req) => ipcRenderer.invoke(CH.memorySaveUserProfile, req),
+  memoryEntryUpsert: (req) => ipcRenderer.invoke(CH.memoryEntryUpsert, req),
+  memoryEntryDelete: (req) => ipcRenderer.invoke(CH.memoryEntryDelete, req),
+  memoryEntryReplace: (req) => ipcRenderer.invoke(CH.memoryEntryReplace, req),
   memoryResolveCandidate: (req) => ipcRenderer.invoke(CH.memoryResolveCandidate, req),
   memoryIndexStatus: (workDir) => ipcRenderer.invoke(CH.memoryIndexStatus, workDir),
   memoryRebuildIndex: (workDir) => ipcRenderer.invoke(CH.memoryRebuildIndex, workDir),
-  memorySearchTest: (req) => ipcRenderer.invoke(CH.memorySearchTest, req)
+  memorySearchTest: (req) => ipcRenderer.invoke(CH.memorySearchTest, req),
+  scheduleList: () => ipcRenderer.invoke(CH.scheduleList),
+  scheduleSave: (task: ScheduledTask) => ipcRenderer.invoke(CH.scheduleSave, task),
+  scheduleRemove: (id) => ipcRenderer.invoke(CH.scheduleRemove, id),
+  scheduleRunNow: (id) => ipcRenderer.invoke(CH.scheduleRunNow, id),
+  onScheduleChanged: (cb) => subscribe(CH.scheduleChanged, cb)
 }
 
 contextBridge.exposeInMainWorld('clichilds', api)

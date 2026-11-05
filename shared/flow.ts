@@ -63,6 +63,27 @@ export function referencesOf(node: FlowNode): FlowDocRef[] {
   return node.kind === 'judge' ? node.judge?.references ?? [] : node.cli?.references ?? []
 }
 
+/**
+ * 知识引用归一化：只接受单层文件名，统一补齐 .md 后缀并按大小写去重。
+ * 配置读取与导入解析共用这一份规则，避免同一份引用在不同入口得到不同结果。
+ * 纯函数不查文件是否存在，执行到节点时再由主进程读取并校验。
+ */
+export function normalizePromptRefList(value: unknown): string[] {
+  const seen = new Set<string>()
+  const refs: string[] = []
+  for (const rawRef of Array.isArray(value) ? value : []) {
+    if (typeof rawRef !== 'string') continue
+    let name = rawRef.trim()
+    if (!name) continue
+    if (!name.toLowerCase().endsWith('.md')) name += '.md'
+    const key = name.toLowerCase()
+    if (seen.has(key)) continue
+    seen.add(key)
+    refs.push(name)
+  }
+  return refs
+}
+
 /** 判断节点的出边是否缺失或重复：通过 / 不通过各有且只有一条 */
 export function branchEdgeCounts(edges: FlowEdge[], nodeId: string): { pass: number; fail: number; untagged: number } {
   let pass = 0
@@ -159,6 +180,11 @@ export function docLabelOfTarget(target: FlowCliTarget | undefined): string {
   return normalizeDocPath(target?.outputFile) || '未配置产出文档'
 }
 
+/** 提示词引用的一行展示文案；没有引用时返回空串 */
+function promptRefsLabel(refs: string[] | undefined): string {
+  return refs && refs.length > 0 ? '（引用知识：' + refs.join('、') + '）' : ''
+}
+
 /** 自动产出文件名：节点标题做可读前缀，目标 id 的随机尾巴保证同一编排内不重名 */
 export function defaultOutputFile(title: string, targetId: string): string {
   const base =
@@ -171,14 +197,15 @@ export function defaultOutputFile(title: string, targetId: string): string {
   return suffix ? `${base}-${suffix}.md` : `${base}.md`
 }
 
-/** 校验固定产出路径：必须是任务目录内可稳定覆盖的相对 .md，且不能与引擎运行文件同名 */
+/** 校验固定产出路径：必须是任务目录内可稳定覆盖的相对 .md，且不能与引擎运行文件或轮次目录同名 */
 function docPathProblem(path: string): string {
   if (!path) return ''
   if (path.startsWith('/') || /^[A-Za-z]:/.test(path)) return '不能用绝对路径'
   const parts = path.split('/')
   if (parts.some((part) => !part || part === '.' || part === '..')) return '不能包含 . / .. / 空段'
   if (!/\.md$/i.test(path)) return '必须是 .md 文件'
-  if (/^(snapshot\.json|run\.json|flow\.md|node-\d+\.md)$/i.test(path)) return '与任务运行文件重名'
+  if (parts[0].toLowerCase() === 'rounds') return '与轮次目录重名'
+  if (/^(snapshot\.json|run\.json|flow\.md|input\.md|node-\d+\.md)$/i.test(path)) return '与任务运行文件重名'
   return ''
 }
 
@@ -265,6 +292,22 @@ export function validateFlow(flow: FlowConfig, opts?: { cliIds?: string[] }): st
       }
     }
   }
+  // 知识引用只做结构校验；文件是否存在由执行引擎在读取时判断
+  const validatePromptRefs = (node: FlowNode, refs: string[] | undefined): void => {
+    if (!refs) return
+    const seen = new Set<string>()
+    for (const ref of refs) {
+      const name = ref.trim()
+      if (!name) {
+        errors.push('节点「' + node.title + '」有空的知识引用')
+        continue
+      }
+      if (!/\.md$/i.test(name)) errors.push('节点「' + node.title + '」的知识引用必须是 .md 文件名：' + name)
+      const key = name.toLowerCase()
+      if (seen.has(key)) errors.push('节点「' + node.title + '」重复引用了知识：' + name)
+      seen.add(key)
+    }
+  }
   for (const node of nodes) {
     if (node.kind === 'cli') {
       const targets = node.cli?.targets ?? []
@@ -275,7 +318,11 @@ export function validateFlow(flow: FlowConfig, opts?: { cliIds?: string[] }): st
         else if (seenTarget.has(target.profileId)) errors.push('节点「' + node.title + '」重复选择了同一个 CLI（现有分发逻辑不允许）')
         seenTarget.add(target.profileId)
         if (opts?.cliIds && target.profileId && !opts.cliIds.includes(target.profileId)) errors.push('节点「' + node.title + '」引用的 CLI 档案已不存在：' + target.profileId)
-        if (!target.prompt?.trim()) errors.push('节点「' + node.title + '」有目标没写步骤提示词')
+        // 正文与引用至少有一项：允许只引用知识、正文留空，执行时由引擎内联全文
+        if (!target.prompt?.trim() && !target.promptRefs?.length) {
+          errors.push('节点「' + node.title + '」有目标没写步骤提示词，也没有引用知识')
+        }
+        validatePromptRefs(node, target.promptRefs)
         const docPath = normalizeDocPath(target.outputFile)
         if (!docPath) continue
         const problem = docPathProblem(docPath)
@@ -297,7 +344,10 @@ export function validateFlow(flow: FlowConfig, opts?: { cliIds?: string[] }): st
       else if (opts?.cliIds && !opts.cliIds.includes(profileId)) {
         errors.push('判断节点「' + node.title + '」引用的 CLI 档案已不存在：' + profileId)
       }
-      if (!judge?.prompt?.trim()) errors.push('判断节点「' + node.title + '」没写判断提示词')
+      if (!judge?.prompt?.trim() && !judge?.promptRefs?.length) {
+        errors.push('判断节点「' + node.title + '」没写判断提示词，也没有引用知识')
+      }
+      validatePromptRefs(node, judge?.promptRefs)
       if (judge?.maxRuns !== undefined && (!Number.isInteger(judge.maxRuns) || judge.maxRuns < 1 || judge.maxRuns > 50)) {
         errors.push('判断节点「' + node.title + '」的执行次数上限必须是 1–50 之间的整数')
       }
@@ -334,7 +384,7 @@ export function renderFlowDoc(flow: FlowConfig): string {
       lines.push('执行方式：' + (node.cli?.readOnly ? '只读检查，不改业务代码' : '允许改动代码') + '；共 ' + (node.cli?.targets?.length ?? 0) + ' 个 CLI 并行。')
       for (const target of node.cli?.targets ?? []) {
         const docPath = normalizeDocPath(target.outputFile)
-        lines.push('- ' + target.profileId + '：' + target.prompt + (docPath ? '（固定产出：' + docPath + '，保存于本次任务目录）' : ''))
+        lines.push('- ' + target.profileId + '：' + target.prompt + promptRefsLabel(target.promptRefs) + (docPath ? '（固定产出：' + docPath + '，保存于本次任务目录）' : ''))
       }
       const refs = referencesOf(node).map((ref) => {
         const refNode = flow.nodes.find((item) => item.id === ref.nodeId)
@@ -348,6 +398,9 @@ export function renderFlowDoc(flow: FlowConfig): string {
       )
       lines.push('判断 CLI：' + (node.judge?.profileId ?? ''))
       lines.push('判断标准：' + (node.judge?.prompt ?? ''))
+      if (node.judge?.promptRefs?.length) {
+        lines.push('引用知识：' + node.judge.promptRefs.join('、') + '（执行时自动内联全文）')
+      }
       lines.push(
         '执行次数上限：最多 ' +
           judgeMaxRuns(node.judge) +
@@ -431,6 +484,16 @@ export function renderNodeDoc(flow: FlowConfig, node: FlowNode, seq: number, loo
   }
   if (node.kind === 'judge') {
     lines.push('## 判断标准', '', node.judge?.prompt ?? '', '')
+    if (node.judge?.promptRefs?.length) {
+      lines.push(
+        '## 引用知识',
+        '',
+        '执行时已把以下知识的全文内联进本任务，不需要再去读取文件：',
+        '',
+        ...node.judge.promptRefs.map((name) => '- ' + name),
+        ''
+      )
+    }
     lines.push(
       '## 结论协议',
       '',
@@ -445,6 +508,9 @@ export function renderNodeDoc(flow: FlowConfig, node: FlowNode, seq: number, loo
   for (const target of node.cli?.targets ?? []) {
     const docPath = normalizeDocPath(target.outputFile)
     lines.push('## ' + target.profileId, '', target.prompt, '')
+    if (target.promptRefs?.length) {
+      lines.push('引用知识（全文已内联进本任务，无需再读文件）：' + target.promptRefs.join('、'), '')
+    }
     if (docPath) lines.push('本目标的最终结论会被 MyClis 复制到本次任务目录下的 ' + docPath + '，供后续节点引用。', '')
   }
   return lines.join('\n')

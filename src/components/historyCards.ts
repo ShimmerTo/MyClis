@@ -236,6 +236,8 @@ export function tabsOf(card: HistoryCard, clis: CliStatus[]): TranscriptTab[] {
       cli: card.child.cli,
       nativeSessionId: card.child.nativeSessionId,
       cwd: card.cwd,
+      shell: card.shell,
+      wslDistro: card.record?.wslDistro,
       done: card.child.done
     }]
   }
@@ -245,7 +247,9 @@ export function tabsOf(card: HistoryCard, clis: CliStatus[]): TranscriptTab[] {
       label: cardLabel(card, clis),
       cli: card.cli,
       nativeSessionId: card.nativeSessionId,
-      cwd: card.cwd
+      cwd: card.cwd,
+      shell: card.shell,
+      wslDistro: card.record?.wslDistro
     }
   ]
   for (const child of latestHistoryChildren(card.record?.children ?? [])) {
@@ -256,6 +260,9 @@ export function tabsOf(card: HistoryCard, clis: CliStatus[]): TranscriptTab[] {
       cli: child.cli,
       nativeSessionId: child.nativeSessionId,
       cwd: card.cwd,
+      // 子终端与主会话同终端环境
+      shell: card.shell,
+      wslDistro: card.record?.wslDistro,
       done: child.done
     })
   }

@@ -1,6 +1,6 @@
 import { useEffect, useMemo, useRef, useState } from 'react'
 import { createPortal } from 'react-dom'
-import type { ChatEntry, CliId, TranscriptPage } from '@shared/types'
+import type { ChatEntry, CliId, TerminalKind, TranscriptPage } from '@shared/types'
 import { stripInjected } from '../display'
 import { useNoteMenu } from './NoteContextMenu'
 
@@ -11,6 +11,10 @@ export interface TranscriptTab {
   cli: CliId
   nativeSessionId?: string
   cwd?: string
+  /** 会话跑在哪种终端；读正文时按它解析家目录 */
+  shell?: TerminalKind
+  /** 会话所在 WSL 发行版 */
+  wslDistro?: string
   done?: boolean
 }
 
@@ -219,7 +223,13 @@ export function TranscriptModal(props: Props): JSX.Element {
     // 换会话就回到折叠态：展开的下标是旧会话的
     setOpenReasoning(new Set())
     window.clichilds
-      .transcriptRead({ cli: tab.cli, nativeSessionId: tab.nativeSessionId, cwd: tab.cwd })
+      .transcriptRead({
+        cli: tab.cli,
+        nativeSessionId: tab.nativeSessionId,
+        cwd: tab.cwd,
+        shell: tab.shell,
+        wslDistro: tab.wslDistro
+      })
       .then((p) => alive && setPage(p))
       .catch(() =>
         alive && setPage({ entries: [], truncated: false, totalBytes: 0, reason: 'file-missing' })
@@ -229,7 +239,7 @@ export function TranscriptModal(props: Props): JSX.Element {
       alive = false
     }
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [tab?.cli, tab?.nativeSessionId, tab?.cwd])
+  }, [tab?.cli, tab?.nativeSessionId, tab?.cwd, tab?.shell, tab?.wslDistro])
 
   const body = (): JSX.Element => {
     if (!tab?.nativeSessionId) return <div className="chat-empty">未记录该 CLI 的 session id，读不到正文</div>
@@ -238,7 +248,16 @@ export function TranscriptModal(props: Props): JSX.Element {
       return (
         <div className="chat-empty">
           {page.reason === 'dir-missing' ? '该 CLI 的会话目录不存在' : '找不到该会话的记录文件'}
-          {page.file ? <div className="dim">{page.file}</div> : null}
+          {page.reason === 'file-missing' && page.searched?.length ? (
+            <div className="dim">
+              <div>已查找以下位置</div>
+              {page.searched.map((path) => (
+                <div key={path}>{path}</div>
+              ))}
+            </div>
+          ) : page.file ? (
+            <div className="dim">{page.file}</div>
+          ) : null}
         </div>
       )
     }

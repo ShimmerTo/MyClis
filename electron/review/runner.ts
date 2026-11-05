@@ -1,6 +1,8 @@
 import { existsSync, mkdirSync, statSync } from 'fs'
 import { basename, extname, isAbsolute, join, relative, resolve, sep } from 'path'
 import {
+  BUBBLE_HOLD_CAP_MS,
+  BUBBLE_HOLD_TOTAL_CAP_MS,
   MAX_CHILD_RETRIES,
   POLL_INTERVAL_MIN_MINUTES,
   POLL_INTERVAL_MAX_MINUTES,
@@ -46,6 +48,16 @@ import type { ChildSpec, RunRecord, TargetRecord, WaitEnd } from './runs'
 
 /** 子任务状态变化后唤醒主 CLI 的最短间隔（毫秒） */
 const NUDGE_COOLDOWN_MS = 60_000
+/**
+ * ended 之后仍要求终端（pty）静默这么久才判失败（毫秒）。
+ * SessionEnd 可能来自压缩/嵌套会话误报，真正还在跑的 CLI 会继续吐输出；
+ * 45 秒覆盖二十多个轮询周期，也远大于正常思考/工具间隙，结果文件在此期间落盘仍算完成。
+ * 只读 pty 输出时间：hook 心跳不能把失败判定提前，也不能把死会话续命。
+ */
+const ENDED_QUIET_MS = 45_000
+/** 判失败后继续低频复查结果文件的时长与间隔：晚到的成功要能自动翻回来（用户问题 4） */
+const LATE_RESULT_MS = 60_000
+const LATE_RESULT_POLL_MS = 5_000
 
 /**
  * 触发执行器：bridge 收到 /trigger/{design|write|review|custom|team} 后，
@@ -60,6 +72,8 @@ export class ReviewRunner {
   private termIndex = new Map<string, { runId: string; profileId: string }>()
   /** termId -> 结果文件轮询定时器 */
   private watching = new Map<string, NodeJS.Timeout>()
+  /** termId -> 判失败后对晚到结果文件的低频复查（成功则自动翻回完成） */
+  private lateWatches = new Map<string, NodeJS.Timeout>()
   /** runId -> 上次提醒主 CLI 的时刻 */
   private nudgedAt = new Map<string, number>()
   private resuming = new Set<string>()
@@ -126,7 +140,10 @@ export class ReviewRunner {
       for (const run of this.runs.values()) {
         if (run.mainTermId !== info.id) continue
         abortRun(run)
-        for (const target of run.targets.values()) this.stopWatch(target.termId)
+        for (const target of run.targets.values()) {
+          this.stopWatch(target.termId)
+          this.stopLateWatch(target.termId)
+        }
         this.nudgedAt.delete(run.runId)
       }
     })
@@ -235,7 +252,7 @@ export class ReviewRunner {
   }
 
   /** 校验主 CLI 交付的文档，按 targets（可为任意非空子集）拉起子终端。 */
-  async run(kind: TriggerKind, request: TriggerRequest): Promise<TriggerResponse> {
+  async run(kind: TriggerKind, request: TriggerRequest, options?: { runId?: string }): Promise<TriggerResponse> {
     const workDir = resolve(request.workDir.trim())
     const context = this.manager.taskContext(workDir, kind, request.session, request.commandId)
     if (!context) throw new Error(`未找到工作目录对应的主 CLI 会话：${workDir}`)
@@ -312,7 +329,15 @@ export class ReviewRunner {
       })
     })
 
-    const run = newRun({ kind, workDir, mainTermId: context.main.id, order, targets, silent: request.silent === true })
+    const run = newRun({
+      kind,
+      workDir,
+      mainTermId: context.main.id,
+      order,
+      targets,
+      silent: request.silent === true,
+      runId: options?.runId
+    })
     trackRun(this.runs, run)
     for (const resume of resumptions.values()) this.resuming.add(resume.key)
     try {
@@ -347,7 +372,11 @@ export class ReviewRunner {
     const run = this.runs.get(runId)
     if (!run) return null
     abortRun(run)
-    for (const target of run.targets.values()) this.stopWatch(target.termId)
+    for (const target of run.targets.values()) {
+      this.stopWatch(target.termId)
+      this.stopLateWatch(target.termId)
+      this.clearTargetHolds(target)
+    }
     this.nudgedAt.delete(run.runId)
     return snapshot(run)
   }
@@ -392,6 +421,7 @@ export class ReviewRunner {
       // 同步翻转，先于任何 await —— 并发的两次 /retry 不会重复消耗次数
       target.launches += 1
       target.startedAt = Date.now()
+      this.resetTargetHolds(target)
       markTarget(run, target, 'launching', { failure: undefined, error: undefined, resultFile: undefined })
       plan.push(target)
     }
@@ -416,7 +446,9 @@ export class ReviewRunner {
     if (!run || !target || run.abortedAt || target.termId !== id || target.state === 'done') return
     if (!this.manager.get(run.mainTermId) || !this.manager.retryPrompt(id)) return
     this.stopWatch(id)
+    this.stopLateWatch(id)
     target.startedAt = Date.now()
+    this.resetTargetHolds(target)
     target.submissionUncertain = false
     markTarget(run, target, 'running', { failure: undefined, error: undefined })
     this.watchTarget(run, target)
@@ -454,6 +486,7 @@ export class ReviewRunner {
     if (!profile) throw new Error(`CLI 设置已不存在：${target.profileId}`)
     target.launches += 1
     target.startedAt = Date.now()
+    this.resetTargetHolds(target)
     markTarget(run, target, 'launching', { failure: undefined, error: undefined, resultFile: undefined })
     await this.launchInto(run, target, profile)
   }
@@ -478,6 +511,7 @@ export class ReviewRunner {
     if (previous) {
       this.termIndex.delete(previous)
       this.stopWatch(previous)
+      this.stopLateWatch(previous)
       target.termId = undefined
       this.manager.kill(previous)
     }
@@ -623,6 +657,59 @@ export class ReviewRunner {
   }
 
   /**
+   * 气泡等待开始：按引擎预留的 quotaMs 给该子终端挂一段超时顺延。
+   * 同一终端上并存的多个气泡只增 refs（并集计时，不叠加）；
+   * 额度判断与结算都在引擎，这里只做执行侧的实时扣除。
+   */
+  holdTimeout(runId: string, termId: string, quotaMs: number): void {
+    const target = this.targetOf(runId, termId)
+    if (!target) return
+    target.timeoutHoldRefs = (target.timeoutHoldRefs ?? 0) + 1
+    if (target.timeoutHoldRefs === 1) {
+      target.timeoutHoldSince = Date.now()
+      target.timeoutHoldQuotaMs = Math.max(0, Math.min(quotaMs, BUBBLE_HOLD_CAP_MS))
+    }
+  }
+
+  /**
+   * 气泡等待结束：refs 归零时把引擎给的 credit 幂等累加。
+   * refs 已为 0 时直接返回，不重复累加、不扣成负数。
+   */
+  releaseTimeout(runId: string, termId: string, creditMs: number): void {
+    const target = this.targetOf(runId, termId)
+    if (!target) return
+    const refs = target.timeoutHoldRefs ?? 0
+    if (refs <= 0) return
+    target.timeoutHoldRefs = refs - 1
+    if (target.timeoutHoldRefs > 0) return
+    target.timeoutHoldMs = (target.timeoutHoldMs ?? 0) + Math.max(0, creditMs)
+    target.timeoutHoldSince = undefined
+    target.timeoutHoldQuotaMs = undefined
+  }
+
+  /** 子终端真正结束：马上停扣，credit 由引擎按自己的账本补记 */
+  private clearTargetHolds(target: TargetRecord): void {
+    target.timeoutHoldRefs = 0
+    target.timeoutHoldSince = undefined
+    target.timeoutHoldQuotaMs = undefined
+  }
+
+  /** 开始新一次拉起：上一轮的顺延扣除随 startedAt 一起归零，额度由引擎按新 attempt 重新预留 */
+  private resetTargetHolds(target: TargetRecord): void {
+    this.clearTargetHolds(target)
+    target.timeoutHoldMs = 0
+  }
+
+  private targetOf(runId: string, termId: string): TargetRecord | undefined {
+    const run = this.runs.get(runId)
+    if (!run) return undefined
+    for (const target of run.targets.values()) {
+      if (target.termId === termId) return target
+    }
+    return undefined
+  }
+
+  /**
    * 监听结果文件与子终端本身：出结果、进程提前退出、任务没投递进输入框、超过设定时间没结果，
    * 四种结局都要落成台账里的终态，主 CLI 才能靠 /wait 被唤醒并决定重试还是放弃。
    */
@@ -646,10 +733,17 @@ export class ReviewRunner {
         return
       }
       const runtime = this.manager.runtimeOf(termId)
-      // CLI 会话已结束（SessionEnd hook 报的）但 pty 还挂着 shell：等输出静默永远等不来，
-      // 不趁现在翻失败，/wait 只能干等满超时。
+      // CLI 会话已结束（SessionEnd hook 报的）但 pty 还挂着 shell：等输出静默永远等不来。
+      // 不过 SessionEnd 可能是误报（压缩、嵌套会话），而真正还在跑的 CLI 会继续吐输出，
+      // 所以只有 ended 且终端确实安静下来才判失败；期间结果文件落盘仍算完成。
       if (runtime?.phase === 'ended') {
-        this.failTarget(run, target, 'exit', '子 CLI 会话已结束，但没写出结果文件')
+        // 只认 pty 输出时间：hook 心跳（尤其是 SessionEnd 自己）不能冒充「CLI 还在干活」，
+        // 也不能因为 hook 刚刷新过就反过来拖长静默窗。
+        const lastOutputAt = this.manager.lastPtyOutputAtOf(termId)
+        const quietFor = lastOutputAt === undefined ? Number.POSITIVE_INFINITY : Date.now() - lastOutputAt
+        if (quietFor >= ENDED_QUIET_MS) {
+          this.failTarget(run, target, 'exit', '子 CLI 会话已结束，但没写出结果文件')
+        }
         return
       }
       target.submissionUncertain = !!runtime?.submissionUncertain
@@ -671,7 +765,17 @@ export class ReviewRunner {
         this.failTarget(run, target, 'delivery', runtime.message ?? '任务没能投递进 CLI 输入框')
         return
       }
-      const elapsed = Date.now() - target.startedAt - (target.approvalWaitMs ?? 0)
+      const now = Date.now()
+      // 气泡等待期间暂停超时计时：已结算的准入量 + 本段活跃扣除，整体再按节点累计上限封顶
+      const active = target.timeoutHoldSince
+        ? Math.min(
+            now - target.timeoutHoldSince,
+            BUBBLE_HOLD_CAP_MS,
+            target.timeoutHoldQuotaMs ?? BUBBLE_HOLD_CAP_MS
+          )
+        : 0
+      const paused = Math.min((target.timeoutHoldMs ?? 0) + active, BUBBLE_HOLD_TOTAL_CAP_MS)
+      const elapsed = now - target.startedAt - (target.approvalWaitMs ?? 0) - paused
       if (elapsed > this.timeoutMs()) {
         this.failTarget(
           run,
@@ -696,6 +800,8 @@ export class ReviewRunner {
     const resultFile = target.resultFile
     if (!termId || !resultFile) return
     this.stopWatch(termId)
+    this.stopLateWatch(termId)
+    this.clearTargetHolds(target)
     this.manager.markDone(termId, resultFile)
     this.history.recordDone(termId, resultFile)
     markTarget(run, target, 'done', { resultFile, failure: undefined, error: undefined })
@@ -719,12 +825,62 @@ export class ReviewRunner {
 
   private failTarget(run: RunRecord, target: TargetRecord, failure: ChildFailure, error: string): void {
     this.stopWatch(target.termId)
+    this.clearTargetHolds(target)
     const recovery = failure === 'exit' ? '请核查结果后重新发起任务' : '请核查终端与结果后手动重开'
     const message = target.submissionUncertain
       ? `${error}；任务已提交但接收未确认，已停止自动重试，${recovery}`
       : error
     markTarget(run, target, 'failed', { failure, error: message })
+    // 判失败不等于产物不会来：SessionEnd 误报、超时后 CLI 才收尾都会晚到结果文件。
+    // 保留一段低频复查，文件落盘就自动翻回完成，用户不必凭猜测重跑一遍。
+    if (failure === 'exit' || failure === 'timeout' || failure === 'delivery') {
+      this.startLateWatch(run, target)
+    }
     this.nudgeMain(run)
+  }
+
+  /**
+   * 判失败后继续低频观察结果文件：晚到的成功自动翻回完成。
+   * 只观察一个短窗口（LATE_RESULT_MS），过了仍没产物就保持失败，交给用户决定重试或放弃。
+   */
+  private startLateWatch(run: RunRecord, target: TargetRecord): void {
+    const termId = target.termId
+    const resultFile = target.resultFile
+    if (!termId || !resultFile || this.lateWatches.has(termId)) return
+    const until = Date.now() + LATE_RESULT_MS
+    const timer = setInterval(() => {
+      if (run.abortedAt || target.state !== 'failed' || Date.now() > until) {
+        this.stopLateWatch(termId)
+        return
+      }
+      if (!existsSync(resultFile)) return
+      this.stopLateWatch(termId)
+      this.finishTarget(run, target)
+    }, LATE_RESULT_POLL_MS)
+    timer.unref?.()
+    this.lateWatches.set(termId, timer)
+  }
+
+  private stopLateWatch(termId?: string): void {
+    if (!termId) return
+    const timer = this.lateWatches.get(termId)
+    if (timer) clearInterval(timer)
+    this.lateWatches.delete(termId)
+  }
+
+  /**
+   * 用户在子终端里按 Esc / Ctrl+C：台账要从「还在跑」立即收敛，
+   * 否则主 CLI 的 /wait 会一直挂到超时，界面上也一直转圈。
+   * 返回是否认领了这个终端（编排主终端归引擎管，不该在这里落失败）。
+   */
+  userInterrupted(termId: string): boolean {
+    const link = this.termIndex.get(termId)
+    const run = link ? this.runs.get(link.runId) : undefined
+    const target = link ? run?.targets.get(link.profileId) : undefined
+    if (!run || !target || run.abortedAt || target.termId !== termId) return false
+    if (target.state === 'done' || target.state === 'failed') return true
+    this.failTarget(run, target, 'exit', '子任务已被用户中断，但没写出结果文件')
+    return true
   }
 
   /**

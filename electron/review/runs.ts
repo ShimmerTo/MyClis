@@ -57,6 +57,14 @@ export interface TargetRecord {
   /** 当前这次拉起的时刻（超时起算点） */
   startedAt: number
   finishedAt?: number
+  /** 气泡等待顺延：同一终端上并存的 pending 气泡数（并集计时，不叠加） */
+  timeoutHoldRefs?: number
+  /** 当前这段顺延的起点；refs 归零后清空 */
+  timeoutHoldSince?: number
+  /** 本段顺延的额度上限：由引擎按 nodeId 账本预留，runner 只做封顶扣除 */
+  timeoutHoldQuotaMs?: number
+  /** 已结算入账的顺延毫秒：refs 归零时由引擎给的 credit 幂等累加 */
+  timeoutHoldMs?: number
 }
 
 /** /wait 的挂起者：有 notable 转变时被唤醒 */
@@ -95,9 +103,11 @@ export function newRun(input: {
   order: string[]
   targets: Map<string, TargetRecord>
   silent?: boolean
+  /** 编排引擎预分配的 runId：下发任务前就要把 runId 写进任务文档 */
+  runId?: string
 }): RunRecord {
   const now = Date.now()
-  return { ...input, runId: randomUUID(), createdAt: now, updatedAt: now, waiters: new Set() }
+  return { ...input, runId: input.runId ?? randomUUID(), createdAt: now, updatedAt: now, waiters: new Set() }
 }
 
 export function runState(run: RunRecord): RunState {

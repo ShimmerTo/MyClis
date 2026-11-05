@@ -8,10 +8,11 @@ import { ConfirmDialog } from '../components/ConfirmDialog'
 import { NewTabModal } from '../components/NewTabModal'
 import { NoteList, NOTE_DRAG_TYPE } from '../components/NoteList'
 import { IconRun } from '../components/NoteItem'
-import { toast } from '../components/ToastHost'
+import { toast, toastOk, toastFail } from '../components/ToastHost'
 import {
-  buildNotesCopyText, dirBase, ipcErrorText, noteStatusLabel, notesForDir,
-  readDirOrder, readStatusFilters, rememberDirOrder, rememberStatusFilters, sameDir, sortDirsByOrder,
+  buildNotesCopyText, dirBase, dirKey, ipcErrorText, noteStatusLabel, notesForDir,
+  readDirOrder, readNotesActiveDir, readStatusFilters, rememberDirOrder, rememberNotesActiveDir,
+  rememberStatusFilters, sameDir, sortDirsByOrder,
   statusFilterOf, useNotesShowDone, withStatusFilter
 } from '../notes'
 import type { NoteStatusFilterMap } from '../notes'
@@ -111,9 +112,21 @@ function NoteGroup(props: {
   filter: NoteStatus[]; onToggleStatus: (status: NoteStatus) => void
   /** 把 from 这个目录插到本组所在的位置上 */
   onMoveDir: (from: string, to: string) => void
+  /** 把其他分组的便签拖进本组 */
+  onMoveNote: (id: string, workDir: string, beforeId?: string) => void
 }): JSX.Element {
   const intake = useNoteIntake(props.dir)
   const [dragOver, setDragOver] = useState(false)
+  // 跨组拖拽在目标分组外结束时不会触发本组 dragleave，拖拽结束后统一收掉整组高亮
+  useEffect(() => {
+    const clear = (): void => setDragOver(false)
+    window.addEventListener('dragend', clear, true)
+    window.addEventListener('drop', clear, true)
+    return () => {
+      window.removeEventListener('dragend', clear, true)
+      window.removeEventListener('drop', clear, true)
+    }
+  }, [])
   const pathHint = sameDir(props.dir, DEFAULT_NOTES_DIR) ? '存储于全局数据目录' : props.dir
   return <section className={`notes-group ${intake.dragging ? 'dragging' : ''} ${dragOver ? 'dir-drop' : ''}`} tabIndex={0}
     onDragOver={(event) => {
@@ -123,7 +136,14 @@ function NoteGroup(props: {
         setDragOver(true)
         return
       }
-      if (!event.dataTransfer.types.includes(NOTE_DRAG_TYPE)) intake.onDragOver(event)
+      if (event.dataTransfer.types.includes(NOTE_DRAG_TYPE)) {
+        // 落到分组空白处 = 移到本目录顶部；行内落点由 NoteList 自己处理并阻止冒泡
+        event.preventDefault(); event.stopPropagation()
+        event.dataTransfer.dropEffect = 'move'
+        setDragOver(true)
+        return
+      }
+      intake.onDragOver(event)
     }}
     onDragLeave={(event) => {
       // 与 intake.onDragLeave 同口径：只在真正离开整组时收掉高亮，组内子元素之间移动不算
@@ -139,7 +159,13 @@ function NoteGroup(props: {
         if (from.trim()) props.onMoveDir(from, props.dir)
         return
       }
-      if (!event.dataTransfer.types.includes(NOTE_DRAG_TYPE)) intake.onDrop(event)
+      if (event.dataTransfer.types.includes(NOTE_DRAG_TYPE)) {
+        setDragOver(false)
+        const id = event.dataTransfer.getData(NOTE_DRAG_TYPE)
+        if (id.trim()) props.onMoveNote(id, props.dir)
+        return
+      }
+      intake.onDrop(event)
     }}
     onPaste={intake.onPaste}>
     <div className="notes-group-head">
@@ -160,9 +186,10 @@ function NoteGroup(props: {
       </span>
     </div>
     {props.items.length === 0 ? <p className="hint notes-group-empty">{props.all.length ? '没有符合筛选条件的便签 —— 右上角「状态」里至少勾一个状态' : '暂无便签，可新建或将文件拖入此区域'}</p> :
-      <NoteList notes={props.items} freshId={props.freshId} onSave={props.save} onExecute={props.execute}
+      <NoteList notes={props.items} workDir={props.dir} freshId={props.freshId} onSave={props.save} onExecute={props.execute}
         checkedIds={props.checkedIds} onToggleSelection={props.onToggleSelection}
-        onRemove={(id) => void window.clichilds.notesRemove(id).catch((error: unknown) => toast(ipcErrorText(error)))} />}
+        onMoveToWorkDir={props.onMoveNote}
+        onRemove={(id) => void window.clichilds.notesRemove(id).then(() => toastOk('已删除便签')).catch((error: unknown) => toastFail(ipcErrorText(error)))} />}
   </section>
 }
 
@@ -200,15 +227,45 @@ export default function NotesPage({
         (!q || `${note.title} ${note.content}`.toLowerCase().includes(q)))) }
     })
   }, [cfg?.workDirs, notes, query, showDone, freshId, filters, dirOrder])
+  /** 顶部按「分组」切换：全部 / 各分组 / 未分组；存的是分组 id，分组被删后自动落回全部 */
+  const noteGroups = cfg?.workDirGroups ?? []
+  const [activeGroupKey, setActiveGroupKey] = useState<string | null>(readNotesActiveDir)
+  const groupOfDir = useMemo(() => {
+    const map = new Map<string, string>()
+    for (const group of noteGroups) for (const dir of group.dirs) map.set(dirKey(dir), group.id)
+    return map
+  }, [noteGroups])
+  const groupKey = activeGroupKey !== null && (
+    activeGroupKey === 'ungrouped'
+      ? groups.some((group) => !groupOfDir.has(dirKey(group.dir)))
+      : noteGroups.some((group) => group.id === activeGroupKey)
+  )
+    ? activeGroupKey
+    : null
+  const membersOf = (dirs: string[]): typeof groups =>
+    groups.filter((group) => dirs.some((dir) => sameDir(dir, group.dir)))
+  const visibleGroups = useMemo(() => {
+    if (groupKey === null) return groups
+    if (groupKey === 'ungrouped') return groups.filter((group) => !groupOfDir.has(dirKey(group.dir)))
+    const group = noteGroups.find((item) => item.id === groupKey)
+    return group ? membersOf(group.dirs) : groups
+  }, [groupKey, groups, groupOfDir, noteGroups])
+  const chooseGroup = (key: string | null): void => {
+    setActiveGroupKey(key)
+    rememberNotesActiveDir(key)
+  }
   const workDirs = groups.map((group) => group.dir).filter((dir) => !sameDir(dir, DEFAULT_NOTES_DIR))
-  // 备注类便签是产出的附属说明，不参与「发送 CLI」批量执行
+  // 备注类便签是产出的附属说明，不参与「发送 CLI」批量执行；
+  // 只统计当前分组可见的便签，切换目录后不会把隐藏分组的勾选带进执行列表
   const visibleExecutableNotes = useMemo(
-    () => groups.flatMap((group) => group.items.filter((note) => note.kind !== 'remark')),
-    [groups]
+    () => visibleGroups.flatMap((group) => group.items.filter((note) => note.kind !== 'remark')),
+    [visibleGroups]
   )
   const visibleExecutableIds = useMemo(() => new Set(visibleExecutableNotes.map((note) => note.id)), [visibleExecutableNotes])
   const checkedIds = useMemo(() => new Set([...selected].filter((id) => visibleExecutableIds.has(id))), [selected, visibleExecutableIds])
-  const firstExecuteNote = visibleExecutableNotes.find((note) => note.id === execute?.[0])
+  // 执行便签的默认目录按 id 从全量便签反查：这条便签即使被状态筛选隐藏，
+  // 也要用它的归属目录，而不是回落到配置里上次的启动目录
+  const firstExecuteNote = notes.find((note) => note.id === execute?.[0])
 
   // 视图变化立即收窄有效选择，并移除旧 ID，避免取消筛选后隐式恢复勾选。
   useEffect(() => {
@@ -268,6 +325,63 @@ export default function NotesPage({
     if (note.kind === 'remark') return
     setExecute([note.id])
   }
+  /** 便签拖到其它目录：状态、执行关联与创建时间由主进程原样保留 */
+  const moveNote = (id: string, workDir: string, beforeId?: string): void => {
+    void window.clichilds.notesMove({ id, workDir, beforeId })
+      .catch((error: unknown) => toastFail(ipcErrorText(error)))
+  }
+  /**
+   * 拖动便签时的边缘自动滚动。列表自身就是滚动容器（.notes-page），window 滚动不生效；
+   * 便签行与分组都会阻止 dragover 冒泡，所以用捕获阶段监听 window，按指针到容器上下边缘的距离
+   * 算速度，再用 requestAnimationFrame 持续滚。组内滚动一旦开始，即使指针暂时停住也能继续。
+   */
+  const pageRef = useRef<HTMLDivElement>(null)
+  useEffect(() => {
+    const speed = { value: 0 }
+    let raf = 0
+    const stop = (): void => {
+      speed.value = 0
+      if (raf) cancelAnimationFrame(raf)
+      raf = 0
+    }
+    const step = (): void => {
+      const el = pageRef.current
+      if (!el || !speed.value) {
+        raf = 0
+        return
+      }
+      el.scrollTop += speed.value
+      raf = requestAnimationFrame(step)
+    }
+    const onDragOver = (event: DragEvent): void => {
+      const el = pageRef.current
+      if (!el || !event.dataTransfer?.types.includes(NOTE_DRAG_TYPE)) {
+        stop()
+        return
+      }
+      const rect = el.getBoundingClientRect()
+      const edge = Math.min(110, rect.height * 0.3)
+      let next = 0
+      if (event.clientY < rect.top + edge) {
+        next = -Math.ceil((rect.top + edge - event.clientY) / 5)
+      } else if (event.clientY > rect.bottom - edge) {
+        next = Math.ceil((event.clientY - (rect.bottom - edge)) / 5)
+      }
+      speed.value = Math.max(-24, Math.min(24, next))
+      if (speed.value && !raf) raf = requestAnimationFrame(step)
+      else if (!speed.value) stop()
+    }
+    const onEnd = (): void => stop()
+    window.addEventListener('dragover', onDragOver, true)
+    window.addEventListener('dragend', onEnd, true)
+    window.addEventListener('drop', onEnd, true)
+    return () => {
+      window.removeEventListener('dragover', onDragOver, true)
+      window.removeEventListener('dragend', onEnd, true)
+      window.removeEventListener('drop', onEnd, true)
+      stop()
+    }
+  }, [])
   /** 拖动分组：把 from 挪到 to 所在的位次，整页的目录顺序一起落 localStorage */
   const moveDir = (from: string, to: string): void => {
     if (sameDir(from, to)) return
@@ -295,22 +409,22 @@ export default function NotesPage({
   }
   const create = (workDir = DEFAULT_NOTES_DIR): void => {
     void window.clichilds.notesAdd({ workDir, kind: 'text', content: '' })
-      .then((note) => setFreshId(note.id)).catch((error: unknown) => toast(ipcErrorText(error)))
+      .then((note) => setFreshId(note.id)).catch((error: unknown) => toastFail(ipcErrorText(error)))
   }
   const copy = (items: Note[]): void => {
     if (!items.length) { toast('没有可复制的便签'); return }
     void navigator.clipboard.writeText(buildNotesCopyText(items))
-      .then(() => toast(`已复制 ${items.length} 条便签`)).catch(() => toast('复制失败'))
+      .then(() => toastOk(`已复制 ${items.length} 条便签`)).catch(() => toastFail('复制失败'))
   }
   const clear = (items: Note[], workDir?: string): void => {
     if (!items.length) { toast('没有可清除的便签'); return }
     setPending({ workDir, count: items.length, label: workDir ? dirBase(workDir) : '全部工作目录' })
   }
 
-  return <AppShell view="notes" onNav={onNav} title="便签" desc="记录与管理任务便签；支持按工作目录分组与一键发送 CLI 执行"
+  return <AppShell view="notes" onNav={onNav} title="便签" desc="记录与管理任务便签；支持按工作目录分组、拖动便签跨目录归类与一键发送 CLI 执行"
     titleAction={
       <button type="button" className="shell-title-action" title="打开便签窗口" aria-label="打开便签窗口"
-        onClick={() => { void window.clichilds.openNoteWindow().catch((error: unknown) => toast(ipcErrorText(error))) }}>
+        onClick={() => { void window.clichilds.openNoteWindow().catch((error: unknown) => toastFail(ipcErrorText(error))) }}>
         <svg width="16" height="16" viewBox="0 0 16 16" fill="none" stroke="currentColor" strokeWidth="1.1"
           strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">
           <path d="M3 2h7l3 3v8a1 1 0 0 1-1 1H3a1 1 0 0 1-1-1V3a1 1 0 0 1 1-1z" />
@@ -320,7 +434,50 @@ export default function NotesPage({
       </button>
     }
     chips={<Chips items={[{ text: `便签 ${notes.length}`, ok: notes.length > 0 }, { text: `目录 ${groups.length}`, ok: groups.length > 0 }]} />}>
-    <div className="notes-page">
+    <div className="notes-page" ref={pageRef}>
+      <div className="dir-group-tabs notes-dir-tabs" role="tablist" aria-label="按分组切换便签">
+        <button
+          type="button"
+          role="tab"
+          aria-selected={groupKey === null}
+          className={`dir-group-tab${groupKey === null ? ' on' : ''}`}
+          onClick={() => chooseGroup(null)}
+        >
+          全部<span className="dir-group-count">{notes.length}</span>
+        </button>
+        {noteGroups.map((group) => {
+          const members = membersOf(group.dirs)
+          return (
+            <button
+              key={group.id}
+              type="button"
+              role="tab"
+              title={members.map((item) => item.dir).join('、') || '该分组还没有工作目录'}
+              aria-selected={groupKey === group.id}
+              className={`dir-group-tab${groupKey === group.id ? ' on' : ''}`}
+              onClick={() => chooseGroup(group.id)}
+            >
+              {group.name}<span className="dir-group-count">{members.reduce((sum, item) => sum + item.all.length, 0)}</span>
+            </button>
+          )
+        })}
+        {(() => {
+          const ungrouped = groups.filter((group) => !groupOfDir.has(dirKey(group.dir)))
+          if (ungrouped.length === 0) return null
+          return (
+            <button
+              type="button"
+              role="tab"
+              title={ungrouped.map((item) => item.dir).join('、')}
+              aria-selected={groupKey === 'ungrouped'}
+              className={`dir-group-tab${groupKey === 'ungrouped' ? ' on' : ''}`}
+              onClick={() => chooseGroup('ungrouped')}
+            >
+              未分组<span className="dir-group-count">{ungrouped.reduce((sum, item) => sum + item.all.length, 0)}</span>
+            </button>
+          )
+        })()}
+      </div>
       <div className="notes-toolbar">
         <input className="note-input notes-search" value={query} placeholder="搜索标题或内容" onChange={(event) => setQuery(event.target.value)} />
         <button type="button" disabled={checkedIds.size === 0} onClick={() => setSelected(new Set())}>取消选择</button>
@@ -329,22 +486,21 @@ export default function NotesPage({
       </div>
       {pending && <ConfirmDialog title="清除便签" confirmText="确认清除" onCancel={() => setPending(null)} onConfirm={() => {
         void window.clichilds.notesClear(pending.workDir ? { workDir: pending.workDir } : undefined).then(() => {
-          setPending(null); toast('已清除便签，原内容已备份')
-        }).catch((error: unknown) => toast(ipcErrorText(error)))
+          setPending(null); toastOk('已清除便签，原内容已备份')
+        }).catch((error: unknown) => toastFail(ipcErrorText(error)))
       }}>将清除 {pending.label} 下全部 {pending.count} 条便签（包含隐藏项），原内容备份为 notes.json.bak。</ConfirmDialog>}
-      {groups.map((group) =>
+      {visibleGroups.map((group) =>
         <NoteGroup key={group.dir} {...group} freshId={freshId} create={() => create(group.dir)}
           checkedIds={checkedIds} onToggleSelection={toggleSelection}
           filter={group.filter} onToggleStatus={(status) => toggleStatus(group.dir, status)}
-          onMoveDir={moveDir}
+          onMoveDir={moveDir} onMoveNote={moveNote}
           copy={() => copy(group.all)} clear={() => clear(group.all, group.dir)} save={save} execute={executeNote}
           executeGroup={() => executeGroup(group.items)} />)}
     </div>
     {execute && cfg && <NewTabModal title="执行便签" submitLabel="启动" workDirs={workDirs}
       hint="将所选便签合并为一条任务，在选定工作目录运行；便签保留原归属"
       profiles={cfg.cliConfigs} clis={clis}
-      defaultWorkDir={firstExecuteNote && !sameDir(firstExecuteNote.workDir, DEFAULT_NOTES_DIR) ? firstExecuteNote.workDir :
-        workDirs.find((dir) => sameDir(dir, cfg.launch.workDir)) ?? workDirs[0] ?? ''}
+      defaultWorkDir={firstExecuteNote && !sameDir(firstExecuteNote.workDir, DEFAULT_NOTES_DIR) ? firstExecuteNote.workDir : ''}
       defaultProfileId={firstExecuteNote?.execution?.profileId ?? cfg.launch.mainCliId}
       notes={visibleExecutableNotes} allowNotes allowCrossDirNotes initialNoteIds={execute}
       allowOrchestration
@@ -359,7 +515,7 @@ export default function NotesPage({
         })
         setSelected(new Set())
         setExecute(null)
-        toast('CLI 已启动')
+        toastOk('CLI 已启动')
         onOpenSession?.({ sessionId, workDir, cli: targetCli, profileId })
       }} />}
   </AppShell>

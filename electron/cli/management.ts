@@ -66,7 +66,9 @@ function installSpec(cli: CliId, target: string): string {
  * 两条路都没有的就别在这张白名单里挂名 —— 点了按钮才报错，远不如一开始就不给按钮。
  */
 function supportedCli(cli: CliId): boolean {
-  return Boolean(packages[cli] || installers[cli])
+  // 必须查自有属性：'__proto__' / 'constructor' 这类原型链键在普通对象上取得到值，
+  // 不拦住的话会被当成合法 CLI 送进后续检测与安装流程
+  return Object.hasOwn(packages, cli) || Object.hasOwn(installers, cli)
 }
 
 /** 跑一条白名单里的命令；失败信息要说清「现有终端没被关掉」 */

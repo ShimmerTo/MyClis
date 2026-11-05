@@ -1,7 +1,7 @@
 import { useCallback, useEffect, useRef, useState } from 'react'
 import type { ExplorerFileContent, ExplorerItem } from '@shared/types'
 import type { ExplorerOpenEvent, TreeNodeData } from './types'
-import { toast } from '../ToastHost'
+import { toastFail } from '../ToastHost'
 
 type ExplorerListener = (event: ExplorerOpenEvent) => void
 const listeners = new Set<ExplorerListener>()
@@ -15,12 +15,13 @@ export function onExplorerOpen(fn: ExplorerListener): () => void {
 }
 
 /**
- * 全局发起打开资源管理器并定位文件的请求
+ * 全局发起打开资源管理器并定位文件的请求。
+ * alternates 是同一处文案被终端折行后可能拼成的其它写法：定位时按顺序试，谁命中用谁。
  */
-export function requestExplorerOpen(workDir: string, target?: string): void {
+export function requestExplorerOpen(workDir: string, target?: string, alternates?: string[]): void {
   for (const fn of listeners) {
     try {
-      fn({ workDir, target })
+      fn({ workDir, target, alternates })
     } catch {
       // 容错
     }
@@ -96,8 +97,14 @@ export function useExplorer(workDir: string) {
   /** 定位令牌：seq 每次定位递增，树行据此判断是定位居中还是手动点击 */
   const [reveal, setReveal] = useState<{ path: string; seq: number }>({ path: '', seq: 0 })
 
-  const activeWorkDirRef = useRef(workDir)
-  activeWorkDirRef.current = workDir
+  /**
+   * 抽屉当前展示的根目录。默认跟工作台的主工作目录，
+   * 点到别的终端（如编排/团队子终端）里的路径时会跟到那个终端自己的目录，
+   * 否则树是 A 目录、文件却在 B 目录，选中项与树永远对不上。
+   */
+  const [rootDir, setRootDir] = useState(workDir)
+  const rootDirRef = useRef(workDir)
+  rootDirRef.current = rootDir
 
   const treeDataRef = useRef<TreeNodeData[]>([])
   treeDataRef.current = treeData
@@ -117,6 +124,7 @@ export function useExplorer(workDir: string) {
   }, [])
 
   useEffect(() => {
+    setRootDir(workDir)
     if (workDir) {
       void loadRoot(workDir)
       setSelectedPath(null)
@@ -127,9 +135,9 @@ export function useExplorer(workDir: string) {
     }
   }, [workDir, loadRoot])
 
-  // 2. 加载选中的文件内容
-  const selectFile = useCallback(async (relPath: string) => {
-    const currentDir = activeWorkDirRef.current
+  // 2. 加载选中的文件内容（dirOverride 用于定位别的终端目录下的文件）
+  const selectFile = useCallback(async (relPath: string, dirOverride?: string) => {
+    const currentDir = dirOverride || rootDirRef.current
     if (!currentDir || !relPath) return
     setSelectedPath(relPath)
     setIsLoadingContent(true)
@@ -145,7 +153,7 @@ export function useExplorer(workDir: string) {
 
   // 3. 展开/折叠目录节点
   const toggleExpand = useCallback(async (dirRelPath: string, forceExpand?: boolean) => {
-    const currentDir = activeWorkDirRef.current
+    const currentDir = rootDirRef.current
     if (!currentDir) return
 
     setExpandedDirs((prev) => {
@@ -187,91 +195,135 @@ export function useExplorer(workDir: string) {
   }, [])
 
   // 4. 智能定位文件并在树中自动展开各级父目录
-  const locateAndSelect = useCallback(async (target: string) => {
-    const currentDir = activeWorkDirRef.current
-    if (!currentDir || !target) return
-
-    const cleanTarget = target.trim().replace(/^@+/, '')
-    // 优先激活打开资源管理器抽屉
-    setOpen(true)
-
-    try {
-      const locateResult = await window.clichilds.fsLocateFile({ workDir: currentDir, target: cleanTarget })
-      if (!locateResult.found || !locateResult.relativePath) {
-        toast(`在当前项目中未找到匹配的文件: ${cleanTarget}`)
+  const locateAndSelect = useCallback(
+    async (target: string, dirOverride?: string, alternates?: string[]): Promise<void> => {
+      const dir = (dirOverride || rootDirRef.current || '').trim()
+      const cleanTarget = target.trim().replace(/^@+/, '')
+      if (!cleanTarget) return
+      // 抽屉已打开却什么都不发生最难排查：缺工作目录时明确告诉用户，不再静默返回
+      if (!dir) {
+        toastFail(`缺少工作目录，无法定位文件: ${cleanTarget}`)
         return
       }
 
-      const relPath = locateResult.relativePath
+      // 终端硬折行会把路径切两截：调用方给的 alternates 是拼回去的写法，按顺序交给主进程验证
+      const tries = [cleanTarget, ...(alternates ?? []).map((t) => t.trim().replace(/^@+/, ''))]
+        .filter((t) => Boolean(t))
+        .filter((t, i, arr) => arr.indexOf(t) === i)
+        .slice(0, 6)
 
-      // 解析各级祖先目录路径
-      const parts = relPath.split('/')
-      const ancestors: string[] = []
-      let acc = ''
-      for (let i = 0; i < parts.length - 1; i++) {
-        acc = acc ? `${acc}/${parts[i]}` : parts[i]
-        ancestors.push(acc)
+      // 优先激活打开资源管理器抽屉
+      setOpen(true)
+
+      // 点的是别的终端目录下的文件：整棵树跟过去，否则树与选中项永远对不上
+      let tree = treeDataRef.current
+      if (dir !== rootDirRef.current) {
+        setRootDir(dir)
+        setExpandedDirs(new Set())
+        setReveal((prev) => ({ path: '', seq: prev.seq }))
+        // 新根目录的树由下面的展开流程一次性建好，不再单独 loadRoot：
+        // 两个异步写同一份 treeData 会互相覆盖，展开状态可能被冲掉
+        tree = []
       }
 
-      // 确保从根到末级祖先目录在树中逐层加载
-      let tree = treeDataRef.current
-      if (tree.length === 0) {
+      let relPath = ''
+      let ambiguous: string[] = []
+      for (const candidate of tries) {
         try {
-          const rootItems = await window.clichilds.fsListDir({ workDir: currentDir })
-          tree = itemsToNodes(rootItems, 0)
+          const result = await window.clichilds.fsLocateFile({ workDir: dir, target: candidate })
+          if (result.found && result.relativePath) {
+            relPath = result.relativePath
+            break
+          }
+          if (result.candidates && result.candidates.length > ambiguous.length) {
+            ambiguous = result.candidates
+          }
         } catch {
-          tree = []
+          // 单个候选失败不能判整体失败：折行拼法本来就是逐个试出来的
         }
       }
 
-      for (let i = 0; i < ancestors.length; i++) {
-        const anc = ancestors[i]
-        const findNode = (nodes: TreeNodeData[]): TreeNodeData | null => {
-          for (const n of nodes) {
-            if (n.item.path === anc) return n
-            if (n.children && n.children.length > 0) {
-              const hit = findNode(n.children)
-              if (hit) return hit
+      if (!relPath) {
+        if (ambiguous.length > 0) {
+          const shown = ambiguous.slice(0, 3).join('、')
+          const more = ambiguous.length > 3 ? ` 等 ${ambiguous.length} 个` : ''
+          toastFail(`有多个同名文件，无法确定打开哪一个：${shown}${more}`)
+        } else {
+          toastFail(`在当前项目中未找到匹配的文件: ${cleanTarget}`)
+        }
+        return
+      }
+
+      try {
+        // 解析各级祖先目录路径
+        const parts = relPath.split('/')
+        const ancestors: string[] = []
+        let acc = ''
+        for (let i = 0; i < parts.length - 1; i++) {
+          acc = acc ? `${acc}/${parts[i]}` : parts[i]
+          ancestors.push(acc)
+        }
+
+        // 确保从根到末级祖先目录在树中逐层加载
+        if (tree.length === 0) {
+          try {
+            const rootItems = await window.clichilds.fsListDir({ workDir: dir })
+            tree = itemsToNodes(rootItems, 0)
+          } catch {
+            tree = []
+          }
+        }
+
+        for (let i = 0; i < ancestors.length; i++) {
+          const anc = ancestors[i]
+          const findNode = (nodes: TreeNodeData[]): TreeNodeData | null => {
+            for (const n of nodes) {
+              if (n.item.path === anc) return n
+              if (n.children && n.children.length > 0) {
+                const hit = findNode(n.children)
+                if (hit) return hit
+              }
+            }
+            return null
+          }
+          const node = findNode(tree)
+          if (node && node.item.isDirectory && !node.isLoaded) {
+            try {
+              const subItems = await window.clichilds.fsListDir({ workDir: dir, dirPath: anc })
+              const subNodes = itemsToNodes(subItems, node.depth + 1)
+              tree = updateTreeNodeChildren(tree, anc, subNodes)
+            } catch {
+              // 容错降级
             }
           }
-          return null
         }
-        const node = findNode(tree)
-        if (node && node.item.isDirectory && !node.isLoaded) {
-          try {
-            const subItems = await window.clichilds.fsListDir({ workDir: currentDir, dirPath: anc })
-            const subNodes = itemsToNodes(subItems, node.depth + 1)
-            tree = updateTreeNodeChildren(tree, anc, subNodes)
-          } catch {
-            // 容错降级
+
+        setTreeData(tree)
+        setExpandedDirs((prev) => {
+          const next = new Set(prev)
+          for (const anc of ancestors) {
+            next.add(anc)
           }
-        }
+          return next
+        })
+
+        // 选中目标文件并加载内容；令牌与选中同批提交，树行渲染后执行居中
+        setSelectedPath(relPath)
+        setReveal((prev) => ({ path: relPath, seq: prev.seq + 1 }))
+        void selectFile(relPath, dir)
+      } catch {
+        toastFail(`定位文件失败: ${cleanTarget}`)
       }
-
-      setTreeData(tree)
-      setExpandedDirs((prev) => {
-        const next = new Set(prev)
-        for (const anc of ancestors) {
-          next.add(anc)
-        }
-        return next
-      })
-
-      // 选中目标文件并加载内容；令牌与选中同批提交，树行渲染后执行居中
-      setSelectedPath(relPath)
-      setReveal((prev) => ({ path: relPath, seq: prev.seq + 1 }))
-      void selectFile(relPath)
-    } catch {
-      toast(`定位文件失败: ${cleanTarget}`)
-    }
-  }, [selectFile])
+    },
+    [selectFile]
+  )
 
   // 5. 监听来自终端点击等外部触发的定位请求
   useEffect(() => {
     const off = onExplorerOpen((event) => {
       setOpen(true)
       if (event.target) {
-        void locateAndSelect(event.target)
+        void locateAndSelect(event.target, event.workDir, event.alternates)
       }
     })
     return off
@@ -294,9 +346,10 @@ export function useExplorer(workDir: string) {
     treeWidth,
     setTreeWidth,
     reveal,
+    rootDir,
     selectFile,
     toggleExpand,
     locateAndSelect,
-    refreshTree: () => loadRoot(workDir)
+    refreshTree: () => loadRoot(rootDirRef.current)
   }
 }

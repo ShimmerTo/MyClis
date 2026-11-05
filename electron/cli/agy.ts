@@ -1,5 +1,6 @@
 import { closeSync, existsSync, openSync, readdirSync, readFileSync, readSync, statSync } from 'fs'
 import { join } from 'path'
+import type { CliDetectedModel } from '../../shared/types'
 import { MODEL_TEST_PROMPT } from './types'
 import type { CliAdapter, DeliveryProfile, SessionHead } from './types'
 import { num, stamp, str, tryParse } from './transcript'
@@ -273,6 +274,42 @@ function readSessionIndex(home: string): Map<string, SessionHead> {
   return out
 }
 
+/**
+ * 解析 `agy models` 的输出：每行是「<id>\t<展示名>」，旧版本用两列空格对齐；
+ * 首行 `Fetching available models...` 是进度提示，跳过。认不出就返回空数组。
+ */
+function parseAgyModels(stdout: string): CliDetectedModel[] {
+  const models: CliDetectedModel[] = []
+  for (const raw of stdout.split(/\r?\n/)) {
+    const trimmed = raw.trim()
+    if (!trimmed) continue
+    if (/Fetching available models/i.test(trimmed)) continue
+
+    let id = trimmed
+    let label = trimmed
+    const tabIdx = trimmed.indexOf('\t')
+    if (tabIdx > 0) {
+      id = trimmed.slice(0, tabIdx).trim()
+      label = trimmed.slice(tabIdx + 1).trim() || id
+    } else {
+      const match = /^(\S+)\s{2,}(.+)$/.exec(trimmed)
+      if (match) {
+        id = match[1].trim()
+        label = match[2].trim()
+      } else {
+        const spaceMatch = /^(\S+)\s+(.+)$/.exec(trimmed)
+        if (spaceMatch) {
+          id = spaceMatch[1].trim()
+          label = spaceMatch[2].trim()
+        }
+      }
+    }
+
+    if (id) models.push({ id, label })
+  }
+  return models
+}
+
 export const agyAdapter: CliAdapter = {
   id: 'agy',
   label: 'Antigravity CLI',
@@ -319,6 +356,8 @@ export const agyAdapter: CliAdapter = {
   hookQuestionTools: ['ask_question'],
   rulesFile: (home) => join(home, '.gemini', 'GEMINI.md'),
   nativeUpdate: { args: ['update'], probe: /^\s+update\s+\S/m },
+  // 官方列模型子命令就是 `agy models`（实测会先打一行 Fetching available models...）
+  modelCatalog: { args: (bin) => [bin, 'models'], parse: parseAgyModels },
   /**
    * -p 是非交互入口，跑完就退，不留会话。
    * 必须带 --dangerously-skip-permissions：实测（1.3.1 / WSL）headless 下 jetski 要调工具
@@ -333,6 +372,15 @@ export const agyAdapter: CliAdapter = {
     '--dangerously-skip-permissions',
     '-p',
     MODEL_TEST_PROMPT
+  ],
+  // 一次性格式优化：headless 下 jetski 必须全权限才能读工具与命令，与能力表的 full-access 一致
+  oneShotArgs: (bin, model, ref) => [
+    bin,
+    ...(model ? ['--model', model] : []),
+    '--dangerously-skip-permissions',
+    '--disable-slash-commands',
+    '-p',
+    `${ref.lead} @${ref.file}`
   ],
   // 直接以 brain 为根目录，配合 shouldDescendDirectory 深度剪枝
   sessionRoot: (home) => join(homeRoot(home), 'brain'),

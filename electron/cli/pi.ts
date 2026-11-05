@@ -1,4 +1,5 @@
 import { join } from 'path'
+import type { CliDetectedModel } from '../../shared/types'
 import { MODEL_TEST_PROMPT } from './types'
 import type { CliAdapter, DeliveryProfile } from './types'
 import { asRecord, contentText, num, scanHead, stamp, str, toolLine } from './transcript'
@@ -30,6 +31,26 @@ const piDelivery: DeliveryProfile = {
   allowSilentFallback: true,
   // 判据跑在去掉空白的文本上，所以词间一律用 \s*
   foldedEcho: /\[\s*paste\s*#\d+/i
+}
+
+/**
+ * 解析 `pi --list-models` 的空格对齐表格：表头是
+ * `provider  model  context  max-out  thinking  images`，数据行列之间是 2 个以上空格或制表符。
+ * 以 model 列为 id（--model 只认这一段），provider/model 当展示名；表头与不足两列的行跳过。
+ */
+function parsePiModels(stdout: string): CliDetectedModel[] {
+  const models: CliDetectedModel[] = []
+  for (const raw of stdout.split(/\r?\n/)) {
+    const trimmed = raw.trim()
+    if (!trimmed) continue
+    const cells = trimmed.split(/\t+|\s{2,}/).map((cell) => cell.trim())
+    if (cells.length < 2) continue
+    const [provider, model] = cells
+    if (!provider || !model) continue
+    if (/^provider$/i.test(provider) && /^model$/i.test(model)) continue
+    models.push({ id: model, label: `${provider}/${model}` })
+  }
+  return models
 }
 
 export const piAdapter: CliAdapter = {
@@ -69,6 +90,19 @@ export const piAdapter: CliAdapter = {
     ...(model ? ['--model', model] : []),
     MODEL_TEST_PROMPT
   ],
+  // 一次性格式优化：@file 交给 CLI 原生内联，lead 必须是独立 argv，不能拼进同一参数
+  oneShotArgs: (bin, model, ref) => [
+    bin,
+    '-p',
+    '--no-session',
+    '--tools',
+    'read,grep,find,ls',
+    ...(model ? ['--model', model] : []),
+    `@${ref.file}`,
+    ref.lead
+  ],
+  // 官方列模型：`pi --list-models` 打一张 provider/model 的空格对齐表格
+  modelCatalog: { args: (bin) => [bin, '--list-models'], parse: parsePiModels },
   sessionScanDepth: 2,
   sessionRoot: (home) => join(home, '.pi', 'agent', 'sessions'),
   // 文件名是 <ISO时间>_<id>.jsonl

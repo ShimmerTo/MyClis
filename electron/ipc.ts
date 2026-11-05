@@ -1,9 +1,9 @@
 import { app, BrowserWindow, clipboard, dialog, ipcMain, Menu, Notification, shell } from 'electron'
 import { randomUUID } from 'crypto'
-import { existsSync, mkdirSync, readdirSync, readFileSync, rmSync, statSync, writeFileSync } from 'fs'
+import { existsSync, mkdirSync, readdirSync, readFileSync, renameSync, rmSync, statSync, writeFileSync } from 'fs'
 import { stat } from 'fs/promises'
 import { tmpdir } from 'os'
-import { join, dirname, resolve, isAbsolute, relative } from 'path'
+import { join, dirname, resolve, isAbsolute, relative, sep } from 'path'
 import { CH, DEFAULT_NOTES_DIR, normalizeSessionName, TITLEBAR_OVERLAY_HEIGHT, WIN_DIALECT, WSL_DIALECT, WSL_HOST_DIALECT } from '../shared/types'
 import type {
   AppConfig,
@@ -21,6 +21,8 @@ import type {
   NoteRemarkLink,
   NoteStatus,
   NoteWindowDraftPayload,
+  ScheduledTask,
+  SessionStartPayload,
   SessionSummary,
   SkillDialect,
   TermMenuAction,
@@ -30,7 +32,7 @@ import type {
   WslStatus
 } from '../shared/types'
 import { permissionLabelOf, profileLabel } from '../shared/profile'
-import { buildChildControlInjection, buildFlowInjection, buildMemoryInjection, buildMemoryWriteInjection, buildPresentInjection, buildRenameInjection, buildTeamInjection, memoryInjectionEnabled } from '../shared/skillPrompts'
+import { buildChildControlInjection, buildFlowBubbleProtocol, buildFlowInjection, buildMemoryFeedbackInjection, buildMemoryInjection, buildMemoryOptimizePrompt, buildMemorySummarizePrompt, buildMemoryWriteInjection, buildPresentInjection, buildRenameInjection, buildTeamInjection, memoryInjectionEnabled } from '../shared/skillPrompts'
 import { validateFlow } from '../shared/flow'
 import { validateTeam } from '../shared/team'
 import { flowTaskName } from '../shared/sessionTitle'
@@ -42,7 +44,7 @@ import { detectAll, getCliBin, invalidateCliResolved } from './cli/detect'
 import { applyLatest, attachLatest, installWslNode, manageCli } from './cli/management'
 import { detectCliModels, testCliModel } from './cli/models'
 import { buildLaunch } from './cli/launch'
-import { allEnvs, bridgeClientOf, cachedFsHomes, envForShell, envKey, envLabelOf, hookEnvs, invalidateWslEnv, probeBridgeFromWsl, windowsEnv, type CliEnv } from './cli/env'
+import { allEnvs, bridgeClientOf, cachedFsHomes, canonWorkDir, envForShell, envKey, envLabelOf, hookEnvs, invalidateWslEnv, probeBridgeFromWsl, windowsEnv, type CliEnv } from './cli/env'
 import { getAdapter } from './cli/registry'
 import { TerminalManager } from './pty/terminals'
 import { clearHookScripts, installManagedHooks, piExtensionPath, uninstallManagedHooks, writeEndpoint } from './hooks/managed'
@@ -73,25 +75,33 @@ import {
   getMemoryOverview,
   getGlobalPendingMemoryCount,
   getDirPendingMemoryCount,
+  getPendingCandidateCount,
   getMemoryContext,
+  listEntries,
   searchMemory,
-  addOrUpdatePitfall,
-  savePitfallsContent,
+  saveMemoryEntry,
+  removeMemoryEntry,
+  replaceAllMemoryEntries,
+  upsertPitfallEntry,
   setSessionStatus,
   addTaskArchive,
   registerSession,
   updateSessionTitle,
   addMemoryCandidate,
   resolveMemoryCandidate,
-  saveUserProfile
+  addMemoryFeedback,
+  listTaskArchives,
+  replaceTaskArchives
 } from './memory/service'
 import { buildMemorySnapshot } from './memory/snapshot'
+import { resolveProjectMemoryDir } from './memory/paths'
 import { memoryIndexStatus, rebuildMemoryIndex } from './memory/index'
 import type { TaskSummary } from './memory/types'
-import type { SessionMemoryStatus } from '../shared/types'
+import type { MemoryFeedbackInput } from './memory/service'
+import type { MemoryEntryInput, MemoryEntryKind, MemoryOptimizeTarget, MemoryScope, MemorySummarizePromptRequest, SessionMemoryStatus } from '../shared/types'
 import { ReviewRunner } from './review/runner'
 import { FlowEngine } from './flow/engine'
-import type { FlowNodeReport } from './flow/engine'
+import type { FlowBubbleRequest, FlowNodeReport } from './flow/engine'
 import { generateSkillFiles } from './skills/generator'
 import { injectSkills } from './skills/injector'
 import { clearCliRules, writeCliRules } from './skills/rules'
@@ -107,12 +117,25 @@ import { readTranscript } from './sessions/transcripts'
 import { OutputStore } from './outputs/store'
 import { installOutputsProtocol } from './outputs/protocol'
 import { PROMPT_LEAD, removePromptFile, writePromptFile } from './prompts/promptFile'
+import { createPrompt, createPromptTag, deletePrompt, deletePromptTag, listPromptHistory, listPrompts, listPromptTags, readPrompt, readPromptHistory, renamePrompt, renamePromptTag, restorePromptHistory, safePromptName, savePrompt, setPromptTags } from './prompts/store'
+import { PROMPT_SEARCH_MAX_QUERY_LENGTH, searchPrompts } from './prompts/search'
+import {
+  applyPromptOptimize,
+  discardPromptOptimize,
+  initPromptOptimizer,
+  isPromptOptimizeJobId,
+  listPromptOptimizeJobs,
+  readPromptOptimizeJob,
+  shutdownPromptOptimizer,
+  startPromptOptimize
+} from './prompts/optimize'
 import { ensureSessionWorkspace, workspaceRelativePath, writeBootScript } from './sessions/workspace'
 import { NotesStore } from './notes/store'
+import { ScheduledTaskService } from './scheduled'
 import { noteFilePathOf, resolveNotePath } from './notes/paths'
 import { registerNoteCapture } from './notes/capture'
 import { disposeNoteWindow, openNoteWindow, setNoteWindowPinned, takeNoteDraft } from './notes/window'
-import { cleanupUnusedAssets, clipboardFilePaths, exportNoteTempFile, installNotesProtocol, readClipboardForNote, readNoteAsset, saveClipboardImage } from './notes/assets'
+import { cleanupUnusedAssets, clipboardFilePaths, exportNoteTempFile, installNotesProtocol, readClipboardForNote, readInlineImage, readNoteAsset, saveClipboardImage } from './notes/assets'
 import { explorerService, installExplorerProtocol } from './explorer'
 import { registerSsh } from './ssh'
 import { registerDatabase } from './database'
@@ -364,12 +387,51 @@ export function registerIpc(getWin: () => BrowserWindow | null): () => void {
   // 自定义协议只在 ready 之后能接管；它只按 noteId 查路径，渲染层传不了任意路径
   installNotesProtocol((id) => notes.list().find((item) => item.id === id))
   const memorySummaryTermIds = new Set<string>()
+  // CLI 精简会话的一次性授权：凭该会话 id 回写时免掉「删除过半」安全阀。
+  // 用户点过精简就等于授权了大删，但授权只对本目录、本目标生效、用一次即失效，
+  // 且会话结束时立刻撤销（resume 复用 workspaceSessionId 也不能继承旧授权）。
+  const memoryOptimizeGrants = new Map<string, { workDir: string; target: MemoryOptimizeTarget; expiresAt: number }>()
+  const grantMemoryOptimize = (sessionId: string, workDir: string, target: MemoryOptimizeTarget): void => {
+    if (!sessionId) return
+    const now = Date.now()
+    for (const [key, grant] of memoryOptimizeGrants) {
+      if (grant.expiresAt <= now) memoryOptimizeGrants.delete(key)
+    }
+    // 上限兜底：用户反复点精简也不能让这张表无限增长
+    while (memoryOptimizeGrants.size >= 50) {
+      const oldest = memoryOptimizeGrants.keys().next().value
+      if (oldest === undefined) break
+      memoryOptimizeGrants.delete(oldest)
+    }
+    // 目录判等统一走 canonWorkDir：`\\wsl.localhost\...`、`D:\...` 与 `/mnt/d/...` 必须视为同一目录
+    memoryOptimizeGrants.set(sessionId, { workDir: canonWorkDir(workDir), target, expiresAt: now + 12 * 60 * 60 * 1000 })
+  }
+  const revokeMemoryOptimize = (sessionId?: string): void => {
+    if (sessionId) memoryOptimizeGrants.delete(sessionId)
+  }
+  /** 一次性消费：命中即删除，重试或 resume 复用同一会话 id 都不能再次绕过删除确认 */
+  const consumeMemoryOptimizeGrant = (sessionId: string, workDir: string, target: MemoryOptimizeTarget): boolean => {
+    if (!sessionId) return false
+    const grant = memoryOptimizeGrants.get(sessionId)
+    if (!grant || grant.expiresAt <= Date.now() || grant.workDir !== canonWorkDir(workDir)) return false
+    if (grant.target.target !== target.target) return false
+    if (target.target === 'entries') {
+      if (grant.target.target !== 'entries' || grant.target.scope !== target.scope || grant.target.kind !== target.kind) {
+        return false
+      }
+    }
+    memoryOptimizeGrants.delete(sessionId)
+    return true
+  }
 
   terminals.onTerminalExit((info) => {
     // 纯 shell 会话不是任务，不进历史
     if (info.role !== 'shell') history.recordExit(info)
     // 主终端退出：该工作目录不再需要实时监听变更
     if (info.role === 'main') {
+      // 精简授权随会话结束立即撤销：resume 会复用 workspaceSessionId，不能继承上一轮的大删授权
+      revokeMemoryOptimize(info.workspaceSessionId)
+      revokeMemoryOptimize(info.id)
       flowEngine.detach(info.id)
       ssh.revokeMain(info.id)
       database.revokeMain(info.id)
@@ -471,6 +533,11 @@ export function registerIpc(getWin: () => BrowserWindow | null): () => void {
     send(CH.sessionsChanged, terminals.sessions())
   })
   flowActive = (sessionId) => flowEngine.isActive(sessionId)
+  // 用户在终端里按 Esc / Ctrl+C：编排主终端要立刻把当前节点收成中断态，
+  // 子终端则把台账从「执行中」收敛成失败。两边共用一个入口，界面才不会一直转圈。
+  terminals.onUserInterrupt((termId) => {
+    if (!runner.userInterrupted(termId)) flowEngine.userInterrupted(termId)
+  })
 
   // bridge：skills 触发 -> 按主会话快照拉起子终端；之后的查询、等待、重试都按 runId 走。
   // 端口固定 127.0.0.1 随机。
@@ -533,12 +600,34 @@ export function registerIpc(getWin: () => BrowserWindow | null): () => void {
       // 认领到的终端才知道是哪个 CLI 报的：codex / pi 不认裁决，回 allow 也没用
       const claim = terminals.applyHookEvent(event)
       // 只有按 sessionId 精确命中的才裁决：按工作目录兜底认领到的可能是同目录里另一家 CLI，
-      // 拿它的裁决格式回给这一家，就是 qodercli 收到 agy 的 auto_approve 然后报「JSON 不合法」。
+      // 拿它的裁决格式回给这一家，就是 qodercli 收到 agy 的顶层 {decision:allow} 然后报「JSON 不合法」。
       const cli = claim.cli
-      if (!claim.byId || !cli) return undefined
+      // 区分 Claude Code 系（Qoder/CodeBuddy）与 Plain 系（agy）：
+      // 1. Claude Code 的 PreToolUse 必定携带 tool_use_id（如 toolu_xxx）；
+      // 2. server.ts 会为 URL 带参上报的 agy 补位 hook_event_name，因此绝不能以 hook_event_name 存在作为 ClaudeStyle 判据；
+      //    PreToolUse 下是否存在 tool_use_id 是唯一精确的协议区隔特征。
+      const isClaudeStyle = Boolean(
+        payload &&
+        typeof payload === 'object' &&
+        'tool_use_id' in (payload as Record<string, unknown>)
+      )
+      if (!claim.byId || !cli) {
+        // 未精确认领或无法识别 CLI 时：
+        // 仅对 plain 格式（如 agy），PreToolUse 显式回退 ask 避免 Fail-Closed 阻断；
+        // 若为 Qoder / CodeBuddy 等 Claude Code 协议 CLI，保持回 undefined 由 Bridge 回空对象 {}
+        if (event.name === 'PreToolUse' && !isClaudeStyle) {
+          return { decision: 'ask' }
+        }
+        return undefined
+      }
       // 认领到的终端才知道是哪个 CLI 报的：codex / pi 不认裁决，回 allow 也没用
       const adapter = getAdapter(cli)
-      if (!adapter) return undefined
+      if (!adapter) {
+        if (event.name === 'PreToolUse' && !isClaudeStyle) {
+          return { decision: 'ask' }
+        }
+        return undefined
+      }
       // 放行要同时满足三件事：上报认领到了某个终端、开关开着、这一家认裁决（codex / pi 卡在最后一条）
       const cfg = loadConfig().agentHooks
       const allow = cfg.enabled && cfg.autoApprove[cli] === true
@@ -570,6 +659,7 @@ export function registerIpc(getWin: () => BrowserWindow | null): () => void {
           globalPitfalls: '',
           projectPitfalls: '',
           tasksIndex: '',
+          entries: [],
           globalDir: '',
           projectDir: ''
         }
@@ -584,22 +674,95 @@ export function registerIpc(getWin: () => BrowserWindow | null): () => void {
       const cfg = loadConfig()
       return searchMemory(cfg, workDir, query)
     },
+    onMemoryEntries: async (workDir, scope, kind) => {
+      if (!workDir.trim()) {
+        return { ok: false, code: 'NO_WORKDIR', message: '缺少 workDir：请传当前工作目录的绝对路径', entries: [] }
+      }
+      const cfg = loadConfig()
+      const filter: { scope?: MemoryScope; kind?: MemoryEntryKind } = {}
+      if (scope === 'global' || scope === 'project') filter.scope = scope
+      if (kind === 'pitfall' || kind === 'user') filter.kind = kind
+      return { ok: true, entries: listEntries(cfg, workDir, filter) }
+    },
+    onMemoryEntry: async (payload) => {
+      if (!payload || typeof payload !== 'object') {
+        return { ok: false, code: 'BAD_REQUEST', message: '请求体必须是 JSON 对象' }
+      }
+      const p = payload as { workDir?: string; entry?: MemoryEntryInput }
+      if (!p.entry || typeof p.entry !== 'object') {
+        return { ok: false, code: 'BAD_REQUEST', message: '缺少 entry：新增/编辑请走 {"entry": {...}}' }
+      }
+      // 用户画像只允许通过候选进入：bridge 面向 AI，页面内编辑走独立 IPC，不受这条限制
+      if (p.entry.kind === 'user') {
+        return {
+          ok: false,
+          code: 'BAD_REQUEST',
+          message: '用户画像不能由 AI 直接写入：请提交 POST /memory/candidate（kind=user-profile），由用户确认后生效'
+        }
+      }
+      return saveMemoryEntry(loadConfig(), { workDir: p.workDir, entry: p.entry })
+    },
+    onMemoryEntryDelete: async (payload) => {
+      if (!payload || typeof payload !== 'object') {
+        return { ok: false, code: 'BAD_REQUEST', message: '请求体必须是 JSON 对象' }
+      }
+      const cfg = loadConfig()
+      const p = payload as { workDir?: string; id?: string }
+      if (!p.id?.trim()) return { ok: false, code: 'BAD_REQUEST', message: '缺少 id' }
+      // 用户画像只能由用户在记忆页删除，AI 只能提交候选或改写规则条目
+      const target = listEntries(cfg, p.workDir ?? '', {}).find((entry) => entry.id === p.id)
+      if (target?.kind === 'user') {
+        return { ok: false, code: 'BAD_REQUEST', message: '用户画像不能由 AI 删除：请由用户在记忆页操作' }
+      }
+      return removeMemoryEntry(cfg, { workDir: p.workDir, id: p.id })
+    },
+    onMemoryEntriesReplace: async (payload) => {
+      if (!payload || typeof payload !== 'object') {
+        return { ok: false, count: 0, message: '请求体必须是 JSON 对象' }
+      }
+      const p = payload as {
+        workDir?: string
+        scope?: MemoryScope
+        kind?: MemoryEntryKind
+        entries?: MemoryEntryInput[]
+        sessionId?: string
+        confirmDeleteAll?: boolean
+        confirmLargeDelete?: boolean
+      }
+      // 只有防错规则支持按组精简授权；用户画像的整组请求本来就会被服务层拒绝
+      const grantTarget: MemoryOptimizeTarget | undefined =
+        p.kind === 'pitfall' ? { target: 'entries', scope: p.scope as MemoryScope, kind: 'pitfall' } : undefined
+      const authorized = grantTarget
+        ? consumeMemoryOptimizeGrant(String(p.sessionId ?? '').trim(), p.workDir ?? '', grantTarget)
+        : false
+      return replaceAllMemoryEntries(loadConfig(), {
+        workDir: p.workDir,
+        scope: p.scope as MemoryScope,
+        kind: p.kind as MemoryEntryKind,
+        entries: Array.isArray(p.entries) ? p.entries : [],
+        // 安全阀的显式确认由调用方给出：空提交/删除过半都必须显式传 true 才放行
+        confirmDeleteAll: p.confirmDeleteAll === true,
+        confirmLargeDelete: p.confirmLargeDelete === true,
+        largeDeleteAuthorized: authorized
+      })
+    },
     onMemoryPitfall: async (payload) => {
       if (!payload || typeof payload !== 'object') {
-        return { ok: false, code: 'BAD_REQUEST', message: '请求体必须是 JSON 对象', path: '', usage: { chars: 0 } }
+        return { ok: false, code: 'BAD_REQUEST', message: '请求体必须是 JSON 对象' }
       }
       const cfg = loadConfig()
       const p = payload as { workDir?: string; category: string; rule: string; scope: 'global' | 'project' }
+      if (p.scope !== 'global' && p.scope !== 'project') {
+        return { ok: false, code: 'BAD_REQUEST', message: 'scope 只能是 global 或 project' }
+      }
       try {
-        return addOrUpdatePitfall(cfg, p)
+        return upsertPitfallEntry(cfg, p)
       } catch (error) {
         // 写盘异常仍回 200 + ok:false：让 AI 知道「这条没写进去」但不诱导它反复重试
         return {
           ok: false,
           code: 'MEMORY_WRITE_FAILED',
-          message: error instanceof Error ? error.message : String(error),
-          path: '',
-          usage: { chars: 0 }
+          message: error instanceof Error ? error.message : String(error)
         }
       }
     },
@@ -639,6 +802,35 @@ export function registerIpc(getWin: () => BrowserWindow | null): () => void {
         return { ok: false, code: 'MEMORY_WRITE_FAILED', message: error instanceof Error ? error.message : String(error) }
       }
     },
+    onMemoryTasks: async (workDir) => {
+      if (!workDir.trim()) {
+        return { ok: false, code: 'NO_WORKDIR', message: '缺少 workDir：请传当前工作目录的绝对路径', tasks: [] }
+      }
+      const cfg = loadConfig()
+      return { ok: true, tasks: listTaskArchives(cfg, workDir) }
+    },
+    onMemoryTasksReplace: async (payload) => {
+      if (!payload || typeof payload !== 'object') {
+        return { ok: false, message: '请求体必须是 JSON 对象' }
+      }
+      const p = payload as {
+        workDir?: string
+        files?: { name: string; content: string }[]
+        sessionId?: string
+        mode?: string
+        confirmDeleteAll?: boolean
+        confirmLargeDelete?: boolean
+      }
+      const authorized = consumeMemoryOptimizeGrant(String(p.sessionId ?? '').trim(), p.workDir ?? '', { target: 'tasks' })
+      return replaceTaskArchives(loadConfig(), {
+        workDir: p.workDir,
+        files: Array.isArray(p.files) ? p.files : [],
+        mode: p.mode === 'merge' ? 'merge' : 'replace',
+        confirmDeleteAll: p.confirmDeleteAll === true,
+        confirmLargeDelete: p.confirmLargeDelete === true,
+        largeDeleteAuthorized: authorized
+      })
+    },
     onMemorySessionStatus: async (payload) => {
       if (!payload || typeof payload !== 'object') {
         return { ok: false, code: 'BAD_REQUEST', message: '请求体必须是 JSON 对象' }
@@ -653,8 +845,21 @@ export function registerIpc(getWin: () => BrowserWindow | null): () => void {
         return { ok: false, code: 'MEMORY_WRITE_FAILED', message: error instanceof Error ? error.message : String(error) }
       }
     },
+    // AI 自主评价：返回 ok:false 但不重试，评价失败不能影响任务交付
+    onMemoryFeedback: async (payload) => {
+      if (!payload || typeof payload !== 'object') {
+        return { ok: false, code: 'BAD_REQUEST', message: '请求体必须是 JSON 对象' }
+      }
+      const cfg = loadConfig()
+      return addMemoryFeedback(cfg, payload as MemoryFeedbackInput, history.list())
+    },
     // 编排上报：引擎只认当前 running 的总结节点，其余 200 丢弃，避免 CLI 侧报错
-    onFlowNode: (payload) => flowEngine.report(payload as FlowNodeReport)
+    onFlowNode: (payload) => flowEngine.report(payload as FlowNodeReport),
+    // 编排气泡：创建 / 长轮询 / 一次性查询；归属与轮次校验都在引擎里，失败抛 HttpError
+    onFlowBubbleCreate: async (payload) => flowEngine.createBubble(payload as FlowBubbleRequest),
+    onFlowBubbleWait: (sessionId, bubbleId, timeoutMs, signal) =>
+      flowEngine.waitBubble(sessionId, bubbleId, timeoutMs, signal),
+    onFlowBubbleGet: (sessionId, bubbleId) => flowEngine.getBubble(sessionId, bubbleId)
   }
   void startBridge(bridgeHandlers)
     .then(() => {
@@ -916,31 +1121,20 @@ export function registerIpc(getWin: () => BrowserWindow | null): () => void {
   ipcMain.handle(CH.cliModelTest, async (_e, req: { cli: CliId; model: string }) =>
     testCliModel({ cli: req.cli, model: typeof req.model === 'string' ? req.model : '' }, await detectEnv())
   )
-  // 模型检测：执行 agy models 获取官方可用模型列表
+  // 模型检测：执行各 CLI 适配器声明的官方列模型命令，获取可用模型列表
   ipcMain.handle(CH.cliDetectModels, async (_e, cli: CliId) =>
     detectCliModels(cli, await detectEnv())
   )
 
   // ---- 会话：进入主界面（主终端） ----
-  ipcMain.handle(
-    CH.sessionStart,
-    async (event, payload: {
-      workDir: string
-      /** 子项目目录：不在这里执行，只把绝对路径写进提示词并在任务栏并列展示 */
-      extraWorkDirs?: string[]
-      profileId: string
-      resumeSessionId?: string
-      flowId?: string
-      teamId?: string
-      initialPrompt?: string
-      flowTask?: string
-      noteIds?: string[]
-      allowCrossDirNotes?: boolean
-      isMemorySummary?: boolean
-    }) => {
+  // 定时任务没有渲染层调用方，用 event=null 复用同一套启动逻辑；此时不允许跨目录便签，也不抢焦点
+  const sessionStartHandler = async (
+    event: Electron.IpcMainInvokeEvent | null,
+    payload: SessionStartPayload
+  ): Promise<{ sessionId: string }> => {
       if (payload.allowCrossDirNotes === true) {
         const win = getWin()
-        if (!win || event.sender !== win.webContents || event.senderFrame !== win.webContents.mainFrame) throw new Error('不允许从此窗口跨目录发送便签')
+        if (!event || !win || event.sender !== win.webContents || event.senderFrame !== win.webContents.mainFrame) throw new Error('不允许从此窗口跨目录发送便签')
         if (!payload.noteIds?.length || !payload.initialPrompt?.trim() || payload.resumeSessionId) throw new Error('请选择待执行便签并新建会话')
       }
       const cfg = loadConfig()
@@ -1080,14 +1274,39 @@ export function registerIpc(getWin: () => BrowserWindow | null): () => void {
         : undefined
       const workspaceSessionId = prior?.workspaceSessionId ?? prior?.sessionId ?? termId
       ensureSessionWorkspace(workDir, workspaceSessionId)
+      // CLI 精简要按启动环境（PowerShell / WSL）生成命令，渲染层拿不到最终方言，统一在这里组装
+      const optimizeTarget = !payload.resumeSessionId ? payload.memoryOptimize : undefined
+      // 用户画像必须逐条确认，不参与整组精简；渲染层已不提供入口，这里再拦一道防手改请求
+      if (optimizeTarget?.target === 'entries' && (optimizeTarget as { kind?: string }).kind === 'user') {
+        throw new Error('用户画像不支持整组精简，请在记忆页逐条维护')
+      }
+      // 复盘/精简会话自身不能再被评价、写记忆、再精简，否则会循环污染记忆库
+      const isMemorySummary =
+        payload.isMemorySummary === true ||
+        (typeof payload.initialPrompt === 'string' &&
+          (payload.initialPrompt.includes('【长期记忆专用存储库物理路径') ||
+           payload.initialPrompt.includes('【核心总结准则与防错铁律】') ||
+           payload.initialPrompt.includes('【核心复盘准则与防错铁律】') ||
+           payload.initialPrompt.includes('全方位复盘与长期记忆知识沉淀') ||
+           payload.initialPrompt.includes('流式复盘与知识沉淀')))
+      // 气泡协议只在该 CLI 环境真能访问到 bridge 时注入；WSL 探测失败就整段不加，节点照常执行
+      const bubbleBridge = flow
+        ? env.runtime === 'wsl' && !(await probeBridgeFromWsl(env, bridgePort())).ok
+          ? undefined
+          : { url: bridgeUrl(), dialect }
+        : undefined
       // 编排现场必须在终端创建前写好：启动注入与首个节点文档都要能从会话目录读到
+      let flowState: FlowRunState | null = null
       if (flow) {
-        flowEngine.prepareSession({
+        // 接住返回值：resume 时注入要按快照判断有没有 summary 节点，不能用当前配置
+        flowState = flowEngine.prepareSession({
           workspaceSessionId,
           workDir,
           flow,
           isResume: !!payload.resumeSessionId,
-          inputPrompt: payload.initialPrompt
+          inputPrompt: payload.initialPrompt,
+          extraWorkDirs,
+          bubbleBridge
         })
       }
       repairWorktreeGitDir(workDir)
@@ -1107,7 +1326,13 @@ export function registerIpc(getWin: () => BrowserWindow | null): () => void {
         ? `本次任务同时关联以下子项目目录（绝对路径）：${extraWorkDirs.map((d) => d.replace(/\\/g, '/')).join('、')}。主项目就是当前工作目录 ${workDir.replace(/\\/g, '/')}；子项目不在当前工作目录内，需要读写它们的文件时直接用上面的绝对路径，不要 cd 过去，也不要把它们当作当前工作目录。`
         : ''
       const memoryEnabled = cfg.memory?.enabled === true
-      const memoryWriteEnabled = memoryInjectionEnabled(cfg)
+      const memoryWriteEnabled = memoryInjectionEnabled(cfg) && !optimizeTarget && !isMemorySummary
+      // 自主评价随长期记忆总开关生效；条目内联进注入，配置被清空时回落默认四条。
+      // 编排会话的主 CLI 只做调度、不碰业务代码，评价条目（是否检查出问题/帮助开发）必然失真；
+      // 复盘与精简会话本身就在整理记忆，同样不能自我评价，因此只给普通会话与团队会话注入。
+      const memoryFeedbackEnabled =
+        memoryEnabled && cfg.memory?.feedback?.enabled === true && !flow && !isMemorySummary && !optimizeTarget
+
       // agy 没有 --append-system-prompt，注入落在它每次会话都会加载的全局 rules 文件里；
       // 那份文件对该 CLI 的所有会话生效，所以只写全局层，避免把本项目的规则带进别的项目。
       const memorySnapshot = memoryEnabled
@@ -1121,6 +1346,9 @@ export function registerIpc(getWin: () => BrowserWindow | null): () => void {
         shouldInjectRename ? buildRenameInjection(bridgeUrl(), termId, dialect, sessionDir) : '',
         memoryEnabled ? buildMemoryInjection(memorySnapshot?.text ?? '', bridgeUrl(), workDir, dialect) : '',
         memoryWriteEnabled ? buildMemoryWriteInjection(bridgeUrl(), workDir, termId, dialect, sessionDir) : '',
+        memoryFeedbackEnabled
+          ? buildMemoryFeedbackInjection(bridgeUrl(), workDir, workspaceSessionId, dialect, sessionDir)
+          : '',
         flow
           ? buildFlowInjection(bridgeUrl(), termId, dialect, sessionDir)
           : activeTeam && teamMembers.length > 0
@@ -1132,7 +1360,11 @@ export function registerIpc(getWin: () => BrowserWindow | null): () => void {
                 dialect,
                 sessionDir
               )
-            : ''
+            : '',
+        // 主 CLI 的气泡协议只在本轮快照确实含总结节点时注入；没有 summary 就用不上
+        bubbleBridge && flowState?.flow?.nodes.some((node) => node.kind === 'summary')
+          ? buildFlowBubbleProtocol(bubbleBridge.url, termId, sessionDir, dialect, profile.id)
+          : ''
       ].filter(Boolean).join(' ')
       // 没有 --append-system-prompt 的 CLI（agy）改走它会自动加载的那份用户级规则文件：
       // 内容照样是本次会话的这份，只是落点从命令行换成了 md（见 skills/rules.ts 的整块替换策略）
@@ -1141,8 +1373,31 @@ export function registerIpc(getWin: () => BrowserWindow | null): () => void {
       // 层1 投递：正文写进工作目录内的临时文件，命令行只带引导语和相对路径。
       // 适配器没声明 initialPromptArgs 时退回粘贴链路（autoPrompt 照旧）。
       const initialPrompt = payload.initialPrompt?.trim() || undefined
+      // 团队界面的开始节点要回看入口提示词：新建团队会话时留一份原文，resume 不覆盖旧文件
+      if (!payload.resumeSessionId && activeTeam && initialPrompt) {
+        try {
+          const dir = join(workDir, workspaceRelativePath(workspaceSessionId))
+          mkdirSync(dir, { recursive: true })
+          const file = join(dir, 'entry.md')
+          writeFileSync(`${file}.tmp`, initialPrompt, 'utf-8')
+          renameSync(`${file}.tmp`, file)
+        } catch (error) {
+          console.error('写团队入口提示词失败', error)
+        }
+      }
       // 编排会话的主 CLI 只负责调度：任务正文不投给它，改由引擎写成流程输入文档交给节点子 CLI
-      const mainPrompt = flow ? undefined : initialPrompt
+      const optimizePrompt = optimizeTarget
+        ? buildMemoryOptimizePrompt({
+            bridgeUrl: bridgeUrl(),
+            workDir,
+            sessionDir,
+            dialect,
+            target: optimizeTarget,
+            projectMemoryDir: resolveProjectMemoryDir(cfg, workDir),
+            sessionId: workspaceSessionId
+          })
+        : ''
+      const mainPrompt = flow ? undefined : (optimizePrompt || initialPrompt)
       const promptFile =
         mainPrompt && adapter.delivery?.initialPromptArgs ? writePromptFile(workDir, mainPrompt, workspaceSessionId) : undefined
       // 原生 id 与启动行一起定下来，别在中间留可失败的 await
@@ -1157,6 +1412,9 @@ export function registerIpc(getWin: () => BrowserWindow | null): () => void {
         // 上报扩展只在开了「任务上报」时才挂进命令行（pi 这类没有 settings hooks 的 CLI）
         cfg.agentHooks.enabled ? piExtensionPath(env) : undefined
       )
+      // 精简会话的启动提示词里带着 sessionId，AI 可能在 create 返回后立刻回写，
+      // 所以授权先登记、起不来再撤销，避免抢在登记前被安全阀拦下。
+      if (optimizeTarget) grantMemoryOptimize(workspaceSessionId, workDir, optimizeTarget)
       let info
       try {
         const sessionLabel = profileLabel(profile, adapter.label, permissionLabelOf(adapter.permissionOptions, profile.permissionMode))
@@ -1203,19 +1461,11 @@ export function registerIpc(getWin: () => BrowserWindow | null): () => void {
         // 终端没起来（shell 不可用、pty spawn 失败）时临时文件不能留在用户仓库里
         removePromptFile(promptFile?.abs)
         if (flow) flowEngine.discard(workspaceSessionId)
+        memoryOptimizeGrants.delete(workspaceSessionId)
         ssh.revokeMain(termId)
         database.revokeMain(termId)
         throw error
       }
-      const isMemorySummary =
-        payload.isMemorySummary === true ||
-        (typeof payload.initialPrompt === 'string' &&
-          (payload.initialPrompt.includes('【长期记忆专用存储库物理路径') ||
-           payload.initialPrompt.includes('【核心总结准则与防错铁律】') ||
-           payload.initialPrompt.includes('【核心复盘准则与防错铁律】') ||
-           payload.initialPrompt.includes('全方位复盘与长期记忆知识沉淀') ||
-           payload.initialPrompt.includes('流式复盘与知识沉淀')))
-
       if (isMemorySummary) {
         memorySummaryTermIds.add(termId)
       }
@@ -1237,7 +1487,16 @@ export function registerIpc(getWin: () => BrowserWindow | null): () => void {
             workDir: info.workDir,
             startedAt: Date.now(),
             status: isMemorySummary ? 'skipped' : 'pending',
-            title: prior?.manualName || nextFlowTask || prior?.title || prior?.initialQuery || (isMemorySummary ? '长期记忆复盘归档' : info.nativeSessionId),
+            title:
+              prior?.manualName ||
+              nextFlowTask ||
+              prior?.title ||
+              prior?.initialQuery ||
+              (optimizeTarget
+                ? '长期记忆精简归档'
+                : isMemorySummary
+                  ? '长期记忆复盘归档'
+                  : info.nativeSessionId),
             cli: info.cli,
             nativeSessionId: info.nativeSessionId
           })
@@ -1268,24 +1527,52 @@ export function registerIpc(getWin: () => BrowserWindow | null): () => void {
       // 便签窗口这类独立窗口拉起的会话：主窗口可能不在前台（甚至在工作台里），
       // 推它一把直接打开这个终端，否则用户点完「发送」看不到任何反应。
       const mainWin = getWin()
-      if (mainWin && event.sender !== mainWin.webContents) {
+      if (event && mainWin && event.sender !== mainWin.webContents) {
         if (mainWin.isMinimized()) mainWin.restore()
         mainWin.show()
         mainWin.focus()
         mainWin.webContents.send(CH.sessionFocus, { sessionId: info.id, workDir, cli: profile.cli, profileId: profile.id })
       }
       return { sessionId: info.id }
+  }
+  ipcMain.handle(CH.sessionStart, (event, payload: SessionStartPayload) => sessionStartHandler(event, payload))
+
+  // ---- 定时任务：任务由数据目录独立落盘；到点后复用会话启动逻辑，后台拉起、不抢焦点 ----
+  const scheduled = new ScheduledTaskService(
+    send,
+    (task) =>
+      sessionStartHandler(null, {
+        workDir: task.workDir,
+        profileId: task.profileId,
+        initialPrompt: task.prompt
+      }),
+    // 会话拉起只代表 pty 已创建；这里把终端 runtime 的投递失败原因交回调度器落盘
+    (sessionId) => {
+      const runtime = terminals.runtimeOf(sessionId)
+      if (!runtime) return undefined
+      if (runtime.phase === 'error') {
+        return { state: 'failed', reason: runtime.message || '任务投递失败，请打开终端查看' }
+      }
+      if (runtime.phase === 'booting' || runtime.phase === 'delivering') return { state: 'pending' }
+      return { state: 'ok' }
     }
   )
+  scheduled.init()
+  ipcMain.handle(CH.scheduleList, () => scheduled.list())
+  ipcMain.handle(CH.scheduleSave, (_e, task: ScheduledTask) => scheduled.save(task))
+  ipcMain.handle(CH.scheduleRemove, (_e, id: string) => scheduled.remove(id))
+  ipcMain.handle(CH.scheduleRunNow, (_e, id: string) => scheduled.runNow(id))
 
   ipcMain.handle(CH.sessionList, () => decorateSessions(terminals.sessions()))
 
   // ---- CLI 编排：运行态查询与中断/继续/跳过/重试 ----
-  // 优先取内存里的运行态；历史会话的运行上下文已卸载时按会话目录读归档
+  // 优先取内存里的运行态；历史会话的运行上下文已卸载时按会话目录读归档。
+  // 恢复过的会话历史里存的是旧 pty id，要用 workspaceSessionId 再兜一次才能对上仍在跑的上下文。
   const flowRunOf = (
     payload?: { sessionId?: string; workDir?: string; workspaceSessionId?: string } | null
   ): FlowRunState | null =>
     flowEngine.get(String(payload?.sessionId ?? '')) ??
+    flowEngine.get(String(payload?.workspaceSessionId ?? '')) ??
     flowEngine.getArchived(String(payload?.workDir ?? ''), String(payload?.workspaceSessionId ?? ''))
 
   ipcMain.handle(CH.flowRunGet, (_e, payload: { sessionId?: string; workDir?: string; workspaceSessionId?: string }) =>
@@ -1308,15 +1595,38 @@ export function registerIpc(getWin: () => BrowserWindow | null): () => void {
   // 编排产出的结果文件是本地绝对路径，不能走 externalOpen（那里只放行 http/https）
   ipcMain.handle(CH.flowOpenOutput, async (_e, payload: { sessionId?: string; path?: string; workDir?: string; workspaceSessionId?: string }) => {
     const state = flowRunOf(payload)
-    if (!state) throw new Error('编排会话不存在或已结束，无法打开产物')
-    const base = resolve(state.workDir, workspaceRelativePath(state.workspaceSessionId))
-    const target = resolve(String(payload?.path ?? ''))
+    // 团队/历史会话可能拿不到内存或归档运行态：仍按调用方给的会话目录校验，不直接拒绝
+    const workDir = state?.workDir ?? String(payload?.workDir ?? '').trim()
+    const wsid = state?.workspaceSessionId ?? String(payload?.workspaceSessionId ?? '').trim()
+    if (!workDir || !wsid) throw new Error('缺少会话目录信息，无法打开产出文件')
+    const rawPath = String(payload?.path ?? '').trim()
+    if (!rawPath) throw new Error('缺少产出文件路径')
+    const base = resolve(workDir, workspaceRelativePath(wsid))
+    // 绝对路径（子任务 resultFile）与相对路径统一换算后再做包含校验
+    const target = isAbsolute(rawPath) ? resolve(rawPath) : resolve(base, rawPath)
     const inside = relative(base, target)
     // 只允许打开本次会话目录内的文件：结果文件与固定产出都落在这里
-    if (!inside || inside.startsWith('..') || isAbsolute(inside)) throw new Error('只允许打开本次编排会话目录内的产出文件')
+    if (!inside || inside === '..' || inside.startsWith('..' + sep) || isAbsolute(inside)) {
+      throw new Error('只允许打开本次编排会话目录内的产出文件')
+    }
     if (!existsSync(target) || !statSync(target).isFile()) throw new Error('产出文件不存在或已被删除')
     const error = await shell.openPath(target)
     if (error) throw new Error(`打开产出文件失败：${error}`)
+  })
+  ipcMain.handle(CH.flowAnswerBubble, (_e, payload: {
+    sessionId?: string
+    bubbleId?: string
+    action?: 'answer' | 'dismiss'
+    optionId?: string
+  }) => {
+    const action = payload?.action
+    if (action !== 'answer' && action !== 'dismiss') throw new Error(`未知的气泡操作：${String(action)}`)
+    return flowEngine.answerBubble({
+      sessionId: String(payload?.sessionId ?? ''),
+      bubbleId: String(payload?.bubbleId ?? ''),
+      action,
+      optionId: payload?.optionId ? String(payload.optionId) : undefined
+    })
   })
 
   // ---- 会话历史与 transcript ----
@@ -1343,6 +1653,77 @@ export function registerIpc(getWin: () => BrowserWindow | null): () => void {
   })
   ipcMain.handle(CH.transcriptRead, (_e, req: TranscriptReq) => readTranscript(req))
 
+  // ---- 知识库：数据目录 prompts/ 下的 .md 文件，全部走异步读写 ----
+  ipcMain.handle(CH.promptList, () => listPrompts())
+  ipcMain.handle(CH.promptRead, (_e, name: string) => readPrompt(String(name ?? '')))
+  ipcMain.handle(CH.promptCreate, (_e, payload: { name?: string; content?: string; tagIds?: string[] }) =>
+    createPrompt({
+      name: String(payload?.name ?? ''),
+      content: payload?.content ?? '',
+      tagIds: Array.isArray(payload?.tagIds) ? payload.tagIds.map((id) => String(id ?? '')) : []
+    }))
+  ipcMain.handle(CH.promptSave, (_e, payload: { name?: string; content?: string }) => {
+    if (typeof payload?.content !== 'string') throw new Error('缺少提示词正文')
+    return savePrompt({ name: String(payload?.name ?? ''), content: payload.content })
+  })
+  ipcMain.handle(CH.promptRename, (_e, payload: { from?: string; to?: string }) =>
+    renamePrompt({ from: String(payload?.from ?? ''), to: String(payload?.to ?? '') }))
+  ipcMain.handle(CH.promptDelete, (_e, name: string) => deletePrompt(String(name ?? '')))
+  ipcMain.handle(CH.promptSearch, (_e, query: unknown) => {
+    if (typeof query !== 'string') throw new Error('搜索关键词必须是字符串')
+    const text = query.trim()
+    if (text.length > PROMPT_SEARCH_MAX_QUERY_LENGTH) {
+      throw new Error(`搜索关键词不能超过 ${PROMPT_SEARCH_MAX_QUERY_LENGTH} 个字符`)
+    }
+    return searchPrompts(text)
+  })
+  ipcMain.handle(CH.promptTagList, () => listPromptTags())
+  ipcMain.handle(CH.promptTagCreate, (_e, name: string) => createPromptTag(String(name ?? '')))
+  ipcMain.handle(CH.promptTagRename, (_e, payload: { id?: string; name?: string }) =>
+    renamePromptTag({ id: String(payload?.id ?? ''), name: String(payload?.name ?? '') }))
+  ipcMain.handle(CH.promptTagDelete, (_e, id: string) => deletePromptTag(String(id ?? '')))
+  ipcMain.handle(CH.promptSetTags, (_e, payload: { name?: string; tagIds?: string[] }) =>
+    setPromptTags({
+      name: String(payload?.name ?? ''),
+      tagIds: Array.isArray(payload?.tagIds) ? payload.tagIds.map((id) => String(id ?? '')) : []
+    }))
+  ipcMain.handle(CH.promptHistoryList, (_e, name: string) => listPromptHistory(String(name ?? '')))
+  ipcMain.handle(CH.promptHistoryRead, (_e, payload: { name?: string; id?: string }) =>
+    readPromptHistory({ name: String(payload?.name ?? ''), id: String(payload?.id ?? '') }))
+  ipcMain.handle(CH.promptHistoryRestore, (_e, payload: { name?: string; id?: string }) =>
+    restorePromptHistory({ name: String(payload?.name ?? ''), id: String(payload?.id ?? '') }))
+
+  // ---- 提示词格式优化：一次性 CLI 任务 + 待人工确认的覆盖 ----
+  // 启动时扫描残留（running/applying → failed），之后每次状态变化都推摘要数组
+  void initPromptOptimizer((list) => send(CH.promptOptimizeChanged, list)).catch((error: unknown) => {
+    console.error('初始化提示词优化任务失败', error)
+  })
+  ipcMain.handle(CH.promptOptimizeStart, (_e, payload: { name?: string; profileId?: string }) => {
+    const name = safePromptName(String(payload?.name ?? ''))
+    const profileId = String(payload?.profileId ?? '').trim()
+    if (!profileId) throw new Error('请选择要使用的 CLI 档案')
+    return startPromptOptimize({ name, profileId })
+  })
+  ipcMain.handle(CH.promptOptimizeList, () => listPromptOptimizeJobs())
+  ipcMain.handle(CH.promptOptimizeRead, (_e, id: string) => {
+    const value = String(id ?? '').trim()
+    if (!isPromptOptimizeJobId(value)) throw new Error('优化任务标识无效')
+    return readPromptOptimizeJob(value)
+  })
+  ipcMain.handle(CH.promptOptimizeApply, (_e, payload: { id?: string; force?: boolean }) => {
+    const id = String(payload?.id ?? '').trim()
+    if (!isPromptOptimizeJobId(id)) throw new Error('优化任务标识无效')
+    if (payload?.force !== undefined && typeof payload.force !== 'boolean') {
+      throw new Error('force 参数必须是布尔值')
+    }
+    return applyPromptOptimize({ id, force: payload.force === true })
+  })
+  ipcMain.handle(CH.promptOptimizeDiscard, (_e, id: string) => {
+    const value = String(id ?? '').trim()
+    if (!isPromptOptimizeJobId(value)) throw new Error('优化任务标识无效')
+    return discardPromptOptimize(value)
+  })
+
   // ---- 便签：整表读、增改删清；主进程每次变更后整表推给渲染层 ----
   ipcMain.handle(CH.notesList, () => notes.list())
   ipcMain.on(CH.notesSelection, (event, payload: Parameters<typeof noteCapture.selectLocal>[0]) => {
@@ -1351,6 +1732,7 @@ export function registerIpc(getWin: () => BrowserWindow | null): () => void {
     noteCapture.selectLocal(payload)
   })
   ipcMain.handle(CH.notesReorder, (_e, payload: { workDir: string; ids: string[] }) => notes.reorder(payload.workDir, payload.ids))
+  ipcMain.handle(CH.notesMove, (_e, payload: { id: string; workDir: string; beforeId?: string }) => notes.move(payload))
   // 便签独立窗口：打开（可带已有便签ID、正文与预选工作目录）、取走攒着的草稿
   ipcMain.handle(CH.noteWindowOpen, (_e, payload?: NoteWindowDraftPayload | string) => {
     openNoteWindow(payload)
@@ -1375,6 +1757,10 @@ export function registerIpc(getWin: () => BrowserWindow | null): () => void {
     if (!note) return { media: 'binary', reason: 'missing' } satisfies NoteAssetResult
     return readNoteAsset(note)
   })
+  // 正文内图片：只读图片扩展名，渲染层拿到的是 dataUrl，不接触 file://
+  ipcMain.handle(CH.notesInlineImage, (_e, payload?: { src?: string; workDir?: string }) =>
+    readInlineImage(payload?.src ?? '', payload?.workDir)
+  )
   ipcMain.handle(CH.notesSaveImage, () => saveClipboardImage())
   ipcMain.handle(CH.notesPaste, () => readClipboardForNote())
   // 打开/定位便签引用的文件：路径同样由主进程从便签表里取，渲染层只给 id
@@ -1682,6 +2068,42 @@ export function registerIpc(getWin: () => BrowserWindow | null): () => void {
     return getDirPendingMemoryCount(cfg, req?.workDir || '', history.list())
   })
 
+  ipcMain.handle(CH.memoryGetPendingCandidatesCount, async (_e, p?: { workDir?: string }) => {
+    const cfg = loadConfig()
+    return getPendingCandidateCount(cfg, p?.workDir)
+  })
+
+  // 总结提示词在主进程组装：方言（PowerShell / bash）以当前终端配置为准，渲染层不再猜
+  ipcMain.handle(CH.memorySummarizePrompt, async (_e, req: MemorySummarizePromptRequest) => {
+    const cfg = loadConfig()
+    const workDir = String(req?.workDir ?? '').trim()
+    if (!workDir) throw new Error('缺少工作目录：无法生成总结提示词')
+    const sessions = Array.isArray(req?.sessions)
+      ? req.sessions.filter((item) => item && typeof item.sessionId === 'string' && item.sessionId.trim())
+      : []
+    if (!sessions.length) throw new Error('请先选择要总结的会话')
+    const env = await detectEnv({ terminal: cfg.terminal, wslDistro: cfg.wslDistro })
+    const dialect = await dialectOf(env)
+    // 提示词生成早于终端创建，拿不到 workspaceSessionId：给本次总结单独开一个临时目录，
+    // 评价 JSON 由 AI 写在这里再 @文件提交，避免内联空 used 被执行。
+    const stamp = new Date().toISOString().replace(/[:.]/g, '-')
+    const sessionDir = join('.clichilds', 'memory-summary', `${stamp}-${randomUUID().slice(0, 6)}`)
+    try {
+      mkdirSync(join(workDir, sessionDir), { recursive: true })
+    } catch (error) {
+      throw new Error(`创建总结会话目录失败：${error instanceof Error ? error.message : String(error)}`)
+    }
+    return buildMemorySummarizePrompt({
+      bridgeUrl: bridgeUrl(),
+      workDir,
+      projectMemoryDir: resolveProjectMemoryDir(cfg, workDir),
+      dialect,
+      sessions,
+      sessionDir: sessionDir.replace(/\\/g, '/'),
+      extraRequirement: typeof req?.extraRequirement === 'string' ? req.extraRequirement : undefined
+    })
+  })
+
 
   ipcMain.handle(CH.memorySetSessionStatus, async (_e, req: { workDir: string; sessionId: string; status: SessionMemoryStatus; summaryFile?: string }) => {
     const cfg = loadConfig()
@@ -1720,20 +2142,23 @@ export function registerIpc(getWin: () => BrowserWindow | null): () => void {
     return { sessionId: targetId ?? sessionId, name }
   })
 
-  ipcMain.handle(CH.memorySavePitfalls, async (_e, req: { workDir?: string; scope: 'global' | 'project'; content: string; baseVersion: string }) => {
+  ipcMain.handle(CH.memoryEntryUpsert, async (_e, req: { workDir?: string; entry: MemoryEntryInput }) => {
     const cfg = loadConfig()
-    return savePitfallsContent(cfg, req)
+    return saveMemoryEntry(cfg, req)
   })
 
-  ipcMain.handle(CH.memoryAddPitfallRule, async (_e, req: { workDir?: string; scope: 'global' | 'project'; category: string; rule: string }) => {
+  ipcMain.handle(CH.memoryEntryDelete, async (_e, req: { workDir?: string; id: string }) => {
     const cfg = loadConfig()
-    return addOrUpdatePitfall(cfg, req)
+    return removeMemoryEntry(cfg, req)
   })
 
-  ipcMain.handle(CH.memorySaveUserProfile, async (_e, req: { content: string; baseVersion: string }) => {
-    const cfg = loadConfig()
-    return saveUserProfile(cfg, req)
-  })
+  ipcMain.handle(
+    CH.memoryEntryReplace,
+    async (_e, req: { workDir?: string; scope: MemoryScope; kind: MemoryEntryKind; entries: MemoryEntryInput[] }) => {
+      const cfg = loadConfig()
+      return replaceAllMemoryEntries(cfg, req)
+    }
+  )
 
   ipcMain.handle(CH.memoryResolveCandidate, async (_e, req: { workDir: string; id: string; action: 'accept' | 'reject' }) => {
     const cfg = loadConfig()
@@ -1803,7 +2228,10 @@ export function registerIpc(getWin: () => BrowserWindow | null): () => void {
   // 退出应用必须把 blocker 放掉，否则系统会一直不睡
   return () => {
     disposed = true
+    // 退出前终止所有优化任务，避免后台 CLI 进程拖住退出
+    shutdownPromptOptimizer()
     clearInterval(cliRefreshTimer)
+    scheduled.dispose()
     workDirInit.dispose()
     releaseWake()
     updates?.dispose()

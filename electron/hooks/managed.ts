@@ -125,20 +125,103 @@ function writeScript(): string {
   const body = `#!/usr/bin/env bash
 # clichilds 生成，勿手改
 set -u
+event="\${1:-}"
+
+fallback() {
+  case "$event" in
+    PreToolUse|pretooluse) printf '{"decision":"ask"}' ;;
+    Stop|stop) printf '{"decision":""}' ;;
+    *) printf '{}' ;;
+  esac
+  exit 0
+}
+
 d=$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)
 [ -r "$d/endpoint.env" ] && . "$d/endpoint.env"
 url="\${MYCLIS_HOOK_URL:-}"
-[ -n "$url" ] || exit 0
-event="\${1:-}"
+[ -n "$url" ] || fallback
 [ -n "$event" ] && url="$url/hooks/report?event=$event"
-payload=$(cat)
+
+tmp=$(mktemp 2>/dev/null || echo "/tmp/myclis-hook-$$.json")
+trap 'rm -f "$tmp"' EXIT INT TERM
+
+# 流式读取 stdin 到临时文件：
+# agy 写入 stdin 保持管道开启且不发 EOF，常规 cat 会永久阻塞。
+# 优先使用 python3 进行括号深度与字符串状态感知流式读取；没有 python3 时退回带超时的 read
+if command -v python3 >/dev/null 2>&1; then
+  python3 -c '
+import sys, select
+buf = ""
+depth = 0
+started = False
+in_str = False
+escaped = False
+while True:
+    r, _, _ = select.select([sys.stdin], [], [], 1.5)
+    if not r:
+        break
+    chunk = sys.stdin.read(1024)
+    if not chunk:
+        break
+    buf += chunk
+    for ch in chunk:
+        if in_str:
+            if escaped:
+                escaped = False
+            elif ch == "\\":
+                escaped = True
+            elif ch == "\"":
+                in_str = False
+            continue
+        if ch == "\"":
+            in_str = True
+        elif ch in "{[":
+            depth += 1
+            started = True
+        elif ch in "}]":
+            depth -= 1
+            if started and depth <= 0:
+                break
+    if started and depth <= 0:
+        break
+with open(sys.argv[1], "w") as f:
+    f.write(buf)
+' "$tmp" 2>/dev/null || true
+fi
+
+if [ ! -s "$tmp" ]; then
+  while IFS= read -r -t 1 line || [ -n "$line" ]; do
+    printf '%s\\n' "$line" >> "$tmp"
+  done
+fi
+
+[ -s "$tmp" ] || printf '{}' > "$tmp"
+
 # WSL 里的 127.0.0.1 是发行版自己，宿主上的 bridge 永远打不到（NAT 网络）；
-# curl.exe 是 Windows 程序，它认的 127.0.0.1 才是宿主 —— 有它就用它，
-# 没有（真 Linux、或关了 appendWindowsPath 的发行版）再退回发行版内的 curl。
+# curl.exe 是 Windows 程序，它认的 127.0.0.1 才是宿主 —— 优先 curl.exe，
+# 没有再退回发行版内的 curl。
 runner=$(command -v curl.exe 2>/dev/null || command -v curl 2>/dev/null || true)
-[ -n "$runner" ] || exit 0
-printf '%s' "$payload" | "$runner" -sS --max-time 25 -X POST \\
-  -H 'content-type: application/json' --data-binary @- "$url" 2>/dev/null
+[ -n "$runner" ] || fallback
+
+# Windows 的 curl.exe 不认 WSL 内部的 POSIX 路径（如 /tmp/...），
+# 必须用 wslpath -w 转换为 Windows UNC/DOS 路径，否则报 exit 26 读文件失败
+file_arg="$tmp"
+if [ "$(basename "$runner")" = "curl.exe" ]; then
+  if command -v wslpath >/dev/null 2>&1; then
+    file_arg=$(wslpath -w "$tmp" 2>/dev/null || printf '%s' "$tmp")
+  fi
+fi
+
+# 正文使用 @文件 且重定向 stdin（</dev/null），杜绝 Windows curl.exe 管道 @- 挂死
+res=$("$runner" -sS --max-time 15 -X POST \\
+  -H 'content-type: application/json' --data-binary @"$file_arg" "$url" </dev/null 2>/dev/null || true)
+
+trimmed=$(printf '%s' "$res" | tr -d ' \\t\\r\\n')
+if [ -n "$trimmed" ] && { [ "\${trimmed:0:1}" = "{" ] || [ "\${trimmed:0:1}" = "[" ]; }; then
+  printf '%s' "$res"
+else
+  fallback
+fi
 exit 0
 `
   // 必须 LF：CRLF 会让 bash 报 $'\r'

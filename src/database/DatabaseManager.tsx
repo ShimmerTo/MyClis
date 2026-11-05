@@ -3,6 +3,7 @@ import type { DbBrowseQuery, DbProfile, DbResult, DbTable, DbTableCatalog, DbTab
 import { DB_METADATA_TTL, canUseRowKeyType } from '@shared/database'
 import { formatLocalDate } from '../components/approval'
 import { ConfirmDialog } from '../components/ConfirmDialog'
+import { SelectCombo } from '../components/SelectCombo'
 import { dbError, requestKey, showDatabaseRequest, stateLabels, useDatabase } from './store'
 import { formatRowsInsertSql, formatRowsJson } from './rowClipboard'
 import SqlEditor from './SqlEditor'
@@ -240,7 +241,7 @@ function TableData({ profile, table, detail, detailError }: { profile: DbProfile
       {busy && <span className="db-spinner" role="status" aria-label="正在查询" />}
       <span className="spacer" />
       <button disabled={busy} onClick={() => changeBrowse(() => setRefresh(value => value + 1))}>刷新数据</button>
-      <label>每页 <select aria-label="每页行数" value={limit} disabled={busy} onChange={event => changeBrowse(() => { setLimit(Number(event.target.value)); setOffsets([0]) })}><option value={50}>50</option><option value={100}>100</option><option value={200}>200</option><option value={500}>500</option></select> 行</label>
+      <label style={{ display: 'inline-flex', alignItems: 'center', gap: 4 }}>每页 <SelectCombo ariaLabel="每页行数" variant="compact" style={{ width: 80 }} value={String(limit)} disabled={busy} onChange={val => changeBrowse(() => { setLimit(Number(val)); setOffsets([0]) })} options={[{ value: '50', label: '50' }, { value: '100', label: '100' }, { value: '200', label: '200' }, { value: '500', label: '500' }]} /> 行</label>
     </div>
     <div className="db-manager-toolbar db-row-actions" aria-label="选中行操作">
       <span className="hint" role="status">选中 {selectedIndexes.length} 行</span><span className="spacer" />

@@ -16,8 +16,10 @@ import type {
 import { autoAlias, permissionLabelOf } from '@shared/profile'
 import { ConfirmDialog } from './ConfirmDialog'
 import { CliModelsModal } from './CliModelsModal'
+import { ModelCombo } from './ModelCombo'
+import { SelectCombo } from './SelectCombo'
 import { IconChanges } from './ChangesDrawer'
-import { toast } from './ToastHost'
+import { toastFail } from './ToastHost'
 import { DirSshModal, DirDbModal } from './DirAccessModal'
 import { compareWorkDirNames, dirKey, sameDir } from '../notes'
 import { updateRailOpenDirs } from '../railState'
@@ -27,7 +29,7 @@ import type { View } from './AppShell'
 
 export function Section(props: {
   title: string
-  hint?: string
+  hint?: ReactNode
   action?: ReactNode
   /** 追加到 section 上的作用域类名（页头截断等样式只对特定区块生效） */
   className?: string
@@ -37,7 +39,7 @@ export function Section(props: {
     <section className={props.className ? `section ${props.className}` : 'section'}>
       <div className="section-head">
         <h2>{props.title}</h2>
-        {props.hint && <span className="hint" title={props.hint}>{props.hint}</span>}
+        {props.hint && <span className="hint" title={typeof props.hint === 'string' ? props.hint : undefined}>{props.hint}</span>}
         <span className="spacer" />
         {props.action}
       </div>
@@ -129,10 +131,6 @@ export function CliConfigListEditor(props: {
     }
   }
 
-  // 只给当前用到的 CLI 渲染候选表，避免同名 datalist 重复
-  const listIds = [...new Set(items.map((item) => item.cli))].filter(
-    (id) => (cliModels[id] ?? []).length > 0
-  )
   const pendingLabel = pendingRemove
     ? `${pendingRemove.alias?.trim() || clis.find((cli) => cli.id === pendingRemove.cli)?.label || pendingRemove.cli}${pendingRemove.model ? ` · ${pendingRemove.model}` : ''}`
     : ''
@@ -160,9 +158,10 @@ export function CliConfigListEditor(props: {
     >
       {toast &&
         createPortal(
-          <div className={`settings-toast cli-test-toast ${toast.ok ? 'ok' : 'error'}`} role="status">
-            <span className="toast-text">{toast.text}</span>
-            <button type="button" onClick={() => setToast(null)} aria-label="关闭提示">
+          <div className={`app-toast app-toast--${toast.ok ? 'ok' : 'fail'} settings-toast cli-test-toast`} role="status">
+            <span className="app-toast-icon" aria-hidden="true" />
+            <span className="app-toast-text">{toast.text}</span>
+            <button type="button" className="app-toast-close" onClick={() => setToast(null)} aria-label="关闭提示">
               ✕
             </button>
           </div>,
@@ -193,7 +192,6 @@ export function CliConfigListEditor(props: {
           props.onChange(next)
         }
         const candidates = cliModels[item.cli] ?? []
-        const listId = candidates.length > 0 ? `cli-model-${item.cli}` : undefined
         const modelTitle = candidates.length > 0
           ? `${candidates.length} 条候选来自「可用模型」卡片；也可直接手输；留空 = CLI 默认模型`
           : '「可用模型」卡片里还没有这个 CLI 的候选，直接手输；留空 = CLI 默认模型'
@@ -215,42 +213,38 @@ export function CliConfigListEditor(props: {
               value={item.alias ?? ''}
               onChange={(e) => update({ alias: e.target.value })}
             />
-            <select
+            <SelectCombo
               value={item.cli}
-              onChange={(e) => {
+              onChange={(val) => {
                 clearTest(item.id)
-                update({ cli: e.target.value as CliId, permissionMode: 'default' })
+                update({ cli: val as CliId, permissionMode: 'default' })
               }}
-            >
-              {cliOptions.map((cli) => (
-                <option key={cli.id} value={cli.id}>
-                  {cli.label}{cli.installed ? '' : '（未检测到）'}
-                </option>
-              ))}
-            </select>
-            <input
+              options={cliOptions.map((cli) => ({
+                value: cli.id,
+                label: `${cli.label}${cli.installed ? '' : '（未检测到）'}`
+              }))}
+            />
+            <ModelCombo
               placeholder="模型（留空 = CLI 默认）"
-              list={listId}
               title={modelTitle}
               value={item.model ?? ''}
-              onChange={(e) => {
+              options={candidates}
+              onChange={(model) => {
                 clearTest(item.id)
-                update({ model: e.target.value })
+                update({ model })
               }}
             />
             <label className="permission-cell">
-              <select
+              <SelectCombo
                 className={permission?.dangerous ? 'danger-select' : ''}
                 value={permission?.id ?? 'default'}
                 title={permission?.description}
-                onChange={(e) => update({ permissionMode: e.target.value })}
-              >
-                {permissionOptions.map((option) => (
-                  <option key={option.id} value={option.id}>
-                    {option.label}
-                  </option>
-                ))}
-              </select>
+                onChange={(val) => update({ permissionMode: val })}
+                options={permissionOptions.map((option) => ({
+                  value: option.id,
+                  label: option.label
+                }))}
+              />
             </label>
             <span className="cli-row-actions">
               <button
@@ -273,13 +267,6 @@ export function CliConfigListEditor(props: {
           </div>
         )
       })}
-      {listIds.map((id) => (
-        <datalist id={`cli-model-${id}`} key={id}>
-          {cliModels[id].map((model) => (
-            <option key={model} value={model} />
-          ))}
-        </datalist>
-      ))}
       {pendingRemove ? (
         <ConfirmDialog
           title="删除 CLI 档案"
@@ -320,8 +307,8 @@ export function CliModelsEditor(props: {
   const { clis, models } = props
   /** 文本草稿：空行、敲到一半的模型名都留在草稿里，提交给配置的永远是去空后的清单 */
   const [drafts, setDrafts] = useState<Partial<Record<CliId, string>>>({})
-  /** agy models 命令执行中状态 */
-  const [detectingAgy, setDetectingAgy] = useState(false)
+  /** 各 CLI 官方模型检测命令的执行中状态 */
+  const [detectingMap, setDetectingMap] = useState<Partial<Record<CliId, boolean>>>({})
   /** 弹窗数据：非空时展开可用模型弹窗 */
   const [modalData, setModalData] = useState<{
     cli: CliId
@@ -344,20 +331,20 @@ export function CliModelsEditor(props: {
     })
   }, [models])
 
-  /** 触发 agy models 检测 */
-  const handleDetectAgyModels = async (): Promise<void> => {
-    if (detectingAgy) return
-    setDetectingAgy(true)
+  /** 触发指定 CLI 官方可用模型列表检测 */
+  const handleDetectModels = async (cliId: CliId, cliLabel: string): Promise<void> => {
+    if (detectingMap[cliId]) return
+    setDetectingMap((prev) => ({ ...prev, [cliId]: true }))
     try {
-      console.log('[CliModelsEditor] 触发检测 agy models...')
-      const res = await window.clichilds.cliDetectModels('agy')
-      console.log('[CliModelsEditor] 收到检测结果:', res)
+      console.log(`[CliModelsEditor] 触发检测 ${cliLabel} models...`)
+      const res = await window.clichilds.cliDetectModels(cliId)
+      console.log(`[CliModelsEditor] 收到检测结果:`, res)
       if (!res.ok) {
-        const errText = res.error || '获取 Antigravity 可用模型列表失败'
-        toast(errText)
+        const errText = res.error || `获取 ${cliLabel} 可用模型列表失败`
+        toastFail(errText)
         setModalData({
-          cli: 'agy',
-          cliLabel: 'Antigravity CLI',
+          cli: cliId,
+          cliLabel,
           models: [],
           error: errText
         })
@@ -365,38 +352,38 @@ export function CliModelsEditor(props: {
       }
       if (!res.models || res.models.length === 0) {
         const emptyText = '命令执行成功，但未能提取到任何有效模型数据'
-        toast(emptyText)
+        toastFail(emptyText)
         setModalData({
-          cli: 'agy',
-          cliLabel: 'Antigravity CLI',
+          cli: cliId,
+          cliLabel,
           models: [],
           error: emptyText
         })
         return
       }
       setModalData({
-        cli: 'agy',
-        cliLabel: 'Antigravity CLI',
+        cli: cliId,
+        cliLabel,
         models: res.models
       })
     } catch (err: unknown) {
       const msg = err instanceof Error ? err.message : String(err)
-      console.error('[CliModelsEditor] 检测调用异常:', err)
-      toast(msg)
+      console.error(`[CliModelsEditor] 检测调用异常:`, err)
+      toastFail(msg)
       setModalData({
-        cli: 'agy',
-        cliLabel: 'Antigravity CLI',
+        cli: cliId,
+        cliLabel,
         models: [],
         error: `调用异常：${msg}`
       })
     } finally {
-      setDetectingAgy(false)
+      setDetectingMap((prev) => ({ ...prev, [cliId]: false }))
     }
   }
 
-  /** 将弹窗中选取的模型导入到文本框与配置中 */
-  const handleImportModels = (incomingModels: string[], mode: 'replace' | 'append'): void => {
-    const current = models.agy ?? []
+  /** 将弹窗中选取的模型导入到对应 CLI 的文本框与配置中 */
+  const handleImportModels = (targetCli: CliId, incomingModels: string[], mode: 'replace' | 'append'): void => {
+    const current = models[targetCli] ?? []
     let next: string[] = []
     if (mode === 'replace') {
       next = incomingModels
@@ -410,8 +397,8 @@ export function CliModelsEditor(props: {
         }
       }
     }
-    setDrafts((curr) => ({ ...curr, agy: next.join('\n') }))
-    props.onChange({ ...models, agy: next })
+    setDrafts((curr) => ({ ...curr, [targetCli]: next.join('\n') }))
+    props.onChange({ ...models, [targetCli]: next })
   }
 
   return (
@@ -421,35 +408,33 @@ export function CliModelsEditor(props: {
     >
       <div className="cli-grid">
         {clis.map((cli) => {
-          const isAgy = cli.id === 'agy'
+          const isDetecting = Boolean(detectingMap[cli.id])
           return (
             <div className={`cli-card model-card ${cli.installed ? 'ok' : ''}`} key={cli.id}>
               <div className="cli-top">
                 <span className="dot" />
                 <span className="cli-name">{cli.label}</span>
                 <span className="cli-ver">{cli.installed ? `${(models[cli.id] ?? []).length} 条` : '未检测到'}</span>
-                {isAgy && (
-                  <button
-                    type="button"
-                    className="cli-model-detect-btn"
-                    disabled={!cli.installed || detectingAgy}
-                    title={
-                      !cli.installed
-                        ? '未检测到 Antigravity CLI'
-                        : detectingAgy
-                          ? '正在通过 agy models 检测可用模型…'
-                          : '检测可用模型 (agy models)'
-                    }
-                    aria-label="检测可用模型"
-                    onClick={handleDetectAgyModels}
-                  >
-                    {detectingAgy ? (
-                      <span className="cli-action-spinner" aria-hidden="true" />
-                    ) : (
-                      <IconModelsDetect />
-                    )}
-                  </button>
-                )}
+                <button
+                  type="button"
+                  className="cli-model-detect-btn"
+                  disabled={!cli.installed || isDetecting}
+                  title={
+                    !cli.installed
+                      ? `未检测到 ${cli.label}`
+                      : isDetecting
+                        ? `正在检测 ${cli.label} 可用模型…`
+                        : `获取 ${cli.label} 官方模型列表`
+                  }
+                  aria-label={`获取 ${cli.label} 官方模型列表`}
+                  onClick={() => void handleDetectModels(cli.id, cli.label)}
+                >
+                  {isDetecting ? (
+                    <span className="cli-action-spinner" aria-hidden="true" />
+                  ) : (
+                    <IconModelsDetect />
+                  )}
+                </button>
               </div>
               <textarea
                 className="model-area"
@@ -473,8 +458,10 @@ export function CliModelsEditor(props: {
           cliLabel={modalData.cliLabel}
           models={modalData.models}
           currentModels={models[modalData.cli] ?? []}
+          error={modalData.error}
           onClose={() => setModalData(null)}
-          onImport={handleImportModels}
+          onRetry={() => void handleDetectModels(modalData.cli, modalData.cliLabel)}
+          onImport={(incoming, mode) => handleImportModels(modalData.cli, incoming, mode)}
         />
       )}
     </Section>
@@ -702,9 +689,6 @@ function WorkDirCard(props: {
           />
           <div className="dir-card-actions">
             <button type="button" onClick={props.onPick}>浏览</button>
-            <button type="button" className="danger" onClick={props.onRemove} title="从清单里移除这个目录">
-              ✕
-            </button>
             <span className="spacer" />
             <button type="button" className="primary" onClick={props.onDoneEdit}>完成</button>
           </div>
@@ -747,19 +731,20 @@ function WorkDirCard(props: {
             {props.groups.length > 0 ? (
               <span className="dir-card-group" onClick={(e) => e.stopPropagation()}>
                 <span>分组</span>
-                <select
+                <SelectCombo
                   className="dir-card-group-select"
                   value={props.group ?? ''}
                   title="把该目录归入一个分组"
-                  onChange={(e) => props.onMoveGroup(e.target.value)}
-                >
-                  <option value="">未分组</option>
-                  {props.groups.map((group) => (
-                    <option key={group.id} value={group.id}>
-                      {group.name}
-                    </option>
-                  ))}
-                </select>
+                  placeholder="未分组"
+                  onChange={(val) => props.onMoveGroup(val)}
+                  options={[
+                    { value: '', label: '未分组' },
+                    ...props.groups.map((group) => ({
+                      value: group.id,
+                      label: group.name
+                    }))
+                  ]}
+                />
               </span>
             ) : null}
           </div>
@@ -876,6 +861,30 @@ function WorkDirCard(props: {
 }
 
 /**
+ * 工作目录页上次选中的分组。
+ * 它只是「这次看哪个分组」的视图状态，不是产品设置，跟便签页一样记在 localStorage；
+ * 切到别的菜单再回来时组件会重新挂载，靠它把选择带回来。
+ */
+const DIR_GROUP_ACTIVE_KEY = 'clichilds.dirGroupActive'
+
+function readDirGroupActive(): string {
+  try {
+    const raw = localStorage.getItem(DIR_GROUP_ACTIVE_KEY)
+    return raw && raw.trim() ? raw : 'all'
+  } catch {
+    return 'all'
+  }
+}
+
+function rememberDirGroupActive(value: string): void {
+  try {
+    localStorage.setItem(DIR_GROUP_ACTIVE_KEY, value)
+  } catch {
+    // 存不下不影响功能
+  }
+}
+
+/**
  * 工作目录编辑器：一张通栏卡片一个目录。
  * 块内固定显示 Git 图标（改动数与入口）、打开目录按钮、关联 SSH 按钮与关联 DB 按钮。
  */
@@ -907,8 +916,8 @@ export function WorkDirsEditor(props: {
   /** 正在改名 / 新建的分组 id */
   const [editingGroupId, setEditingGroupId] = useState<string | null>(null)
   const [groupDraft, setGroupDraft] = useState('')
-  /** 目录分组顶部切换：全部默认，另有各分组与未分组 */
-  const [activeGroup, setActiveGroup] = useState<'all' | 'ungrouped' | string>('all')
+  /** 目录分组顶部切换：记住上次选择，分组被删时由下面的 active 计算回落到全部 */
+  const [activeGroup, setActiveGroup] = useState<'all' | 'ungrouped' | string>(readDirGroupActive)
   /** 路径输入框草稿：编辑期间只改这里，失焦/回车才落盘 */
   const [pathDraft, setPathDraft] = useState<string | null>(null)
   /** 各目录初始化失败的原文；成功后清掉 */
@@ -986,7 +995,7 @@ export function WorkDirsEditor(props: {
       .then((snapshot) => applyInitSnapshot(snapshot))
       .catch((error: unknown) => {
         setInitRunning(false)
-        toast(ipcMessage(error) || '刷新目录状态失败')
+        toastFail(ipcMessage(error) || '刷新目录状态失败')
       })
   }, [applyInitSnapshot])
 
@@ -1091,7 +1100,7 @@ export function WorkDirsEditor(props: {
     const previous = current[index] ?? ''
     const text = (pathDraft ?? previous).trim()
     if (text && current.some((row, i) => i !== index && sameDir(row, text))) {
-      toast('该工作目录已在列表中')
+      toastFail('该工作目录已在列表中')
       return
     }
     const next = [...current]
@@ -1111,7 +1120,7 @@ export function WorkDirsEditor(props: {
     if (!picked) return
     const current = rowsRef.current
     if (current.some((row, index) => index !== i && sameDir(row, picked))) {
-      toast('该工作目录已在列表中')
+      toastFail('该工作目录已在列表中')
       return
     }
     const previous = current[i]?.trim()
@@ -1133,7 +1142,7 @@ export function WorkDirsEditor(props: {
     if (!picked) return
     const current = rowsRef.current
     if (current.some((row) => sameDir(row, picked))) {
-      toast('该工作目录已在列表中')
+      toastFail('该工作目录已在列表中')
       return
     }
     updateRailOpenDirs((old) => new Set([...old, dirKey(picked)]))
@@ -1182,7 +1191,7 @@ export function WorkDirsEditor(props: {
     if (!name) return
     const groups = groupRowsRef.current
     if (groups.some((group) => group.id !== id && group.name.trim().toLowerCase() === name.toLowerCase())) {
-      toast('分组名称已存在')
+      toastFail('分组名称已存在')
       return
     }
     const next = groups.map((group) => (group.id === id ? { ...group, name } : group))
@@ -1207,21 +1216,21 @@ export function WorkDirsEditor(props: {
 
   const handleOpenDir = (dir: string): void => {
     if (!dir) {
-      toast('目录路径为空')
+      toastFail('目录路径为空')
       return
     }
     void window.clichilds.dirOpen(dir).catch((err: unknown) => {
-      toast(err instanceof Error ? err.message : '打开目录失败')
+      toastFail(err instanceof Error ? err.message : '打开目录失败')
     })
   }
 
   const handleOpenEditor = (editor: ExternalEditorId, dir: string): void => {
     if (!dir) {
-      toast('目录路径为空')
+      toastFail('目录路径为空')
       return
     }
     void window.clichilds.editorOpen({ editor, dir }).catch((err: unknown) => {
-      toast(ipcMessage(err) || '打开 IDE 失败')
+      toastFail(ipcMessage(err) || '打开 IDE 失败')
     })
   }
 
@@ -1286,6 +1295,17 @@ export function WorkDirsEditor(props: {
       ? activeGroup
       : 'all'
   const activeGroupRow = active === 'all' || active === 'ungrouped' ? undefined : groupRows.find((group) => group.id === active)
+  const chooseGroup = (key: string): void => {
+    setActiveGroup(key)
+    rememberDirGroupActive(key)
+  }
+  // 分组被删或配置被替换：active 已回落到全部，把记住的选择也纠正回来
+  useEffect(() => {
+    if (active !== activeGroup) {
+      setActiveGroup(active)
+      rememberDirGroupActive(active)
+    }
+  }, [active, activeGroup])
   const activeEntries =
     active === 'all'
       ? dirEntries
@@ -1331,7 +1351,7 @@ export function WorkDirsEditor(props: {
               role="tab"
               aria-selected={active === 'all'}
               className={`dir-group-tab ${active === 'all' ? 'on' : ''}`}
-              onClick={() => setActiveGroup('all')}
+              onClick={() => chooseGroup('all')}
             >
               全部
               <span className="dir-group-count">{dirEntries.length}</span>
@@ -1346,7 +1366,7 @@ export function WorkDirsEditor(props: {
                   role="tab"
                   aria-selected={active === group.id}
                   className={`dir-group-tab ${active === group.id ? 'on' : ''}`}
-                  onClick={() => setActiveGroup(group.id)}
+                  onClick={() => chooseGroup(group.id)}
                   title={group.name}
                 >
                   {group.name}
@@ -1360,7 +1380,7 @@ export function WorkDirsEditor(props: {
                 role="tab"
                 aria-selected={active === 'ungrouped'}
                 className={`dir-group-tab ${active === 'ungrouped' ? 'on' : ''}`}
-                onClick={() => setActiveGroup('ungrouped')}
+                onClick={() => chooseGroup('ungrouped')}
               >
                 未分组
                 <span className="dir-group-count">{ungroupedEntries.length}</span>

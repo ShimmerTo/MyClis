@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useState } from 'react'
+import { useCallback, useEffect, useRef, useState } from 'react'
 import type {
   AppConfig,
   CliDetectRequest,
@@ -7,6 +7,8 @@ import type {
   DiscoverReq,
   HistoryRecord,
   Note,
+  PromptOptimizeJob,
+  ScheduledTask,
   SessionSummary,
   ThemeKind,
   UpdateState
@@ -229,6 +231,59 @@ export function useNotes(): Note[] {
   return notes
 }
 
+/** 定时任务整表缓存：菜单导轨与定时任务页共用，切页首帧直接铺上，不闪空列表 */
+let scheduleCache: ScheduledTask[] = []
+/** 已收到推送的次数：拉取期间主进程推过新表，那份快照就是旧数据，不能当成最新 */
+let schedulePushedSeq = 0
+/** 共享的在途拉取：导轨与页面同时挂载时只发一次 scheduleList，完成后清空 */
+let scheduleLoading: Promise<ScheduledTask[]> | null = null
+
+function fetchScheduledTasks(): Promise<ScheduledTask[]> {
+  if (scheduleLoading) return scheduleLoading
+  const pushedBefore = schedulePushedSeq
+  const promise = window.clichilds
+    .scheduleList()
+    .then((list) => {
+      if (schedulePushedSeq === pushedBefore) scheduleCache = list
+      return scheduleCache
+    })
+    .finally(() => {
+      if (scheduleLoading === promise) scheduleLoading = null
+    })
+  scheduleLoading = promise
+  return promise
+}
+
+/**
+ * 定时任务整表：主进程每次变更后整表推送，渲染层只读不写。
+ * 必须先订阅再拉取——拉取结果返回前若已收到推送，就以推送为准，忽略这份可能过期的快照。
+ */
+export function useScheduledTasks(onError?: (error: unknown) => void): ScheduledTask[] {
+  const [tasks, setTasks] = useState<ScheduledTask[]>(scheduleCache)
+  const onErrorRef = useRef(onError)
+  onErrorRef.current = onError
+  useEffect(() => {
+    let alive = true
+    let pushed = false
+    const off = window.clichilds.onScheduleChanged((list) => {
+      pushed = true
+      schedulePushedSeq += 1
+      scheduleCache = list
+      if (alive) setTasks(list)
+    })
+    void fetchScheduledTasks()
+      .then((list) => {
+        if (alive && !pushed) setTasks(list)
+      })
+      .catch((error: unknown) => onErrorRef.current?.(error))
+    return () => {
+      alive = false
+      off()
+    }
+  }, [])
+  return tasks
+}
+
 /** 更新状态缓存：设置页与侧栏红点共用，避免各自拉一次 */
 let updateCache: UpdateState | null = null
 
@@ -389,5 +444,83 @@ export function useDirPendingMemoryCount(workDir?: string): number {
 
   return count
 }
+
+/** 长期记忆待确认候选数量缓存与订阅：按归一化工作目录分桶，消除跨项目串扰 */
+const pendingCandidateCountCache = new Map<string, number>()
+const pendingCandidateCountSubs = new Set<() => void>()
+
+export function refreshPendingCandidateCount(workDir?: string): Promise<number> {
+  const normKey = workDir ? workDir.replace(/\\/g, '/').toLowerCase() : ''
+  return window.clichilds
+    .memoryGetPendingCandidatesCount(workDir)
+    .then((count) => {
+      pendingCandidateCountCache.set(normKey, count)
+      for (const listener of pendingCandidateCountSubs) listener()
+      return count
+    })
+    .catch(() => pendingCandidateCountCache.get(normKey) ?? 0)
+}
+
+export function usePendingCandidateCount(workDir?: string): number {
+  const normKey = workDir ? workDir.replace(/\\/g, '/').toLowerCase() : ''
+  const [count, setCount] = useState<number>(() => (pendingCandidateCountCache.get(normKey) ?? 0))
+
+  useEffect(() => {
+    const update = (): void => {
+      setCount(pendingCandidateCountCache.get(normKey) ?? 0)
+    }
+    pendingCandidateCountSubs.add(update)
+    void refreshPendingCandidateCount(workDir)
+    return () => {
+      pendingCandidateCountSubs.delete(update)
+    }
+  }, [workDir, normKey])
+
+  return count
+}
+
+/** 知识库待确认格式优化任务数量缓存与订阅 */
+let promptOptimizeReadyCountCache = 0
+const promptOptimizeReadyCountSubs = new Set<(count: number) => void>()
+let promptOptimizeSubscribed = false
+
+function countReadyJobs(jobs: PromptOptimizeJob[]): number {
+  return jobs.filter((job) => job.status === 'ready').length
+}
+
+export function refreshPromptOptimizeReadyCount(): Promise<number> {
+  return window.clichilds
+    .promptOptimizeList()
+    .then((jobs) => {
+      const count = countReadyJobs(jobs)
+      promptOptimizeReadyCountCache = count
+      for (const listener of promptOptimizeReadyCountSubs) listener(count)
+      return count
+    })
+    .catch(() => promptOptimizeReadyCountCache)
+}
+
+export function usePromptOptimizeReadyCount(): number {
+  const [count, setCount] = useState<number>(promptOptimizeReadyCountCache)
+
+  useEffect(() => {
+    promptOptimizeReadyCountSubs.add(setCount)
+    if (!promptOptimizeSubscribed) {
+      promptOptimizeSubscribed = true
+      window.clichilds.onPromptOptimizeChanged((jobs) => {
+        const next = countReadyJobs(jobs)
+        promptOptimizeReadyCountCache = next
+        for (const listener of promptOptimizeReadyCountSubs) listener(next)
+      })
+    }
+    void refreshPromptOptimizeReadyCount()
+    return () => {
+      promptOptimizeReadyCountSubs.delete(setCount)
+    }
+  }, [])
+
+  return count
+}
+
 
 

@@ -1,11 +1,10 @@
-import { useEffect, useMemo, useRef, useState } from 'react'
+import { useEffect, useMemo, useState } from 'react'
 import { createPortal } from 'react-dom'
-import { TERMINALS } from '@shared/types'
-import type { AppConfig, CliConfig, CliId, CliStatus, FlowConfig, TerminalKind, WslStatus } from '@shared/types'
+import type { AppConfig, CliConfig, CliId, CliStatus, FlowConfig, Note } from '@shared/types'
 import { validateFlow } from '@shared/flow'
 import { validateTeam } from '@shared/team'
 import { profileLabels } from '@shared/profile'
-import { adoptConfig, installedClis, refreshCliStatuses, saveConfig, useNotes, useSettings } from '../store'
+import { adoptConfig, installedClis, saveConfig, useNotes, useSettings } from '../store'
 import {
   buildNotesPrompt,
   dirKey,
@@ -23,11 +22,7 @@ import { LoadingOverlay } from './LoadingOverlay'
 import { ProfileChoiceGrid } from './ProfileChoiceGrid'
 import { ProfilePickerModal } from './ProfilePickerModal'
 import { toast } from './ToastHost'
-
-const TERMINAL_LABEL: Record<AppConfig['terminal'], string> = {
-  powershell: 'PowerShell',
-  wsl: 'WSL'
-}
+import { SelectCombo } from './SelectCombo'
 
 /** onLaunch 的统一签名：启动页与启动弹窗共用同一个面板，也共用这一个回调形状 */
 export type LaunchHandler = (
@@ -55,7 +50,7 @@ interface PanelProps {
 
 /**
  * 启动面板：启动页与目录行「+」弹窗共用同一份内容
- * （选项目、主 CLI、终端、各任务的子 CLI、注入便签，点「启动」进终端）。
+ * （选项目、主 CLI、各任务的子 CLI、便签 / 输入任务，点「启动」进终端）。
  */
 export function LaunchPanel({ onNav, onLaunch, defaultDirs }: PanelProps): JSX.Element {
   const { cfg, setCfg, clis, loadError } = useSettings()
@@ -75,10 +70,10 @@ export function LaunchPanel({ onNav, onLaunch, defaultDirs }: PanelProps): JSX.E
   const [checkedNoteIds, setCheckedNoteIds] = useState<Set<string>>(new Set())
   /** 项目目录按分组切换：默认「全部」，避免一屏铺开所有目录 */
   const [pickGroup, setPickGroup] = useState<'all' | 'ungrouped' | string>('all')
+  /** 任务输入方式：勾选已有便签，或直接输入任务（会先存成主项目便签再执行） */
+  const [addMode, setAddMode] = useState<'notes' | 'task'>('notes')
+  const [taskText, setTaskText] = useState('')
   const notes = useNotes()
-  const [wsl, setWsl] = useState<WslStatus>({ available: false, distros: [] })
-  const [wslChecking, setWslChecking] = useState(false)
-  const wslSeq = useRef(0)
 
   const flows = cfg?.flows ?? []
   const flowValidation = useMemo(() => {
@@ -140,42 +135,8 @@ export function LaunchPanel({ onNav, onLaunch, defaultDirs }: PanelProps): JSX.E
   const mainDir = baseWorkDir
   useEffect(() => setCheckedNoteIds(new Set()), [mainDir])
 
-  /**
-   * 探测 WSL。force=true 会同步跑一次 wsl.exe（冷启动要几秒，期间整段界面无响应），
-   * 所以只在用户明确动作后才用：切到 WSL、点启动；面板进来看缓存就够了。
-   * 进程里从没探过时即使 force=false 也会自然完成首次探测。
-   */
-  const probeWsl = (force: boolean): Promise<WslStatus> => {
-    const seq = ++wslSeq.current
-    setWslChecking(true)
-    return window.clichilds
-      .wslStatus(force)
-      .then((status) => {
-        if (seq === wslSeq.current) setWsl(status)
-        if (force && cfg?.terminal === 'wsl' && status.available) {
-          void refreshCliStatuses({ terminal: 'wsl', wslDistro: cfg.wslDistro, force: true }).catch(() => undefined)
-        }
-        return status
-      })
-      .catch((): WslStatus => ({ available: false, distros: [] }))
-      .finally(() => {
-        if (seq === wslSeq.current) setWslChecking(false)
-      })
-  }
-
-  // 进来时先看一眼缓存：重探留给上面的下拉选择 / 点启动 / 设置页刷新按钮
-  useEffect(() => {
-    void probeWsl(false)
-  }, [cfg?.terminal])
-
   if (loadError) return <div className="empty">加载失败：{loadError}</div>
   if (!cfg) return <LoadingOverlay text="正在加载配置…" sub="读完配置就能选择项目与 CLI" full />
-
-  const chooseTerminal = (terminal: TerminalKind): void => {
-    savePatch({ terminal })
-    // 切到 WSL 一定要重探：这时才知道机器上现在有没有发行版
-    if (terminal === 'wsl') void probeWsl(true)
-  }
 
   const installed = installedClis(clis)
   const extraWorkDirs = selectedDirs.slice(1)
@@ -240,11 +201,6 @@ export function LaunchPanel({ onNav, onLaunch, defaultDirs }: PanelProps): JSX.E
     setBusy(true)
     try {
       if (!mainProfile) throw new Error('请选择主 CLI')
-      // 选了 WSL 就先真探一次：WSL 可能刚被拉起，别拿启动时的旧结论把启动直接否掉
-      if (cfg.terminal === 'wsl') {
-        const status = await probeWsl(true)
-        if (!status.available) throw new Error('本机还没有可用的 WSL 发行版：先启动 WSL，再点「重新检测」或直接重试')
-      }
       if (isFlowActive && selectedFlow) {
         // 编排模式：记住本次选择的目录与编排；主 CLI 沿用下方选择，不覆盖普通会话的 mainCliId
         await saveConfig({
@@ -281,9 +237,25 @@ export function LaunchPanel({ onNav, onLaunch, defaultDirs }: PanelProps): JSX.E
         }
         await saveConfig({ ...cfg, launch: launchConfig })
       }
-      // 勾选的便签随首条消息投递；不勾就按原来的空启动
-      const picked = availableNotes.filter((note) => checkedNoteIds.has(note.id))
-      const { text, omitted } = buildNotesPrompt(picked)
+      // 输入的任务先落成主项目便签：之后在便签页还能找到、改状态、再次执行
+      const typed = taskText.trim()
+      let picked: Note[] = []
+      let execute = false
+      if (addMode === 'task' && typed) {
+        const firstLine = typed.split('\n').map((line) => line.trim()).find(Boolean) ?? ''
+        const note = await window.clichilds.notesAdd({
+          workDir: effectiveWorkDir,
+          kind: 'text',
+          content: typed,
+          title: firstLine.slice(0, 40) || '启动任务'
+        })
+        picked = [note]
+        execute = true
+      } else {
+        // 勾选的便签随首条消息投递；不勾就按原来的空启动
+        picked = availableNotes.filter((note) => checkedNoteIds.has(note.id))
+      }
+      const { text, omitted } = buildNotesPrompt(picked, execute)
       if (omitted > 0) toast(`便签内容过长，已省略 ${omitted} 条`)
       const effectivePicked = picked.slice(0, picked.length - omitted)
       const flowTask = isFlowActive && effectivePicked[0] ? noteTaskName(effectivePicked[0]) : undefined
@@ -460,7 +432,7 @@ export function LaunchPanel({ onNav, onLaunch, defaultDirs }: PanelProps): JSX.E
         </div>
         {extraWorkDirs.length > 0 && (
           <p className="hint">
-            子项目只把绝对路径写进主 CLI 的提示词（{extraWorkDirs.join('、')}），
+            子项目只把绝对路径写进主 CLI 与各编排节点的任务说明（{extraWorkDirs.join('、')}），
             不会在它们里面另起终端；任务栏里主项目与子项目下都会列出同一个会话。
           </p>
         )}
@@ -493,67 +465,20 @@ export function LaunchPanel({ onNav, onLaunch, defaultDirs }: PanelProps): JSX.E
         {mainProfile && mainPermissionOptions.length > 0 && (
           <div className="main-cli-permission-bar">
             <span className="perm-label">运行权限</span>
-            <select
+            <SelectCombo
               className={`main-permission-select ${currentMainPermission?.dangerous ? 'danger-select' : ''}`}
               value={mainProfile.permissionMode}
               title={currentMainPermission?.description}
-              onChange={(e) => updateProfilePermission(mainProfile.id, e.target.value)}
-            >
-              {mainPermissionOptions.map((opt) => (
-                <option key={opt.id} value={opt.id}>
-                  {opt.label}{opt.dangerous ? '（高危）' : ''}
-                </option>
-              ))}
-            </select>
+              onChange={(val) => updateProfilePermission(mainProfile.id, val)}
+              options={mainPermissionOptions.map((opt) => ({
+                value: opt.id,
+                label: `${opt.label}${opt.dangerous ? '（高危）' : ''}`
+              }))}
+            />
             {currentMainPermission?.description && (
               <span className="perm-desc">{currentMainPermission.description}</span>
             )}
           </div>
-        )}
-      </section>
-
-      <section className="section">
-        <div className="section-head">
-          <h2>终端</h2>
-          <span className="hint">主终端与子任务跑在哪个 Shell 里</span>
-          <span className="spacer" />
-          <button disabled={wslChecking} onClick={() => void probeWsl(true)} title="重新跑一次 wsl.exe，WSL 刚启动时用这个刷新发行版列表">
-            {wslChecking ? '检测中…' : '重新检测'}
-          </button>
-        </div>
-        <div className="row">
-          <div className="seg">
-            {TERMINALS.map((t) => (
-              <button
-                key={t.id}
-                className={cfg.terminal === t.id ? 'on' : ''}
-                onClick={() => chooseTerminal(t.id)}
-              >
-                {t.id === 'wsl' && !wsl.available ? `${t.label}（未检测到）` : t.label}
-              </button>
-            ))}
-          </div>
-          {cfg.terminal === 'wsl' && (
-            <>
-              <label className="field">发行版</label>
-              <select
-                value={cfg.wslDistro}
-                onChange={(e) => savePatch({ wslDistro: e.target.value })}
-                title="留空 = 系统默认发行版"
-              >
-                <option value="">系统默认</option>
-                {wsl.distros.map((distro) => (
-                  <option key={distro} value={distro}>{distro}</option>
-                ))}
-              </select>
-            </>
-          )}
-        </div>
-        {cfg.terminal === 'wsl' && !wsl.available && (
-          <p className="hint">
-            还没检测到可用的 WSL 发行版。WSL 已经起来的话点「重新检测」刷新列表；
-            也可以直接点「启动」，应用会再探一次（探不到才报错）。
-          </p>
         )}
       </section>
 
@@ -619,42 +544,78 @@ export function LaunchPanel({ onNav, onLaunch, defaultDirs }: PanelProps): JSX.E
 
       <section className="section">
         <div className="section-head">
-          <h2>注入便签</h2>
-          <span className="hint">勾选的便签会在会话就绪后作为第一条消息发出</span>
+          <h2>任务输入</h2>
+          <span className="hint">
+            {addMode === 'notes'
+              ? '勾选的便签会在会话就绪后作为第一条消息发出'
+              : '输入的任务会先保存为主项目的便签，再按便签执行逻辑发给 CLI'}
+          </span>
           <span className="spacer" />
           <button onClick={() => onNav('notes')}>管理</button>
         </div>
-        {availableNotes.length === 0 ? (
-          <div className="empty">
-            {dirNotes.length > 0
-              ? '该工作目录的便签都已完成了 —— 到「便签」页把状态改回未处理即可再注入。'
-              : '该工作目录还没有便签 —— 到左侧「便签」页查看，或在终端里右键加入。'}
-          </div>
+        <div className="pick-group-tabs" role="tablist" aria-label="任务输入方式">
+          <button
+            type="button"
+            role="tab"
+            aria-selected={addMode === 'notes'}
+            className={`pick-group-tab ${addMode === 'notes' ? 'on' : ''}`}
+            onClick={() => setAddMode('notes')}
+          >
+            勾选便签
+            <span className="pick-group-count">{availableNotes.length}</span>
+          </button>
+          <button
+            type="button"
+            role="tab"
+            aria-selected={addMode === 'task'}
+            className={`pick-group-tab ${addMode === 'task' ? 'on' : ''}`}
+            onClick={() => setAddMode('task')}
+          >
+            输入任务
+          </button>
+        </div>
+        {addMode === 'notes' ? (
+          availableNotes.length === 0 ? (
+            <div className="empty">
+              {dirNotes.length > 0
+                ? '该工作目录的便签都已完成了 —— 到「便签」页把状态改回未处理即可再注入。'
+                : '该工作目录还没有便签 —— 到左侧「便签」页查看，或在终端里右键加入。'}
+            </div>
+          ) : (
+            <div className="notes-pick">
+              {availableNotes.map((note) => {
+                const on = checkedNoteIds.has(note.id)
+                return (
+                  <label key={note.id} className={`notes-pick-row ${on ? 'on' : ''}`} title={note.content}>
+                    <input
+                      type="checkbox"
+                      checked={on}
+                      onChange={() =>
+                        setCheckedNoteIds((old) => {
+                          const next = new Set(old)
+                          if (next.has(note.id)) next.delete(note.id)
+                          else next.add(note.id)
+                          return next
+                        })
+                      }
+                    />
+                    <span className="notes-pick-title">{noteTitle(note)}</span>
+                    <span className={`note-kind ${note.kind}`}>{noteKindLabel(note.kind)}</span>
+                    <span className="notes-pick-time">{noteStamp(note.createdAt)}</span>
+                  </label>
+                )
+              })}
+            </div>
+          )
         ) : (
-          <div className="notes-pick">
-            {availableNotes.map((note) => {
-              const on = checkedNoteIds.has(note.id)
-              return (
-                <label key={note.id} className={`notes-pick-row ${on ? 'on' : ''}`} title={note.content}>
-                  <input
-                    type="checkbox"
-                    checked={on}
-                    onChange={() =>
-                      setCheckedNoteIds((old) => {
-                        const next = new Set(old)
-                        if (next.has(note.id)) next.delete(note.id)
-                        else next.add(note.id)
-                        return next
-                      })
-                    }
-                  />
-                  <span className="notes-pick-title">{noteTitle(note)}</span>
-                  <span className={`note-kind ${note.kind}`}>{noteKindLabel(note.kind)}</span>
-                  <span className="notes-pick-time">{noteStamp(note.createdAt)}</span>
-                </label>
-              )
-            })}
-          </div>
+          <textarea
+            className="launch-task-textarea"
+            value={taskText}
+            spellCheck={false}
+            rows={5}
+            placeholder="把要交给主 CLI 的任务写在这里；启动时会自动保存为主项目的便签并立即执行"
+            onChange={(e) => setTaskText(e.target.value)}
+          />
         )}
       </section>
 
@@ -672,8 +633,7 @@ export function LaunchPanel({ onNav, onLaunch, defaultDirs }: PanelProps): JSX.E
               )}
               <span className="dim">
                 {' · '}
-                {mainProfile?.model || 'CLI 默认模型'} · {mainLabels?.permissionLabel ?? ''} ·{' '}
-                {TERMINAL_LABEL[cfg.terminal]}
+                {mainProfile?.model || 'CLI 默认模型'} · {mainLabels?.permissionLabel ?? ''}
               </span>
             </>
           ) : (
@@ -683,7 +643,7 @@ export function LaunchPanel({ onNav, onLaunch, defaultDirs }: PanelProps): JSX.E
         </div>
         <button
           className="primary lg"
-          disabled={!effectiveWorkDir || !cliOk || busy}
+          disabled={!effectiveWorkDir || !cliOk || busy || (addMode === 'task' && !taskText.trim())}
           onClick={() => void launch()}
         >
           {busy ? '启动中…' : '启动 →'}
@@ -795,7 +755,7 @@ function TaskSelectionSection(props: {
                 </span>
                 {permissionOptions.length > 0 && props.onPermissionChange && (
                   <div className="row-permission-cell">
-                    <select
+                    <SelectCombo
                       className={`row-permission-select ${currentPermission?.dangerous ? 'danger-select' : ''}`}
                       value={profile.permissionMode}
                       title={
@@ -803,14 +763,12 @@ function TaskSelectionSection(props: {
                           ? `运行权限：${currentPermission.label} · ${currentPermission.description}`
                           : `运行权限：${currentPermission?.label ?? profile.permissionMode}`
                       }
-                      onChange={(e) => props.onPermissionChange?.(profile.id, e.target.value)}
-                    >
-                      {permissionOptions.map((opt) => (
-                        <option key={opt.id} value={opt.id}>
-                          {opt.label}{opt.dangerous ? '（高危）' : ''}
-                        </option>
-                      ))}
-                    </select>
+                      onChange={(val) => props.onPermissionChange?.(profile.id, val)}
+                      options={permissionOptions.map((opt) => ({
+                        value: opt.id,
+                        label: `${opt.label}${opt.dangerous ? '（高危）' : ''}`
+                      }))}
+                    />
                   </div>
                 )}
               </div>

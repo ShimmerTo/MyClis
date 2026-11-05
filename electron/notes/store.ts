@@ -208,6 +208,40 @@ export class NotesStore {
     this.commit(this.items.map((item) => ranks.has(item.id) ? { ...item, order: ranks.get(item.id) } : item))
   }
 
+  /**
+   * 把一条便签移动到另一个工作目录（也可用于同目录内换位）。
+   * beforeId 指定插到目标组哪一条前面，省略则置顶；状态、执行关联与创建时间一并保留，
+   * 只有归属目录与排序号变化。目标组重新编号为连续序号，避免跨组后 order 撞车。
+   */
+  move(input: { id: string; workDir: string; beforeId?: string }): void {
+    this.ensure()
+    const source = this.items.find((item) => item.id === input.id)
+    if (!source) throw new Error('便签已不存在')
+    const targetDir = input.workDir.trim()
+    if (!targetDir) throw new Error('请选择目标工作目录')
+    const targetKey = resolve(targetDir).toLowerCase()
+    const sourceKey = resolve(source.workDir).toLowerCase()
+    const beforeId = typeof input.beforeId === 'string' ? input.beforeId.trim() : ''
+    if (sourceKey === targetKey && beforeId === source.id) return
+    // 目标组先排除自己：同目录换位时，插到自己前面等于没动
+    const target = this.list().filter(
+      (item) =>
+        item.id !== source.id &&
+        resolve(item.workDir).toLowerCase() === targetKey
+    )
+    const insertAt = beforeId ? Math.max(0, target.findIndex((item) => item.id === beforeId)) : 0
+    const moved: Note = { ...source, workDir: targetDir, updatedAt: Date.now() }
+    const ordered = [...target]
+    ordered.splice(insertAt, 0, moved)
+    const ranks = new Map(ordered.map((item, position) => [item.id, position]))
+    this.commit(
+      this.items.map((item) => {
+        if (item.id === source.id) return { ...moved, order: ranks.get(item.id)! }
+        return ranks.has(item.id) ? { ...item, order: ranks.get(item.id) } : item
+      })
+    )
+  }
+
   private commit(next: Note[]): void {
     const dir = notesBaseDir()
     try {

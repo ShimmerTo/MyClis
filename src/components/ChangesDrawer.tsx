@@ -1,5 +1,6 @@
-import { useEffect, useMemo, useState } from 'react'
-import type { CSSProperties, MouseEvent as ReactMouseEvent } from 'react'
+import { useEffect, useMemo, useRef, useState } from 'react'
+import { createPortal } from 'react-dom'
+import type { CSSProperties, MouseEvent as ReactMouseEvent, PointerEvent as ReactPointerEvent } from 'react'
 import { DiffModeEnum, DiffView } from '@git-diff-view/react'
 import { generateDiffFile, getLang } from '@git-diff-view/file'
 import '@git-diff-view/react/styles/diff-view-pure.css'
@@ -7,6 +8,14 @@ import type { ChangeFile, ChangeKind, GitChangeAction, GitDiffResult } from '@sh
 import { useDrawerHeight } from './useDrawerHeight'
 import { useNoteMenu } from './NoteContextMenu'
 import { ConfirmDialog } from './ConfirmDialog'
+import { toastFail, toastOk } from './ToastHost'
+import {
+  GIT_TREE_WIDTH_MAX,
+  GIT_TREE_WIDTH_MIN,
+  persistGitTreeWidth,
+  setGitTreeWidth,
+  useGitTreeWidth
+} from '../gitTreeState'
 
 /**
  * 变更清单的三个分组。跟 VS Code 的口径一致：按 `git status` 的 XY 两列判，不看 kind。
@@ -247,11 +256,22 @@ export function useChanges(
    */
   const act = async (action: GitChangeAction, paths: string[]): Promise<void> => {
     setActError('')
+    const doneLabel =
+      action === 'stage' ? '已暂存' : action === 'unstage' ? '已取消暂存' : action === 'discard' ? '已放弃更改' : '已删除文件'
     try {
       const result = await window.clichilds.gitAct({ workDir, action, paths })
-      if (!result.ok) setActError(result.error ?? '操作失败')
+      if (!result.ok) {
+        // 表头会显示原因，但抽屉收起时看不见，失败必须同时给一条可读提示
+        const message = result.error ?? '操作失败'
+        setActError(message)
+        toastFail(message)
+        return
+      }
+      toastOk(doneLabel)
     } catch (e: unknown) {
-      setActError(errorText(e))
+      const message = errorText(e)
+      setActError(message)
+      toastFail(message)
     }
   }
 
@@ -417,6 +437,17 @@ function IconTrash(): JSX.Element {
   )
 }
 
+/** 更多操作：水平三点 */
+function IconDots(): JSX.Element {
+  return (
+    <svg viewBox="0 0 16 16" width="14" height="14" aria-hidden="true" focusable="false" fill="currentColor">
+      <circle cx="3" cy="8" r="1.5" />
+      <circle cx="8" cy="8" r="1.5" />
+      <circle cx="13" cy="8" r="1.5" />
+    </svg>
+  )
+}
+
 interface TreeNode {
   name: string
   path: string
@@ -480,25 +511,63 @@ function ChangeFileRow({
     target: { label: file.path, kind: 'file', relativePath: file.path }
   })
   const [pending, setPending] = useState<GitChangeAction | null>(null)
+  const [menuOpen, setMenuOpen] = useState(false)
+  const [menuPos, setMenuPos] = useState<{ right: number; top: number } | null>(null)
+  const triggerRef = useRef<HTMLButtonElement | null>(null)
 
-  const run = (action: GitChangeAction) => (e: ReactMouseEvent<HTMLButtonElement>): void => {
+  const toggleMenu = (e: ReactMouseEvent): void => {
     e.stopPropagation()
-    if (action === 'discard' || action === 'remove') {
-      setPending(action)
+    if (menuOpen) {
+      setMenuOpen(false)
       return
     }
-    void session.act(action, [file.path])
+    const box = triggerRef.current?.getBoundingClientRect()
+    if (!box) return
+    const spaceBelow = window.innerHeight - box.bottom
+    if (spaceBelow < 180) {
+      setMenuPos({ right: window.innerWidth - box.right, top: Math.max(10, box.top - 160) })
+    } else {
+      setMenuPos({ right: window.innerWidth - box.right, top: box.bottom + 4 })
+    }
+    setMenuOpen(true)
   }
+
+  useEffect(() => {
+    if (!menuOpen) return
+    const onKey = (event: KeyboardEvent): void => {
+      if (event.key === 'Escape') setMenuOpen(false)
+    }
+    const onDown = (event: MouseEvent): void => {
+      const target = event.target
+      if (!(target instanceof HTMLElement)) return
+      if (triggerRef.current?.contains(target) || target.closest('.chg-more-menu')) return
+      setMenuOpen(false)
+    }
+    const onScroll = (): void => {
+      setMenuOpen(false)
+    }
+    window.addEventListener('keydown', onKey)
+    window.addEventListener('mousedown', onDown)
+    window.addEventListener('scroll', onScroll, true)
+    return () => {
+      window.removeEventListener('keydown', onKey)
+      window.removeEventListener('mousedown', onDown)
+      window.removeEventListener('scroll', onScroll, true)
+    }
+  }, [menuOpen])
 
   return (
     <div
-      className={`chg-row file ${active ? 'on' : ''}`}
+      className={`chg-row file ${active ? 'on' : ''} ${menuOpen ? 'menu-open' : ''}`}
       style={pad}
       role="button"
       tabIndex={0}
       title={`${KIND_TITLE[file.kind]} · ${file.path}（git: ${file.x}${file.y}）`}
       onClick={() => session.select(file.path)}
-      onContextMenu={menu.onContextMenu}
+      onContextMenu={(e) => {
+        setMenuOpen(false)
+        menu.onContextMenu(e)
+      }}
       onKeyDown={(e) => {
         if (e.key === 'Enter' || e.key === ' ') {
           e.preventDefault()
@@ -509,57 +578,114 @@ function ChangeFileRow({
       <span className={`chg-badge ${file.kind}`}>{BADGE[file.kind]}</span>
       <span className="chg-name">{name}</span>
       <span className="chg-actions">
-        {group === 'changes' ? (
-          <>
-            <button
-              className="chg-act danger"
-              title="放弃更改（工作区恢复到最近一次暂存/提交的内容）"
-              onClick={run('discard')}
-            >
-              <IconDiscard />
-            </button>
-            <button className="chg-act" title="暂存此文件" onClick={run('stage')}>
-              <IconStage />
-            </button>
-          </>
-        ) : null}
-        {group === 'staged' ? (
-          <button className="chg-act" title="取消暂存（改动退回工作区）" onClick={run('unstage')}>
-            <IconUnstage />
-          </button>
-        ) : null}
-        {group === 'untracked' ? (
-          <>
-            <button className="chg-act danger" title="删除此文件（从磁盘删掉，不可撤销）" onClick={run('remove')}>
-              <IconTrash />
-            </button>
-            <button className="chg-act" title="暂存此文件" onClick={run('stage')}>
-              <IconStage />
-            </button>
-          </>
-        ) : null}
         <button
-          className="chg-act"
-          title="整屏查看该文件的对比"
-          onClick={(e) => {
-            e.stopPropagation()
-            session.select(file.path)
-            session.setMaximized(true)
-          }}
+          ref={triggerRef}
+          className="chg-act chg-more-btn"
+          title="更多操作"
+          onClick={toggleMenu}
         >
-          <IconExpand />
-        </button>
-        <button
-          className="chg-act"
-          title="在资源管理器中打开"
-          onClick={(e) => {
-            e.stopPropagation()
-            session.reveal(file.path)
-          }}
-        >
-          <IconFolder />
+          <IconDots />
         </button>
       </span>
+      {menuOpen && menuPos && createPortal(
+        <div
+          className="notes-menu chg-more-menu"
+          style={{ right: menuPos.right, top: menuPos.top }}
+          onMouseDown={(e) => e.stopPropagation()}
+        >
+          {group === 'changes' && (
+            <>
+              <button
+                type="button"
+                onClick={(e) => {
+                  e.stopPropagation()
+                  setMenuOpen(false)
+                  void session.act('stage', [file.path])
+                }}
+              >
+                <IconStage />
+                <span>暂存此文件</span>
+              </button>
+              <button
+                type="button"
+                className="danger"
+                onClick={(e) => {
+                  e.stopPropagation()
+                  setMenuOpen(false)
+                  setPending('discard')
+                }}
+              >
+                <IconDiscard />
+                <span>放弃更改</span>
+              </button>
+            </>
+          )}
+          {group === 'staged' && (
+            <button
+              type="button"
+              onClick={(e) => {
+                e.stopPropagation()
+                setMenuOpen(false)
+                void session.act('unstage', [file.path])
+              }}
+            >
+              <IconUnstage />
+              <span>取消暂存</span>
+            </button>
+          )}
+          {group === 'untracked' && (
+            <>
+              <button
+                type="button"
+                onClick={(e) => {
+                  e.stopPropagation()
+                  setMenuOpen(false)
+                  void session.act('stage', [file.path])
+                }}
+              >
+                <IconStage />
+                <span>暂存此文件</span>
+              </button>
+              <button
+                type="button"
+                className="danger"
+                onClick={(e) => {
+                  e.stopPropagation()
+                  setMenuOpen(false)
+                  setPending('remove')
+                }}
+              >
+                <IconTrash />
+                <span>删除此文件</span>
+              </button>
+            </>
+          )}
+          <button
+            type="button"
+            onClick={(e) => {
+              e.stopPropagation()
+              setMenuOpen(false)
+              session.select(file.path)
+              session.setMaximized(true)
+            }}
+          >
+            <IconExpand />
+            <span>整屏查看对比</span>
+          </button>
+          <button
+            type="button"
+            onClick={(e) => {
+              e.stopPropagation()
+              setMenuOpen(false)
+              session.reveal(file.path)
+            }}
+          >
+            <IconFolder />
+            <span>在资源管理器中打开</span>
+          </button>
+        </div>,
+        document.body
+      )}
       {menu.menu}
       {pending ? (
         <ConfirmDialog
@@ -622,7 +748,7 @@ function renderNodes(session: ChangesSession, group: ChangeGroupKey, node: TreeN
  * 左侧变更树：先按「更改 / 已暂存 / 未跟踪」分成三个可折叠的小节，节内仍是目录树。
  * 分组与目录树都在 files 变化时才重算，hover 之类的交互不会触发。
  */
-export function ChangeTree({ session }: { session: ChangesSession }): JSX.Element {
+export function ChangeTree({ session, width }: { session: ChangesSession; width?: number }): JSX.Element {
   const groups = useMemo(
     () =>
       groupFiles(session.files).map((group) => ({
@@ -634,9 +760,11 @@ export function ChangeTree({ session }: { session: ChangesSession }): JSX.Elemen
     [session.files]
   )
 
+  const navStyle = width ? { width: `${width}px`, flex: `0 0 ${width}px` } : undefined
+
   if (session.count === 0) {
     return (
-      <nav className="output-list chg-list">
+      <nav className="output-list chg-list" style={navStyle}>
         <p className="hint" style={{ padding: 12 }}>
           工作目录暂无改动
         </p>
@@ -645,7 +773,7 @@ export function ChangeTree({ session }: { session: ChangesSession }): JSX.Elemen
   }
 
   return (
-    <nav className="output-list chg-list">
+    <nav className="output-list chg-list" style={navStyle}>
       {groups.map((group) => {
         const folded = session.collapsedGroups.has(group.key)
         return (
@@ -778,6 +906,82 @@ export function DiffPane({ session, dark }: { session: ChangesSession; dark: boo
   )
 }
 
+/**
+ * 变更主体区域共享容器组件：
+ * 包含左侧变更树、垂直可拖拽 resizer 分隔条、以及右侧 Diff 对比视图；
+ * 自动同步共享树宽记忆并根据当前容器宽度动态钳制，保证右侧 Diff 区可用。
+ */
+export function ChangesViewBody({
+  session,
+  dark,
+  className
+}: {
+  session: ChangesSession
+  dark: boolean
+  className?: string
+}): JSX.Element {
+  const treeWidth = useGitTreeWidth()
+  const containerRef = useRef<HTMLDivElement | null>(null)
+  const [actualWidth, setActualWidth] = useState(treeWidth)
+
+  // 容器尺寸钳制：确保右侧 Diff 区至少预留 120px 宽度
+  const clampedWidth = useMemo(() => {
+    if (!containerRef.current) return treeWidth
+    const containerW = containerRef.current.clientWidth
+    if (containerW <= 0) return treeWidth
+    const maxAllowed = Math.max(GIT_TREE_WIDTH_MIN, containerW - 125)
+    return Math.min(treeWidth, maxAllowed)
+  }, [treeWidth])
+
+  useEffect(() => {
+    setActualWidth(clampedWidth)
+  }, [clampedWidth])
+
+  const handleResizeStart = (event: ReactPointerEvent<HTMLDivElement>): void => {
+    event.preventDefault()
+    const startX = event.clientX
+    const startWidth = actualWidth
+    let currentWidth = startWidth
+
+    const onPointerMove = (e: PointerEvent): void => {
+      const delta = e.clientX - startX
+      const containerW = containerRef.current?.clientWidth ?? 1000
+      const maxAllowed = Math.max(GIT_TREE_WIDTH_MIN, Math.min(GIT_TREE_WIDTH_MAX, containerW - 125))
+      const next = Math.round(Math.min(maxAllowed, Math.max(GIT_TREE_WIDTH_MIN, startWidth + delta)))
+      currentWidth = next
+      setActualWidth(next)
+      setGitTreeWidth(next)
+    }
+
+    const finishDrag = (): void => {
+      window.removeEventListener('pointermove', onPointerMove)
+      window.removeEventListener('pointerup', finishDrag)
+      window.removeEventListener('pointercancel', finishDrag)
+      window.removeEventListener('blur', finishDrag)
+      document.body.classList.remove('dock-resizing')
+      persistGitTreeWidth(currentWidth)
+    }
+
+    document.body.classList.add('dock-resizing')
+    window.addEventListener('pointermove', onPointerMove)
+    window.addEventListener('pointerup', finishDrag)
+    window.addEventListener('pointercancel', finishDrag)
+    window.addEventListener('blur', finishDrag)
+  }
+
+  return (
+    <div className={`output-body ${className ?? ''}`} ref={containerRef}>
+      <ChangeTree session={session} width={actualWidth} />
+      <div
+        className="chg-tree-resizer"
+        onPointerDown={handleResizeStart}
+        title="拖动调整树结构栏宽度"
+      />
+      <DiffPane session={session} dark={dark} />
+    </div>
+  )
+}
+
 /** 表头右侧的控制组：视图切换 + 最大化/还原 */
 function HeadControls({ session }: { session: ChangesSession }): JSX.Element {
   return (
@@ -837,10 +1041,7 @@ export function ChangesDrawer({
           —
         </button>
       </header>
-      <div className="output-body">
-        <ChangeTree session={session} />
-        <DiffPane session={session} dark={dark} />
-      </div>
+      <ChangesViewBody session={session} dark={dark} />
     </section>
   )
 }
@@ -867,10 +1068,51 @@ export function ChangesMaxDrawer({ session, dark }: { session: ChangesSession; d
           —
         </button>
       </header>
-      <div className="output-body">
-        <ChangeTree session={session} />
-        <DiffPane session={session} dark={dark} />
-      </div>
+      <ChangesViewBody session={session} dark={dark} />
     </aside>
+  )
+}
+
+/**
+ * 变更右侧停靠面板内容组件：
+ * 将变更文件树与 diff 对比嵌入右侧面板，支持点选文件、暂存/放弃修改以及整屏放大查看。
+ */
+export function ChangesDockContent({
+  session,
+  dark,
+  onClose
+}: {
+  session: ChangesSession
+  dark: boolean
+  onClose: () => void
+}): JSX.Element {
+  return (
+    <div className="dock-content changes-dock">
+      <header className="dock-head changes-dock-head">
+        <div className="dock-head-title">
+          <IconChanges />
+          <b>变更</b>
+          <span className="hint">
+            {session.count} 个文件{session.diff?.truncated ? ' · 已截断' : ''}
+          </span>
+        </div>
+        {session.actError ? (
+          <span className="chg-act-error" title={session.actError}>
+            {session.actError}
+          </span>
+        ) : null}
+        <span className="spacer" />
+        <HeadControls session={session} />
+        <button
+          type="button"
+          className="dock-tool-btn close"
+          onClick={onClose}
+          title="收起变更面板"
+        >
+          ✕
+        </button>
+      </header>
+      <ChangesViewBody session={session} dark={dark} className="changes-dock-body" />
+    </div>
   )
 }

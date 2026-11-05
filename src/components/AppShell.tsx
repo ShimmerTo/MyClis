@@ -1,8 +1,19 @@
 import { useEffect, useState } from 'react'
 import type { PointerEvent as ReactPointerEvent, ReactNode } from 'react'
-import { applyTheme, hasUnseenUpdate, saveConfig, useDirPendingMemoryCount, useGlobalPendingMemoryCount, useSettings, useUpdateState } from '../store'
+import {
+  applyTheme,
+  hasUnseenUpdate,
+  saveConfig,
+  useDirPendingMemoryCount,
+  usePendingCandidateCount,
+  usePromptOptimizeReadyCount,
+  useScheduledTasks,
+  useSettings,
+  useUpdateState
+} from '../store'
 import { THEMES } from '@shared/types'
 import type { AppConfig, ThemeKind } from '@shared/types'
+import { formatRunAt, formatRunAtShort, latestRunAt } from '@shared/schedule'
 import { dirBase, dirKey, ipcErrorText, sameDir } from '../notes'
 import {
   persistRailWidth,
@@ -15,7 +26,7 @@ import {
 } from '../railState'
 
 import { RailTasks } from './RailTasks'
-import { toast } from './ToastHost'
+import { toastOk, toastFail } from './ToastHost'
 import '../theme/ssh-host.css'
 
 const brandIcon = new URL('../../build/icon.png', import.meta.url).href
@@ -24,7 +35,7 @@ const brandIcon = new URL('../../build/icon.png', import.meta.url).href
 const UPDATE_VIEW: View = 'ui'
 
 /** 路由：welcome 只在首次使用（无任何配置）时出现，不进侧栏；launch 是初始主页但不进菜单，入口在目录行的 + */
-export type View = 'welcome' | 'launch' | 'dirs' | 'run' | 'notes' | 'ui' | 'commands' | 'ssh' | 'database' | 'computer' | 'memory'
+export type View = 'welcome' | 'launch' | 'dirs' | 'run' | 'notes' | 'ui' | 'commands' | 'ssh' | 'database' | 'computer' | 'memory' | 'schedules' | 'knowledge'
 
 const navIcon = (children: ReactNode): JSX.Element => (
   <svg
@@ -174,19 +185,6 @@ const NAV_GROUPS: NavGroup[] = [
         )
       },
       {
-        view: 'computer',
-        label: 'AI 电脑控制',
-        icon: navIcon(
-          <>
-            <rect x="2" y="3" width="20" height="14" rx="2" />
-            <line x1="8" y1="21" x2="16" y2="21" />
-            <line x1="12" y1="17" x2="12" y2="21" />
-            <circle cx="12" cy="10" r="2.5" />
-            <path d="M12 5.5v1M12 13.5v1M7.5 10h1M15.5 10h1" />
-          </>
-        )
-      },
-      {
         view: 'memory',
         label: '长期记忆',
         icon: navIcon(
@@ -197,14 +195,56 @@ const NAV_GROUPS: NavGroup[] = [
             <circle cx="16" cy="11" r="1" />
           </>
         )
+      },
+      {
+        view: 'knowledge',
+        label: '知识库',
+        icon: navIcon(
+          <>
+            <path d="M14 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V8z" />
+            <path d="M14 2v6h6M8 13h8M8 17h6" />
+          </>
+        )
       }
     ]
   }
 ]
 
+/** 「更多」子菜单：能力与集成里不常用但需要独立入口的页面 */
+const MORE_ITEMS: NavItem[] = [
+  {
+    view: 'computer',
+    label: 'AI 电脑控制',
+    icon: navIcon(
+      <>
+        <rect x="2" y="3" width="20" height="14" rx="2" />
+        <line x1="8" y1="21" x2="16" y2="21" />
+        <line x1="12" y1="17" x2="12" y2="21" />
+        <circle cx="12" cy="10" r="2.5" />
+        <path d="M12 5.5v1M12 13.5v1M7.5 10h1M15.5 10h1" />
+      </>
+    )
+  },
+  {
+    view: 'schedules',
+    label: '定时任务',
+    icon: navIcon(
+      <>
+        <circle cx="12" cy="12" r="9" />
+        <path d="M12 7v5l3.2 2" />
+      </>
+    )
+  }
+]
+
+/** 「更多」是展开组而不是页面：view 用不到，这里只在渲染时切换展开状态 */
+const MORE_TOGGLE_ICON = navIcon(
+  <path d="M5 12h.01M12 12h.01M19 12h.01" strokeWidth="3" />
+)
+
 /** 菜单行尾的新建便签按钮：终端页的入口撤走后，这是唯一开便签窗口的地方 */
 const openNoteWindow = (): void => {
-  void window.clichilds.openNoteWindow().catch((error: unknown) => toast(ipcErrorText(error)))
+  void window.clichilds.openNoteWindow().catch((error: unknown) => toastFail(ipcErrorText(error)))
 }
 
 interface Props {
@@ -233,7 +273,18 @@ export function ShellRail(props: {
   const currentTaskDir = useCurrentTaskWorkDir()
   const targetWorkDir = currentTaskDir || cfg?.launch?.workDir || cfg?.workDirs[0] || ''
   const dirPendingMemoryCount = useDirPendingMemoryCount(targetWorkDir)
+  const pendingCandidateCount = usePendingCandidateCount(targetWorkDir)
+  const promptOptimizeReadyCount = usePromptOptimizeReadyCount()
+  // 定时任务菜单行尾的最近触发时间：与定时任务页共用同一份整表推送
+  const tasks = useScheduledTasks()
+  const latestRun = latestRunAt(tasks)
   const dot = hasUnseenUpdate(update) ? UPDATE_VIEW : undefined
+  const [moreOpen, setMoreOpen] = useState(false)
+  const moreActive = props.view === 'computer' || props.view === 'schedules'
+  // 从其它入口切到「更多」里的页面时自动展开，避免当前页在菜单里看不到高亮
+  useEffect(() => {
+    if (moreActive) setMoreOpen(true)
+  }, [moreActive])
 
   const collapsed = useRailCollapsed()
   const width = useRailWidth()
@@ -245,7 +296,7 @@ export function ShellRail(props: {
       if (!picked) return
       const current = cfg ?? (await window.clichilds.configGet())
       if (current.workDirs.some((d) => sameDir(d, picked))) {
-        toast('该工作目录已在列表中')
+        toastFail('该工作目录已在列表中')
         return
       }
       const nextDirs = [...current.workDirs, picked]
@@ -261,9 +312,9 @@ export function ShellRail(props: {
       }
       await saveConfig(next)
       updateRailOpenDirs((old) => new Set([...old, dirKey(picked)]))
-      toast(`已添加工作目录：${dirBase(picked)}`)
+      toastOk(`已添加工作目录：${dirBase(picked)}`)
     } catch (error: unknown) {
-      toast(ipcErrorText(error))
+      toastFail(ipcErrorText(error))
     }
   }
 
@@ -275,9 +326,9 @@ export function ShellRail(props: {
       const nextItem = THEMES[(curIdx + 1) % THEMES.length]
       applyTheme(nextItem.id)
       await saveConfig({ ...current, theme: nextItem.id })
-      toast(`已切换皮肤：${nextItem.label}`)
+      toastOk(`已切换皮肤：${nextItem.label}`)
     } catch (error: unknown) {
-      toast(ipcErrorText(error))
+      toastFail(ipcErrorText(error))
     }
   }
 
@@ -354,6 +405,20 @@ export function ShellRail(props: {
                         {dirPendingMemoryCount}
                       </span>
                     )}
+                    {n.view === 'memory' && pendingCandidateCount > 0 && (
+                      <span
+                        className="shell-nav-dot"
+                        title={`共有 ${pendingCandidateCount} 个待确认候选`}
+                        aria-hidden="true"
+                      />
+                    )}
+                    {n.view === 'knowledge' && promptOptimizeReadyCount > 0 && (
+                      <span
+                        className="shell-nav-dot"
+                        title={`共有 ${promptOptimizeReadyCount} 个待确认优化草稿`}
+                        aria-hidden="true"
+                      />
+                    )}
 
                     {dot === n.view && <span className="shell-nav-dot" aria-hidden="true" />}
                   </button>
@@ -387,6 +452,38 @@ export function ShellRail(props: {
                   ) : null}
                 </div>
               ))}
+              {group.id === 'integrations' ? (
+                <>
+                  <div className="shell-nav-item">
+                    <button
+                      className={moreActive ? 'active' : ''}
+                      aria-expanded={moreOpen}
+                      onClick={() => setMoreOpen((open) => !open)}
+                    >
+                      {MORE_TOGGLE_ICON}
+                      <span className="shell-nav-label">更多</span>
+                      <span className={`shell-nav-caret${moreOpen ? ' open' : ''}`} aria-hidden="true">▾</span>
+                    </button>
+                  </div>
+                  {moreOpen && MORE_ITEMS.map((n) => (
+                    <div key={n.view} className="shell-nav-item shell-nav-child">
+                      <button
+                        className={props.view === n.view ? 'active' : ''}
+                        onClick={() => props.onNav(n.view)}
+                        aria-current={props.view === n.view ? 'page' : undefined}
+                      >
+                        {n.icon}
+                        <span className="shell-nav-label">{n.label}</span>
+                        {n.view === 'schedules' && latestRun !== null && (
+                          <span className="shell-nav-time" title={`最近触发：${formatRunAt(latestRun)}`}>
+                            {formatRunAtShort(latestRun)}
+                          </span>
+                        )}
+                      </button>
+                    </div>
+                  ))}
+                </>
+              ) : null}
             </div>
           ))}
         </nav>

@@ -1,14 +1,14 @@
 import { useEffect, useMemo, useState } from 'react'
 import { createPortal } from 'react-dom'
 import type { CliDetectedModel, CliId } from '@shared/types'
-import { toast } from './ToastHost'
+import { toast, toastOk, toastFail } from './ToastHost'
 
 interface Props {
   /** CLI 标识 */
   cli: CliId
   /** CLI 展示名称 */
   cliLabel: string
-  /** 通过 agy models 检测到的模型列表 */
+  /** 检测到的官方可用模型列表 */
   models: CliDetectedModel[]
   /** 当前已配置的模型列表（用于标记已存在与计算新增量） */
   currentModels: string[]
@@ -43,7 +43,7 @@ function IconCheck(): JSX.Element {
 
 /**
  * CLI 官方可用模型列表弹窗：
- * 展示通过 agy models 检测出的可用模型，支持单项复制、复制全部，以及直接导入（覆盖或追加）到当前可用模型输入框中。
+ * 展示通过官方 CLI 检测出的可用模型，支持单项复制、复制全部，以及直接导入（覆盖或追加）到当前可用模型输入框中。
  */
 export function CliModelsModal(props: Props): JSX.Element {
   const { cliLabel, models, currentModels, onClose, onImport } = props
@@ -76,10 +76,10 @@ export function CliModelsModal(props: Props): JSX.Element {
     try {
       await navigator.clipboard.writeText(id)
       setCopiedId(id)
-      toast(`已复制模型 ID：${id}`)
+      toastOk(`已复制模型 ID：${id}`)
       setTimeout(() => setCopiedId((curr) => (curr === id ? null : curr)), 1800)
     } catch {
-      toast('复制失败，请手动选择复制')
+      toastFail('复制失败，请手动选择复制')
     }
   }
 
@@ -90,10 +90,10 @@ export function CliModelsModal(props: Props): JSX.Element {
     try {
       await navigator.clipboard.writeText(ids.join('\n'))
       setCopiedAll(true)
-      toast(`已复制全部 ${ids.length} 个模型 ID 到剪贴板`)
+      toastOk(`已复制全部 ${ids.length} 个模型 ID 到剪贴板`)
       setTimeout(() => setCopiedAll(false), 2000)
     } catch {
-      toast('复制失败，请手动选择复制')
+      toastFail('复制失败，请手动选择复制')
     }
   }
 
@@ -104,7 +104,7 @@ export function CliModelsModal(props: Props): JSX.Element {
   const handleReplace = (): void => {
     const allIds = models.map((m) => m.id)
     onImport(allIds, 'replace')
-    toast(`已导入 ${allIds.length} 个模型（覆盖现有配置）`)
+    toastOk(`已导入 ${allIds.length} 个模型（覆盖现有配置）`)
     onClose()
   }
 
@@ -116,7 +116,7 @@ export function CliModelsModal(props: Props): JSX.Element {
       return
     }
     onImport(newIds, 'append')
-    toast(`已追加 ${newIds.length} 个新模型到现有配置末尾`)
+    toastOk(`已追加 ${newIds.length} 个新模型到现有配置末尾`)
     onClose()
   }
 
@@ -150,7 +150,7 @@ export function CliModelsModal(props: Props): JSX.Element {
               <div className="cli-models-error-title">获取模型列表失败</div>
               <p className="cli-models-error-desc">{props.error}</p>
               <p className="cli-models-error-hint">
-                说明：通过 <code>agy models</code> 命令获取模型列表失败，请确认该环境已安装 Antigravity CLI 并且网络正常。
+                说明：获取 {cliLabel} 官方模型列表失败，请确认该环境已正确安装并配置 {cliLabel}。
               </p>
             </div>
             <div className="cli-models-modal-foot">
@@ -177,7 +177,7 @@ export function CliModelsModal(props: Props): JSX.Element {
             {/* 提示与搜索工具栏 */}
             <div className="cli-models-modal-toolbar">
               <p className="cli-models-modal-desc">
-                数据通过 <code>agy models</code> 实时获取，点击单项可复制 ID，或一键导入到可用模型输入框中。
+                数据通过 {cliLabel} 实时获取，点击单项可复制 ID，或一键导入到可用模型输入框中。
               </p>
               <div className="cli-models-search-row">
                 <input

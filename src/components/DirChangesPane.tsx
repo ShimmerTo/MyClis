@@ -1,4 +1,4 @@
-import { ChangeTree, ChangesMaxDrawer, DiffPane, useChanges } from './ChangesDrawer'
+import { ChangesMaxDrawer, ChangesViewBody, useChanges } from './ChangesDrawer'
 
 /** 目录页的变更重查间隔：与目录卡片上的改动数同频 */
 const POLL_MS = 30_000
@@ -41,10 +41,7 @@ export function DirChangesPane(props: {
           {session.split ? '并排' : '统一'}
         </button>
       </header>
-      <div className="output-body">
-        <ChangeTree session={session} />
-        <DiffPane session={session} dark={props.dark} />
-      </div>
+      <ChangesViewBody session={session} dark={props.dark} />
       {/* 文件行上的「整屏查看」落到这里：CSS 把它定位成盖住整个面板 */}
       <ChangesMaxDrawer session={session} dark={props.dark} />
     </section>

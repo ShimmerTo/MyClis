@@ -90,10 +90,10 @@ export default function ReviewerPanel({
             </button>
           </span>
         )}
-        {/* 三个图标按钮平时隐形，鼠标进卡片才显形（与页卡栏的 ← / ＋ / 终端 同一套做法） */}
+        {/* 图标按钮平时隐形，鼠标进卡片才显形（与页卡栏的 ← / ＋ / 终端 同一套做法） */}
         {info.role === 'child' && (
           <button
-            className="reviewer-icon"
+            className="reviewer-icon reviewer-icon-restart"
             onClick={() => onRestart(info.id)}
             title="重开：杀掉这个终端进程，按同一任务拉起新终端（卡死、启动失败时用）"
           >
@@ -116,7 +116,7 @@ export default function ReviewerPanel({
             </svg>
           </button>
         )}
-        <button className="reviewer-icon" onClick={() => onOpenExternal(info.id)} title={nativeTip}>
+        <button className="reviewer-icon reviewer-icon-external" onClick={() => onOpenExternal(info.id)} title={nativeTip}>
           <svg viewBox="0 0 16 16" width="12" height="12" aria-hidden="true" focusable="false">
             <path
               d="M9.7 2.6h3.7v3.7"
@@ -143,10 +143,10 @@ export default function ReviewerPanel({
             />
           </svg>
         </button>
-        <button className="reviewer-icon" onClick={() => onMinimize(info.id)} title="收起到状态栏子 CLI 列表">
+        <button className="reviewer-icon reviewer-icon-minimize" onClick={() => onMinimize(info.id)} title="收起到状态栏子 CLI 列表">
           —
         </button>
-        <button className="reviewer-icon" onClick={() => onClose(info.id)} title="关闭">
+        <button className="reviewer-icon reviewer-icon-close" onClick={() => onClose(info.id)} title="关闭">
           ✕
         </button>
       </div>

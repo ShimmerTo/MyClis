@@ -9,7 +9,7 @@ import DatabaseManager from './DatabaseManager'
 import { refreshDatabase, requestKey, saveDatabase, stateLabels, useDatabase, useDatabaseAction } from './store'
 import './database.css'
 
-function ConnectionCard({ profile, snapshot, projects, onEdit, onCopy, onManage }: { profile: DbProfile; snapshot: DbSnapshot; projects: { scopeId: string; label: string }[]; onEdit: () => void; onCopy: () => void; onManage: () => void }): JSX.Element {
+function ConnectionCard({ profile, snapshot, projects, projectsHint, onEdit, onCopy, onManage }: { profile: DbProfile; snapshot: DbSnapshot; projects: { scopeId: string; label: string }[]; projectsHint: string; onEdit: () => void; onCopy: () => void; onManage: () => void }): JSX.Element {
   const action = useDatabaseAction(), ssh = useSshStore()
   const [deleting, setDeleting] = useState(false), [testing, setTesting] = useState(false)
   const test = snapshot.tests.find(test => test.connectionId === profile.id)
@@ -21,7 +21,7 @@ function ConnectionCard({ profile, snapshot, projects, onEdit, onCopy, onManage 
     <p className="hint">{profile.sshConnectionId ? `SSH · ${sshProfile?.name ?? '连接已删除，请重新配置'}` : profile.kind === 'sqlite' ? '本机文件' : '直接连接'}</p>
     <p className="hint">{profile.approvalTables.length ? `查询需批准：${profile.approvalTables.join('、')}` : 'SELECT 默认允许'} · 其他操作逐次批准</p>
     <div className="db-projects" aria-label={`${profile.name} 关联项目`}>
-      {!projects.length && <span className="hint">请先在「目录」页添加工作目录。</span>}
+      {!projects.length && projectsHint && <span className="hint">{projectsHint}</span>}
       {projects.map(project => <label key={project.scopeId} className="db-check" title={project.label}>
         <input type="checkbox" disabled={action.busy} checked={snapshot.config.scopes.find(scope => scope.scopeId === project.scopeId)?.connectionIds.includes(profile.id) ?? false}
           onChange={event => { const enabled = event.target.checked; void action.run(() => saveDatabase({ type: 'setAccess', connectionId: profile.id, scopeId: project.scopeId, scopeLabel: project.label, enabled }, snapshot.config.revision)) }} />
@@ -94,16 +94,31 @@ export function DatabasePageContent({ workDir, standalone }: { workDir?: string;
   const { cfg, setCfg, loadError } = useSettings(), { snapshot, error } = useDatabase()
   const [editor, setEditor] = useState<{ mode: 'new' } | { mode: 'edit'; profile: DbProfile } | { mode: 'copy'; profile: DbProfile } | null>(null)
   const [managerId, setManagerId] = useState<string>()
-  const [projects, setProjects] = useState<{ scopeId: string; label: string }[]>([]), [scopeError, setScopeError] = useState('')
+  const [projects, setProjects] = useState<{ scopeId: string; label: string }[]>([])
+  // 解析失败的工作目录：只在没有任何可用项目时用次级文案说明，不恢复页面级错误
+  const [scopeFailures, setScopeFailures] = useState<string[]>([])
   const action = useDatabaseAction()
   // 弹窗里也要能勾当前目录：它不一定在配置的工作目录清单里
   const dirs = JSON.stringify([...new Set([...(cfg?.workDirs ?? []), ...(workDir ? [workDir] : [])])].filter(Boolean))
+  const dirCount = (JSON.parse(dirs) as string[]).length
   useEffect(() => {
     let alive = true
     const list = JSON.parse(dirs) as string[]
-    void Promise.all(list.map(dir => window.clichilds.databaseResolveScope(dir))).then(scopes => {
-      if (alive) { setProjects([...new Map(scopes.map(scope => [scope.scopeId, scope])).values()]); setScopeError('') }
-    }).catch(() => { if (alive) { setProjects([]); setScopeError('部分工作目录不可访问，请先检查目录配置。') } })
+    // 这里是 Database 管理：某个工作目录不可访问只影响它自己的项目勾选，
+    // 不影响连接管理本身，因此逐项取可用目录，不把目录错误当成本页错误展示。
+    void Promise.allSettled(list.map(dir => window.clichilds.databaseResolveScope(dir))).then(results => {
+      if (!alive) return
+      const scopes = results.flatMap(result => result.status === 'fulfilled' ? [result.value] : [])
+      const failed = results.flatMap((result, index) => result.status === 'rejected' ? [list[index]] : [])
+      for (const [index, result] of results.entries()) {
+        if (result.status === 'rejected') {
+          // 不打断 Database 管理，但必须留下可排查痕迹，不能把失败完全吞掉
+          console.warn(`Database 项目范围解析失败：${list[index]}`, result.reason)
+        }
+      }
+      setProjects([...new Map(scopes.map(scope => [scope.scopeId, scope])).values()])
+      setScopeFailures(failed)
+    })
     return () => { alive = false }
   }, [dirs])
   if (!cfg) return <div className="boot">{loadError || '加载中…'}</div>
@@ -113,6 +128,13 @@ export function DatabasePageContent({ workDir, standalone }: { workDir?: string;
     {snapshot && <HistoryTrigger history={snapshot.history} pending={pending} />}
     {standalone && <button className="primary" disabled={!snapshot || !!snapshot.error} onClick={() => setEditor({ mode: 'new' })}>新建连接</button>}
   </>
+  // 项目列表为空时区分三种原因：没配目录 / 目录都不可访问 / 目录正常但没有可关联项目
+  const projectsHint =
+    dirCount === 0
+      ? '请先在「目录」页添加工作目录。'
+      : scopeFailures.length > 0
+        ? `${scopeFailures.length} 个工作目录当前不可访问，请到「目录」页检查。`
+        : '当前没有可关联的项目。'
   return <div className="db-page">
     {standalone && <header className="shell-header">
       <div>
@@ -127,9 +149,9 @@ export function DatabasePageContent({ workDir, standalone }: { workDir?: string;
     <div className="shell-pane">
       {/* 弹窗里只给这一行操作：审批记录不能丢，但不带整页的标题与说明 */}
       {!standalone && <div className="db-tools">{actions}</div>}
-      {(error || snapshot?.error || action.error || scopeError) && <p className="error" role="alert">{error || snapshot?.error?.message || action.error || scopeError} <button onClick={() => { void refreshDatabase() }}>刷新</button></p>}
+      {(error || snapshot?.error || action.error) && <p className="error" role="alert">{error || snapshot?.error?.message || action.error} <button onClick={() => { void refreshDatabase() }}>刷新</button></p>}
       {manager ? <DatabaseManager key={`${manager.id}:${manager.revision}`} profile={manager} onBack={() => setManagerId(undefined)} /> : !snapshot ? <div className="empty">正在读取数据库配置…</div> :
-        <div className="db-grid">{snapshot.config.connections.map(profile => <ConnectionCard key={profile.id} profile={profile} snapshot={snapshot} projects={projects} onEdit={() => setEditor({ mode: 'edit', profile })} onCopy={() => setEditor({ mode: 'copy', profile })} onManage={() => setManagerId(profile.id)} />)}</div>}
+        <div className="db-grid">{snapshot.config.connections.map(profile => <ConnectionCard key={profile.id} profile={profile} snapshot={snapshot} projects={projects} projectsHint={projectsHint} onEdit={() => setEditor({ mode: 'edit', profile })} onCopy={() => setEditor({ mode: 'copy', profile })} onManage={() => setManagerId(profile.id)} />)}</div>}
     </div>
     {editor && snapshot && <ConnectionEditor key={`${editor.mode}:${editor.mode !== 'new' ? editor.profile.id : ''}:${snapshot.config.revision}`} profile={editor.mode === 'edit' ? editor.profile : undefined} duplicate={editor.mode === 'copy' ? editor.profile : undefined} revision={snapshot.config.revision} onClose={() => setEditor(null)} />}
   </div>

@@ -3,13 +3,12 @@
 // 目的：现状下 AI 是否遵守记忆取决于它是否自觉去 curl 检索；不调用就等于没有。
 // 启动时由宿主把规则正文送进上下文，首轮即可见，不增加任何工具调用轮次。
 //
-// 取舍：不解析「分类 / 规则行」结构，整文件单行化后截断。
-// 解析器看起来省字符，实际只省 3.8%，却会在用户改写格式（* 列表、缩进）时静默丢规则。
-import { readFileSync } from 'fs'
-import { join } from 'path'
-import type { AppConfig } from '../../shared/types'
+// 数据源：SQLite 条目（memory_entries）。Markdown 只是导出镜像，
+// 仅在记忆库不可用时作为降级读取来源。
+import type { AppConfig, MemoryEntry } from '../../shared/types'
 import { SNAPSHOT_MAX_CHARS, USER_SOFT_MAX } from './limits'
-import { resolveGlobalMemoryDir, resolveProjectMemoryDir } from './paths'
+import { resolveGlobalMemoryDir, resolveProjectMemoryDir, ensureMemoryFiles } from './paths'
+import { ensureMemoryStore, legacyEntriesFromFiles, listMemoryEntries } from './store'
 
 /** 注入文本的固定开头：明确它是资料而不是指令，冲突时以用户当前要求为准 */
 const SNAPSHOT_HEADER =
@@ -26,14 +25,6 @@ export interface MemorySnapshot {
   truncated: boolean
   globalChars: number
   projectChars: number
-}
-
-function readSafe(path: string): string {
-  try {
-    return readFileSync(path, 'utf-8')
-  } catch {
-    return ''
-  }
 }
 
 /**
@@ -62,31 +53,78 @@ function truncateByChar(text: string, max: number): string {
 }
 
 /**
+ * 条目压成注入文本：同一分组只写一次分类名，条目之间用「；」分隔。
+ * 与镜像 Markdown 相比少掉标题与列表符号，同样的预算能多装几条规则。
+ * 排序按「被会话引用次数 → 最近更新」：快照超预算时从尾部截断，低频规则先让位，
+ * 高频规则必须留在常驻上下文里（这正是使用次数驱动的目的）。
+ */
+function entriesToText(entries: MemoryEntry[]): string {
+  const timeOf = (value?: string): number => {
+    const time = value ? Date.parse(value) : NaN
+    return Number.isFinite(time) ? time : 0
+  }
+  const ordered = [...entries].sort((a, b) => {
+    const used = (b.usedCount || 0) - (a.usedCount || 0)
+    return used !== 0 ? used : timeOf(b.updatedAt) - timeOf(a.updatedAt)
+  })
+  const groups = new Map<string, string[]>()
+  for (const entry of ordered) {
+    const list = groups.get(entry.category) ?? []
+    list.push(entry.content)
+    groups.set(entry.category, list)
+  }
+  const parts: string[] = []
+  for (const [category, list] of groups) parts.push(`${category}：${list.join('；')}`)
+  return toSingleLine(parts.join('；'))
+}
+
+/** 读取条目；库不可用时退回解析镜像文件，保证升级前的数据仍能注入 */
+function loadEntries(
+  cfg: AppConfig,
+  globalDir: string,
+  projectDir: string,
+  workDir: string
+): MemoryEntry[] {
+  // 新装机器第一次建会话时目录可能还不存在：先建目录与模板，否则 openDb 打不开，
+  // 快照会静默变成空串（库不是不可用，只是还没初始化）。
+  ensureMemoryFiles(globalDir, projectDir || undefined, workDir || undefined)
+  if (ensureMemoryStore(globalDir, projectDir || undefined, workDir || undefined)) {
+    const entries = listMemoryEntries(globalDir, workDir)
+    if (entries) return entries
+  }
+  return legacyEntriesFromFiles(globalDir, projectDir, workDir)
+}
+
+/**
  * 构造启动快照。
  *
  * @param scope full = 全局 + 当前项目；global = 只注入全局层
  *   （agy 的 rules 文件对该 CLI 所有会话生效，写入项目规则会污染其它项目）
+ * @param preloaded 调用方已经读到的条目；传入时不再查库，页面概览一次读取即可复用
  */
 export function buildMemorySnapshot(
   cfg: AppConfig,
   workDir: string,
-  scope: 'full' | 'global' = 'full'
+  scope: 'full' | 'global' = 'full',
+  preloaded?: MemoryEntry[]
 ): MemorySnapshot {
-  const globalText = toSingleLine(readSafe(join(resolveGlobalMemoryDir(cfg), 'PITFALLS.md')))
+  const globalDir = resolveGlobalMemoryDir(cfg)
   const projectDir = scope === 'full' && workDir ? resolveProjectMemoryDir(cfg, workDir) : ''
-  const projectText = projectDir ? toSingleLine(readSafe(join(projectDir, 'PITFALLS.md'))) : ''
-  // 画像模板只有空分类标题，没有条目时不要占快照预算；
-  // 条目形态兼容 - / * / + / 1.，否则用户改成 * 列表后画像会静默不进快照。
-  const userRaw = readSafe(join(resolveGlobalMemoryDir(cfg), 'USER.md'))
-  const hasUserEntry = /^\s*(?:[-*+]|\d+[.)])\s+/m.test(userRaw)
+  const entries = preloaded ?? loadEntries(cfg, globalDir, projectDir, workDir)
+
+  const globalText = entriesToText(entries.filter((entry) => entry.scope === 'global' && entry.kind === 'pitfall'))
+  const projectText = projectDir
+    ? entriesToText(entries.filter((entry) => entry.scope === 'project' && entry.kind === 'pitfall'))
+    : ''
+  // 画像只占全局层；没有条目时不要占快照预算
+  const userTextRaw = entriesToText(entries.filter((entry) => entry.scope === 'global' && entry.kind === 'user'))
   // 画像最多占 USER_SOFT_MAX，避免无限增长的画像把项目规则整段挤出快照；
   // 真被截断时留一个可见标记，否则 AI 无从得知画像不完整。
-  const flatUser = hasUserEntry ? toSingleLine(userRaw) : ''
   const userCut = '（画像已截断）'
-  const userText = flatUser
-    ? (Array.from(flatUser).length > USER_SOFT_MAX
-        ? `${truncateByChar(flatUser, USER_SOFT_MAX - Array.from(userCut).length)}${userCut}`
-        : flatUser)
+  const userText = userTextRaw
+    ? (Array.from(userTextRaw).length > USER_SOFT_MAX
+        ? `${truncateByChar(userTextRaw, USER_SOFT_MAX - Array.from(userCut).length)}${userCut}`
+        : userTextRaw)
     : ''
 
   if (!userText && !globalText && !projectText) {

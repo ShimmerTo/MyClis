@@ -2,7 +2,7 @@ import { useMemo, useRef, useState } from 'react'
 import ReactMarkdown from 'react-markdown'
 import remarkGfm from 'remark-gfm'
 import type { ExplorerFileContent } from '@shared/types'
-import { toast } from '../ToastHost'
+import { toastOk, toastFail } from '../ToastHost'
 import { useTextFind } from './useTextFind'
 
 interface Props {
@@ -37,9 +37,9 @@ export function ExplorerPreview({ workDir, filePath, content, isLoading, onNavig
     if (!content?.text) return
     try {
       await navigator.clipboard.writeText(content.text)
-      toast('已复制文件正文')
+      toastOk('已复制文件正文')
     } catch {
-      toast('复制失败')
+      toastFail('复制失败')
     }
   }
 
@@ -48,9 +48,9 @@ export function ExplorerPreview({ workDir, filePath, content, isLoading, onNavig
     if (!filePath) return
     try {
       await navigator.clipboard.writeText(filePath)
-      toast('已复制文件相对路径')
+      toastOk('已复制文件相对路径')
     } catch {
-      toast('复制失败')
+      toastFail('复制失败')
     }
   }
 

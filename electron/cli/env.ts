@@ -369,6 +369,39 @@ export function cachedFsHomes(): string[] {
   return Array.from(new Set(homes))
 }
 
+/** 主动解析会话所在环境时最多等这么久：WSL 冷启动/9P 挂起曾让详情数十秒无响应 */
+const SESSION_HOME_TIMEOUT = 8000
+
+/**
+ * 读会话正文要扫的家目录：按会话自己的终端环境解析，不再依赖进程内预热时序。
+ *
+ * 基线仍是 cachedFsHomes()；只有会话记录明确是 WSL 时才主动解析一次，把该发行版的
+ * UNC 家目录提到最前，Windows 与其它已解析发行版继续兜底。homeCache/homePending
+ * 命中时直接复用，不会重复起 wsl.exe。
+ *
+ * 竞速不能取消底层 wsl.exe：超时只表示本次不等待，解析若在超时后完成仍会按
+ * homeForWsl 的既有逻辑写入 homeCache（正常预热），失败则不会写缓存。
+ */
+export async function sessionFsHomes(shell?: TerminalKind, wslDistro?: string): Promise<string[]> {
+  const homes = cachedFsHomes()
+  if (shell !== 'wsl') return homes
+  const distro = wslDistro?.trim() ?? ''
+  // 同一请求键已解析成功时直接提到最前，不再起 wsl.exe
+  const cached = homeCache.get(distro || '*')
+  if (cached?.home) return Array.from(new Set([cached.home, ...homes]))
+  let timer: ReturnType<typeof setTimeout> | undefined
+  const preferred = await Promise.race([
+    envForShell('wsl', distro)
+      .then((env) => (env && !env.resolveError ? env.home : ''))
+      .catch(() => ''),
+    new Promise<string>((resolve) => {
+      timer = setTimeout(() => resolve(''), SESSION_HOME_TIMEOUT)
+    })
+  ])
+  if (timer) clearTimeout(timer)
+  return preferred ? Array.from(new Set([preferred, ...homes])) : homes
+}
+
 /** UNC 家目录（fs 形态）拼子路径；Windows 与 WSL 的家目录相对结构完全一致，所以子路径写法不变 */
 export function joinHome(env: CliEnv, ...segments: string[]): string {
   return join(env.home, ...segments)
@@ -381,8 +414,13 @@ export interface BridgeProbe {
   runner?: 'curl.exe' | 'curl'
 }
 
-/** 探测结果按「环境 + 端口」缓存：一次启动里 hooks 与命令正文都要问它，别反复进发行版 */
-const bridgeProbes = new Map<string, BridgeProbe>()
+interface CachedBridgeProbe {
+  probe: BridgeProbe
+  timestamp: number
+}
+
+/** 探测结果按「环境 + 端口」缓存：成功结果缓存 60 秒，失败结果仅缓存 3 秒，避免瞬态网络波动导致永久跳过 */
+const bridgeProbes = new Map<string, CachedBridgeProbe>()
 
 /**
  * 发行版内能不能打到本机 bridge。
@@ -395,9 +433,15 @@ const bridgeProbes = new Map<string, BridgeProbe>()
 export async function probeBridgeFromWsl(env: CliEnv, port: number): Promise<BridgeProbe> {
   const key = `${envKey(env)}:${port}`
   const cached = bridgeProbes.get(key)
-  if (cached) return cached
+  const now = Date.now()
+  if (cached) {
+    const ttl = cached.probe.ok ? 60_000 : 3_000
+    if (now - cached.timestamp < ttl) {
+      return cached.probe
+    }
+  }
   const done = await doProbeBridge(env, port)
-  bridgeProbes.set(key, done)
+  bridgeProbes.set(key, { probe: done, timestamp: now })
   return done
 }
 
@@ -408,11 +452,14 @@ async function doProbeBridge(env: CliEnv, port: number): Promise<BridgeProbe> {
       await wslExec(
         env.distro || undefined,
         'port="$1"; ' +
-          // curl.exe 写 /dev/null 会以 23 退出（Windows 认不出 POSIX 路径），但 -w 照旧把状态码
-          // 打到 stdout —— 早先按退出码判失败，把这条探测永久判成了「不通」，这里只看取到的码。
-          'probe() { "$1" -sS --max-time 3 -o /dev/null -w \'%{http_code}\' "http://127.0.0.1:$port/hooks/ping" 2>/dev/null || true; }; ' +
+          // curl.exe 写 /dev/null 会以 23 退出，对 curl.exe 改用 NUL；同时重定向 stdin </dev/null
+          'probe() { ' +
+            'if [ "$(basename "$1")" = "curl.exe" ]; then devnull="NUL"; else devnull="/dev/null"; fi; ' +
+            '"$1" -sS --max-time 3 -o "$devnull" -w \'%{http_code}\' "http://127.0.0.1:$port/hooks/ping" </dev/null 2>/dev/null || true; ' +
+          '}; ' +
           'runner=""; last=""; code=""; ' +
-          'for cand in curl curl.exe; do ' +
+          // 探测顺序与 report.sh 严格同源：优先 curl.exe，再退回 curl
+          'for cand in curl.exe curl; do ' +
             'command -v "$cand" >/dev/null 2>&1 || continue; ' +
             'last="$cand"; code=$(probe "$cand"); ' +
             '[ "$code" = \'200\' ] && { runner="$cand"; break; }; ' +

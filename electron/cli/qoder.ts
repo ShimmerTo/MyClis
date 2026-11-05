@@ -1,5 +1,6 @@
 import { readFileSync } from 'fs'
 import { join } from 'path'
+import type { CliDetectedModel } from '../../shared/types'
 import { cachedFsHomes } from './env'
 import { MODEL_TEST_PROMPT } from './types'
 import type { CliAdapter, DeliveryProfile } from './types'
@@ -59,6 +60,24 @@ const qoderDelivery: DeliveryProfile = {
   foldedEcho: /\[\s*Pasted\s*text\s*#\d+/i
 }
 
+/**
+ * 解析 `qodercli --list-models` 的纯文本输出：一行一个模型。
+ * 首行 `MODEL` 是表头、空行跳过；若某行做了两列对齐（id + 说明），第二列当展示名，否则展示名同 id。
+ */
+function parseQoderModels(stdout: string): CliDetectedModel[] {
+  const models: CliDetectedModel[] = []
+  for (const raw of stdout.split(/\r?\n/)) {
+    const trimmed = raw.trim()
+    if (!trimmed) continue
+    if (/^MODEL\b/i.test(trimmed)) continue
+    const match = /^(\S+)(?:\s{2,}(.+))?$/.exec(trimmed)
+    if (!match) continue
+    const id = match[1]
+    models.push({ id, label: (match[2] ?? '').trim() || id })
+  }
+  return models
+}
+
 export const qoderAdapter: CliAdapter = {
   id: 'qoder',
   label: 'Qoder CLI',
@@ -91,11 +110,41 @@ export const qoderAdapter: CliAdapter = {
   skillTargets: (home) => [{ kind: 'skills', dir: join(home, '.qoder', 'skills') }],
   // 与 codebuddy 同构的 hook 事件（二进制里可见 PreToolUse / UserPromptSubmit / Stop 等）
   hookConfig: (home) => ({ path: join(home, '.qoder', 'settings.json'), style: 'settings' }),
+  /*
+   * 两套裁决事件都得挂：PreToolUse 放行直接的工具调用，PermissionRequest 回答权限询问。
+   * 1.1.81 的权限询问走 consultPermissionRequestHook，只挂 PreToolUse 时，
+   * 未命中 allow 规则（或命中 ask 规则）的命令仍会弹「Permission Required」。
+   */
+  hookSupportsDecision: true,
+  hookDecisionFormat: 'codebuddy',
+  hookEventMap: {
+    SessionStart: { cliEvent: 'SessionStart' },
+    SessionEnd: { cliEvent: 'SessionEnd' },
+    UserPromptSubmit: { cliEvent: 'UserPromptSubmit' },
+    Stop: { cliEvent: 'Stop' },
+    PostInvocation: { cliEvent: 'PostInvocation' },
+    PreToolUse: { cliEvent: 'PreToolUse' },
+    PostToolUse: { cliEvent: 'PostToolUse' },
+    Notification: { cliEvent: 'Notification', matcher: 'permission_prompt' },
+    PermissionRequest: { cliEvent: 'PermissionRequest' }
+  },
   // 与 codebuddy 同构的提问工具
   hookQuestionTools: ['AskUserQuestion'],
   // 本机 Qoder 1.1.60 的 --help 在 Commands 区列出 update；探测式每次升级前仍对着实际二进制核一遍
   nativeUpdate: { args: ['update'], probe: /^\s+update(?:\s+\[options\])?\s+Update to the latest version\s*$/mi },
   testArgs: (bin, model) => [bin, '-p', ...(model ? ['--model', model] : []), MODEL_TEST_PROMPT],
+  // 官方列模型子命令（实测 1.1.x）：纯文本逐行，首行 MODEL 是表头
+  modelCatalog: { args: (bin) => [bin, '--list-models'], parse: parseQoderModels },
+  // 一次性格式优化：只读任务文件、跑完不落会话；dont_ask 让 headless 不因确认框卡住
+  oneShotArgs: (bin, model, ref) => [
+    bin,
+    '-p',
+    '--no-session-persistence',
+    ...(model ? ['--model', model] : []),
+    '--permission-mode',
+    'dont_ask',
+    `${ref.lead} @${ref.file}`
+  ],
   // 启动期只有 <id>/subagents 等旁支，主 transcript 就是 <id>.jsonl，深度 2 足够
   sessionScanDepth: 2,
   sessionRoot: (home) => join(home, '.qoder', 'projects'),

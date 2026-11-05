@@ -1,4 +1,4 @@
-import type { ChatEntry, CliId, CliPermissionOption } from '../../shared/types'
+import type { ChatEntry, CliDetectedModel, CliId, CliPermissionOption } from '../../shared/types'
 
 export interface UsageSample {
   /** 同一模型请求的稳定 id，用于避免同一 usage 在多条记录中重复累计 */
@@ -108,6 +108,29 @@ export interface DeliveryProfile {
   transcriptConfirmMs?: number
 }
 
+/**
+ * 官方模型目录能力：「这个 CLI 怎么列出它自己支持的模型」。
+ *
+ * 命令形态与输出格式各家完全不同（逐行 / 空格对齐表格 / JSON / 帮助文本里的括号列表），
+ * 所以整段解析都留在适配器里；通用层只负责在目标环境里执行、管超时与退出码、
+ * 去重和报错，不认识任何一家的具体格式 —— 通用层出现「哪家 CLI」的分支就是设计走歪了。
+ *
+ * 省略 modelCatalog 的适配器 = 该 CLI 不支持自动获取，设置页只能手工维护清单。
+ */
+export interface ModelCatalogProfile {
+  /**
+   * 生成「列出可用模型」的完整 argv，首个元素通常是 bin 本身。
+   * 只返回参数，不做引号处理 —— 落成命令行由通用层按当前环境（cmd.exe / bash）加引号。
+   */
+  args: (bin: string) => string[]
+  /**
+   * 把该命令的 stdout 解析成模型清单（id 供 --model 传参，label 供界面展示）。
+   * 认不出任何模型就返回空数组，由通用层统一报「提取不到模型」；
+   * 格式本身坏了（如 JSON 截断）可以直接抛错，通用层会转成可读中文错误，不会冒到界面上。
+   */
+  parse: (stdout: string) => CliDetectedModel[]
+}
+
 export interface CliAdapter {
   id: CliId
   label: string
@@ -197,6 +220,16 @@ export interface CliAdapter {
    * 但 headless 下会因工具权限被自动拒绝而拿不到任何输出的 CLI（实测 agy / WSL 就是如此）可以带。
    */
   testArgs?: (bin: string, model: string) => string[]
+  /**
+   * 一次性非交互执行参数：file 为相对工作目录的投递文件名（固定 'task.md'），lead 为 ASCII 引导语。
+   * 只接收 bin / model / ref，不接收档案权限 —— 权限必须由适配器按最小能力固定写死。
+   */
+  oneShotArgs?: (bin: string, model: string, ref: PromptFileRef) => string[]
+  /**
+   * 官方模型目录（自动列出该 CLI 可用模型）。省略 = 该 CLI 不支持自动获取。
+   * 命令行与输出解析都由适配器声明，通用层只问「支持不支持」并统一处理超时/退出码/空结果。
+   */
+  modelCatalog?: ModelCatalogProfile
   /**
    * spawn 前要合并进子进程环境的额外变量（异步：端口这类要现探测的资源在这里取）。
    * 由终端统一合并，通用层不出现具体 CLI 的判断。

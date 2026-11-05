@@ -2,7 +2,7 @@ import { useCallback, useEffect, useState } from 'react'
 import type { MouseEvent as ReactMouseEvent } from 'react'
 import { createPortal } from 'react-dom'
 import type { NoteKind } from '@shared/types'
-import { toast } from './ToastHost'
+import { toastOk, toastFail } from './ToastHost'
 
 /** 固定条目（变更文件行 / 产出产物行）：不依赖选区，右键就作用于这一条 */
 export interface NoteMenuTarget {
@@ -41,9 +41,9 @@ async function copy(value: string): Promise<void> {
   if (!value) return
   try {
     await navigator.clipboard.writeText(value)
-    toast('已复制')
+    toastOk('已复制')
   } catch {
-    toast('复制失败')
+    toastFail('复制失败')
   }
 }
 
@@ -112,7 +112,7 @@ export function useNoteMenu(config: NoteMenuConfig): {
       setState(null)
       await window.clichilds.openNoteWindow({ text: content, workDir })
     } catch (error) {
-      toast(errorText(error))
+      toastFail(errorText(error))
     }
   }
 
@@ -120,7 +120,7 @@ export function useNoteMenu(config: NoteMenuConfig): {
     try {
       await copy(await valueOf())
     } catch (error) {
-      toast(errorText(error))
+      toastFail(errorText(error))
     }
   }
 

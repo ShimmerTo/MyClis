@@ -4,7 +4,7 @@ import { FitAddon } from '@xterm/addon-fit'
 import { DEFAULT_NOTES_DIR } from '@shared/types'
 import type { ThemeKind } from '@shared/types'
 import { dirBase } from './notes'
-import { toast } from './components/ToastHost'
+import { toast, toastFail } from './components/ToastHost'
 import { requestExplorerOpen } from './components/explorer'
 import '@xterm/xterm/css/xterm.css'
 
@@ -139,6 +139,47 @@ function stringCellWidth(str: string): number {
 /** 终端文本链接与文件路径匹配正则（支持可选 @ 引用前缀，如 @.clichilds/... 或 @src/...） */
 const FILE_LINK_REGEX =
   /(https?:\/\/[^\s<>'"`()]+)|(@?(?:[a-zA-Z]:[\\/]|(?:\.{1,2}[\\/])|(?:\.[\w\-]+[\\/])|[\\/])[\w\u4e00-\u9fa5\-./\\]+)|(@?[\w\u4e00-\u9fa5\-./\\]+\.(?:markdown|jsonc|jpeg|webm|yaml|html|json|docx|diff|webp|less|scss|bash|java|patch|log|txt|xml|svg|sql|tsx|jsx|mp4|mkv|png|jpg|gif|yml|ps1|bat|cmd|py|go|rs|sh|ts|js|md)(?::\d+(?::\d+)?)?)/gi
+
+/** 路径续接字符：折行断点两侧能拼回去的都落在这个集合里（含中文路径支持与点扩展名） */
+const PATH_TAIL = /[\w\u4e00-\u9fa5.\-/\\@:]*$/
+const PATH_HEAD = /^(?:\.[a-zA-Z0-9]+|[\w\u4e00-\u9fa5.\-/\\@:]+)/
+const LEAD_TRIM = /^[，。？！；：“”‘’（）《》【】\s'"`(]+/
+
+/**
+ * 终端里的路径被 TUI 硬折行切断时，点击拿到的是半截（只剩开头或只剩尾巴）。
+ * 这里把相邻物理行的路径片段接回去，得到几份「可能完整的写法」，交给主进程按真实文件验证：
+ * 验证失败的候选会被逐个跳过，所以宁可多拼一种，也不让用户点了没反应。
+ */
+function pathAlternates(term: Terminal, lineIdx: number, clean: string): string[] {
+  const lineAt = (idx: number): string => {
+    const line = idx >= 0 ? term.buffer.active.getLine(idx) : null
+    return line ? line.translateToString(true).trim() : ''
+  }
+  const prevTail = PATH_TAIL.exec(lineAt(lineIdx - 1))?.[0] ?? ''
+  const nextHead = PATH_HEAD.exec(lineAt(lineIdx + 1))?.[0] ?? ''
+
+  const cleanHasSlash = /[\\/]/.test(clean)
+  const tailHasSlash = /[\\/]/.test(prevTail)
+  const headHasSlash = /[\\/]/.test(nextHead)
+
+  // 下一行可拼：断在目录内部（下一行带斜杠），或断在文件名/扩展名处（当前行是路径前缀且下一行是扩展名或文件名）
+  const nextIsExt = /^\.[a-zA-Z0-9]+$/.test(nextHead)
+  const nextHasExt = /\.[a-zA-Z0-9]+$/.test(nextHead)
+  const cleanEndsSlash = /[\\/]$/.test(clean)
+  const headOk =
+    nextHead.length >= 1 &&
+    (headHasSlash || (cleanHasSlash && (nextIsExt || cleanEndsSlash || nextHasExt)))
+
+  // 上一行可拼：上一行作为路径前缀必须自身含有路径斜杠，且当前行不是独立的绝对/前缀路径（避免把上一行中文粘进来）
+  const cleanIsAbsolute = /^([a-zA-Z]:[\\/]|@|\/mnt\/|\/)/.test(clean)
+  const tailOk = tailHasSlash && prevTail.length >= 2 && !cleanIsAbsolute
+
+  const out: string[] = []
+  if (headOk) out.push(clean + nextHead)
+  if (tailOk) out.push(prevTail + clean)
+  if (tailOk && headOk) out.push(prevTail + clean + nextHead)
+  return out.filter((candidate) => /[\\/]/.test(candidate) && candidate.length <= 512)
+}
 
 let exitHooked = false
 
@@ -285,8 +326,10 @@ function create(termId: string): Pooled {
         clean = clean.replace(/^[，。？！；：“”‘’（）《》【】\s'"`(]+/, '')
         if (!clean) continue
 
-        const offset = raw.indexOf(clean)
-        const matchStart = match.index + (offset >= 0 ? offset : 0)
+        // 起始列按「原始命中里被剥掉的开头」直接算，别用 indexOf：
+        // 命中跨折行或重复出现时 indexOf 会退化成 0，链接区间就和文字对不上了
+        const leadLen = LEAD_TRIM.exec(raw)?.[0].length ?? 0
+        const matchStart = match.index + leadLen
         const matchEnd = matchStart + clean.length
 
         // 仅处理覆盖了当前物理行的链接部分
@@ -311,11 +354,16 @@ function create(termId: string): Pooled {
           activate(_event: MouseEvent) {
             if (/^https?:\/\//i.test(clean)) {
               void window.clichilds.externalOpen(clean)
-            } else {
-              const currentWorkDir = termWorkDirs.get(termId) || ''
-              const targetPath = clean.replace(/^@/, '')
-              requestExplorerOpen(currentWorkDir, targetPath)
+              return
             }
+            // 工作目录取自绑定到这个终端的会话；为空时资源管理器会退回它自己的根目录，
+            // 失败提示统一由 locateAndSelect 给（面板一定存在，这里再判断等于死代码）
+            const targetPath = clean.replace(/^@+/, '')
+            requestExplorerOpen(
+              termWorkDirs.get(termId) || '',
+              targetPath,
+              pathAlternates(term, currentIdx, targetPath)
+            )
           }
         })
       }
@@ -355,7 +403,7 @@ function create(termId: string): Pooled {
         return
       }
     } catch {
-      toast('读取剪贴板文件或图片失败')
+      toastFail('读取剪贴板文件或图片失败')
     }
     if (text && pool.get(termId)?.term === term) term.paste(text)
   }
@@ -399,6 +447,9 @@ function create(termId: string): Pooled {
         return true
       }
       if (e.type === 'keydown' && !e.isComposing) {
+        // Shift+Tab 不在这里接管：xterm 5.5 自身会发出 ESC[Z 并 preventDefault，
+        // Qoder CLI 1.1.81 实测能收到并切换权限模式（YOLO → Auto Mode）。
+        // 再补一层只是等价重写，反而会掩盖「焦点没进终端」这类真正原因。
         const buffer = term.buffer.active
         const offBottom = buffer.viewportY < buffer.baseY
         if (e.key === 'ArrowUp' || e.key === 'ArrowDown') {
@@ -540,7 +591,7 @@ function create(termId: string): Pooled {
       if (!text.trim()) return
       void window.clichilds
         .openNoteWindow({ text, workDir: p.workDir })
-        .catch((e: unknown) => toast(e instanceof Error ? e.message : String(e)))
+        .catch((e: unknown) => toastFail(e instanceof Error ? e.message : String(e)))
     }
     if (p.action === 'zoomIn' || p.action === 'zoomOut') {
       const size = term.options.fontSize ?? 13

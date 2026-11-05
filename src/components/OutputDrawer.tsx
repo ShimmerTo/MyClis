@@ -8,7 +8,7 @@ import { ipcErrorText } from '../notes'
 import { useNotes } from '../store'
 import { useDrawerHeight } from './useDrawerHeight'
 import { useNoteMenu } from './NoteContextMenu'
-import { toast } from './ToastHost'
+import { toastOk, toastFail } from './ToastHost'
 import { UrlPreview } from './UrlPreview'
 
 interface PreviewContent {
@@ -237,7 +237,8 @@ export function OutputTrigger({ session }: { session: OutputSession }): JSX.Elem
   )
 }
 
-function IconDoc(): JSX.Element {
+/** 产出文档图标 */
+export function IconDoc(): JSX.Element {
   return (
     <svg
       viewBox="0 0 16 16"
@@ -430,8 +431,8 @@ function OutputRowMenu({
   const copyPath = (): void => {
     void navigator.clipboard
       .writeText(artifact.path)
-      .then(() => toast(isUrl ? '已复制网址' : '已复制文件地址'))
-      .catch(() => toast('复制失败'))
+      .then(() => toastOk(isUrl ? '已复制网址' : '已复制文件地址'))
+      .catch(() => toastFail('复制失败'))
   }
   const openLocation = (): void => {
     if (isUrl) {
@@ -440,7 +441,7 @@ function OutputRowMenu({
     }
     void window.clichilds
       .outputReveal({ sessionId: session.sessionId ?? '', artifactId: artifact.id })
-      .catch((error: unknown) => toast(ipcErrorText(error)))
+      .catch((error: unknown) => toastFail(ipcErrorText(error)))
   }
 
   return (
@@ -561,13 +562,13 @@ function RemarkEditor({
       }
       setSavedText(text)
       remarkDrafts.delete(artifact.path)
-      toast('备注已保存')
+      toastOk('备注已保存')
       return true
     } catch (error) {
       const message = ipcErrorText(error)
       // 备注便签在别处被删了：清掉引用，下一次保存重新建一条
       if (noteIdRef.current && message.includes('不存在')) noteIdRef.current = null
-      toast(message)
+      toastFail(message)
       return false
     } finally {
       setBusy(false)
@@ -602,14 +603,14 @@ function RemarkEditor({
         <button type="button" onClick={() => {
           void navigator.clipboard
             .writeText(text)
-            .then(() => toast('已复制备注内容'))
-            .catch(() => toast('复制失败'))
+            .then(() => toastOk('已复制备注内容'))
+            .catch(() => toastFail('复制失败'))
         }}>复制内容</button>
         <button type="button" onClick={() => {
           void navigator.clipboard
             .writeText(artifact.path)
-            .then(() => toast(artifact.media === 'url' ? '已复制网址' : '已复制文件地址'))
-            .catch(() => toast('复制失败'))
+            .then(() => toastOk(artifact.media === 'url' ? '已复制网址' : '已复制文件地址'))
+            .catch(() => toastFail('复制失败'))
         }}>复制文件地址</button>
         <button type="button" className="output-remark-min" onClick={session.minimizeRemark} title="最小化（草稿保留，点行内「备注」可展开）">
           —
@@ -917,5 +918,66 @@ function MdImage(props: {
     <span className="md-image-hint">
       [图片：{props.alt || props.src || '未知'}{state.error ? ` · ${state.error}` : ' 解析中…'}]
     </span>
+  )
+}
+
+/**
+ * 产出右侧停靠面板内容组件：
+ * 将产出文档列表与预览区嵌入右侧面板，支持搜索、选择文档、编辑备注以及整屏查看。
+ */
+export function OutputDockContent({
+  session,
+  onClose
+}: {
+  session: OutputSession
+  onClose: () => void
+}): JSX.Element {
+  const previewMenu = useNoteMenu({
+    workDir: session.active?.bundle.workDir,
+    selectionCopyLabel: '复制选中'
+  })
+
+  return (
+    <div className="dock-content output-dock">
+      <header className="dock-head output-dock-head">
+        <div className="dock-head-title">
+          <IconDoc />
+          <b>输出</b>
+          <span className="hint">
+            {session.bundles.length} 组 · {session.docCount} 文档{session.urlCount > 0 ? ` · ${session.urlCount} 网址` : ''}
+          </span>
+        </div>
+        <span className="spacer" />
+        <button
+          type="button"
+          className="dock-tool-btn"
+          onClick={() => session.setMaximized(true)}
+          disabled={!session.active}
+          title="整屏查看当前文档"
+        >
+          <IconExpand />
+        </button>
+        <button
+          type="button"
+          className="dock-tool-btn close"
+          onClick={onClose}
+          title="收起输出面板"
+        >
+          ✕
+        </button>
+      </header>
+      <div className="output-body output-dock-body">
+        <OutputListNav session={session} />
+        {session.active && (
+          <div className="output-preview-col">
+            <article className="output-preview" onContextMenu={previewMenu.onContextMenu}>
+              <PreviewContentArea session={session} />
+            </article>
+            <OutputRemarkEditor session={session} />
+          </div>
+        )}
+        {previewMenu.menu}
+      </div>
+    </div>
   )
 }

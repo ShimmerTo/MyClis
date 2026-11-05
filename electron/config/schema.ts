@@ -15,7 +15,10 @@ import {
   REVIEWER_HEIGHT_MIN,
   REVIEWER_HEIGHT_MAX,
   REVIEWER_WIDTH_MIN,
-  REVIEWER_WIDTH_MAX
+  REVIEWER_WIDTH_MAX,
+  DOCK_WIDTH_MIN,
+  DOCK_WIDTH_MAX,
+  DOCK_WIDTH_DEFAULT
 } from '../../shared/types'
 import type {
   AppConfig,
@@ -25,6 +28,7 @@ import type {
   CliTeamMember,
   CommandConfig,
   ComputerConfig,
+  DockPanelKey,
   FlowConfig,
   FlowDocRef,
   FlowEdge,
@@ -33,6 +37,7 @@ import type {
   InjectionConfig,
   LaunchConfig,
   MemoryConfig,
+  MemoryFeedbackConfig,
   ReviewerLayout,
   ReviewerSizeMode,
   SkillPrompts,
@@ -40,6 +45,7 @@ import type {
   WorkDirGroup
 } from '../../shared/types'
 import { DEFAULT_COMMANDS, DEFAULT_INJECTIONS } from '../../shared/skillPrompts'
+import { normalizePromptRefList } from '../../shared/flow'
 
 /** 可配置模型清单的 CLI 类型（也是 CliModelLists 的全部键） */
 export const CLI_IDS: CliId[] = ['codex', 'qoder', 'codebuddy', 'pi', 'agy']
@@ -125,6 +131,9 @@ export const DEFAULT_CONFIG: AppConfig = {
     // 1400x900 窗口下的观感：输出栏 36% 高、变更栏 42% 高
     outputDrawerHeight: 324,
     changesDrawerHeight: 378,
+    dockWidth: DOCK_WIDTH_DEFAULT,
+    dockPanel: null,
+    dockExpandMode: 'inline',
     diffMode: 'unified',
     statusBarMode: 'always',
     // 缺省开：CLI 产出文档时自动展开输出抽屉并定位到它
@@ -312,6 +321,11 @@ export function validateAppConfig(cfg: AppConfig): string[] {
   }
   if (!injectionKinds.has('present')) errors.push('缺少内置默认注入：present')
 
+  // AI 自主评价只剩开关：评价内容由 AI 在任务结束时列出本轮用到的踩坑条目，不再逐项打分
+  if (typeof cfg.memory?.feedback?.enabled !== 'boolean') {
+    errors.push('AI 自主评价开关无效')
+  }
+
   const timeout = cfg.review?.childTimeoutMinutes
   if (
     !Number.isFinite(timeout) ||
@@ -349,6 +363,24 @@ export function validateAppConfig(cfg: AppConfig): string[] {
   ]
   for (const [label, value] of drawers) {
     if (!Number.isFinite(value) || value < 120 || value > 2000) errors.push(`${label}需在 120 ~ 2000 px 之间`)
+  }
+  if (!Number.isFinite(cfg.ui?.dockWidth) || (cfg.ui?.dockWidth ?? 0) < DOCK_WIDTH_MIN || (cfg.ui?.dockWidth ?? 0) > DOCK_WIDTH_MAX) {
+    errors.push(`停靠面板宽度需在 ${DOCK_WIDTH_MIN} ~ ${DOCK_WIDTH_MAX} px 之间`)
+  }
+  if (
+    cfg.ui?.dockPanel !== null &&
+    cfg.ui?.dockPanel !== undefined &&
+    cfg.ui?.dockPanel !== 'notes' &&
+    cfg.ui?.dockPanel !== 'changes' &&
+    cfg.ui?.dockPanel !== 'output' &&
+    cfg.ui?.dockPanel !== 'explorer' &&
+    cfg.ui?.dockPanel !== 'ssh' &&
+    cfg.ui?.dockPanel !== 'database'
+  ) {
+    errors.push('停靠面板标识无效')
+  }
+  if (cfg.ui?.dockExpandMode !== undefined && cfg.ui?.dockExpandMode !== 'inline' && cfg.ui?.dockExpandMode !== 'drawer') {
+    errors.push('终端侧边栏展开方式无效')
   }
   if (typeof cfg.ui?.autoOpenOutput !== 'boolean') errors.push('产出自动弹窗开关无效')
 
@@ -458,6 +490,27 @@ function normalizePaneColumns(value: unknown): number {
   return Math.round(Math.min(PANE_COLUMNS_MAX, Math.max(PANE_COLUMNS_MIN, value)))
 }
 
+/** 停靠面板宽度：240 ~ 720，缺省或越界回落到默认 360 */
+function normalizeDockWidth(value: unknown): number {
+  if (typeof value !== 'number' || !Number.isFinite(value)) return DOCK_WIDTH_DEFAULT
+  return Math.round(Math.min(DOCK_WIDTH_MAX, Math.max(DOCK_WIDTH_MIN, value)))
+}
+
+/** 停靠面板展开项：只认白名单键 */
+function normalizeDockPanel(value: unknown): DockPanelKey | null {
+  if (
+    value === 'notes' ||
+    value === 'changes' ||
+    value === 'output' ||
+    value === 'explorer' ||
+    value === 'ssh' ||
+    value === 'database'
+  ) {
+    return value
+  }
+  return null
+}
+
 /** 界面配置：旧配置缺字段按默认值补，越界的尺寸夹回区间，不把坏值写回磁盘 */
 function normalizeUi(raw: Partial<UiConfig> | undefined): UiConfig {
   // 旧字段（tileWidthMode / tileWidth）仍认一次：磁盘上的老配置带着它们
@@ -485,6 +538,9 @@ function normalizeUi(raw: Partial<UiConfig> | undefined): UiConfig {
     workbenchMode: 'tabs',
     outputDrawerHeight: drawerHeight(src.outputDrawerHeight, DEFAULT_CONFIG.ui.outputDrawerHeight),
     changesDrawerHeight: drawerHeight(src.changesDrawerHeight, DEFAULT_CONFIG.ui.changesDrawerHeight),
+    dockWidth: normalizeDockWidth(src.dockWidth),
+    dockPanel: normalizeDockPanel(src.dockPanel),
+    dockExpandMode: src.dockExpandMode === 'drawer' ? 'drawer' : 'inline',
     diffMode: src.diffMode === 'split' ? 'split' : 'unified',
     // 旧配置没有这个字段：缺省常驻（与改动前的行为一致）
     statusBarMode: src.statusBarMode === 'hidden' || src.statusBarMode === 'hover' ? src.statusBarMode : 'always',
@@ -513,10 +569,17 @@ function normalizeComputer(raw: Partial<ComputerConfig> | undefined): ComputerCo
 
 function normalizeMemory(raw?: unknown): MemoryConfig {
   const source = typeof raw === 'object' && raw !== null ? (raw as Partial<MemoryConfig>) : {}
+  const feedback =
+    typeof source.feedback === 'object' && source.feedback !== null
+      ? (source.feedback as Partial<MemoryFeedbackConfig>)
+      : {}
   return {
     enabled: source.enabled === true,
     globalDir: typeof source.globalDir === 'string' ? source.globalDir.trim() : '',
-    projectRootDir: typeof source.projectRootDir === 'string' ? source.projectRootDir.trim() : ''
+    projectRootDir: typeof source.projectRootDir === 'string' ? source.projectRootDir.trim() : '',
+    feedback: {
+      enabled: feedback.enabled === true
+    }
   }
 }
 
@@ -579,11 +642,13 @@ function normalizeFlows(value: unknown): FlowConfig[] {
           .filter((target) => target && typeof target.id === 'string' && typeof target.profileId === 'string')
           .map((target) => {
             const outputFile = typeof target.outputFile === 'string' ? target.outputFile.trim() : ''
+            const promptRefs = normalizePromptRefList(target.promptRefs)
             return {
               id: target.id,
               profileId: target.profileId,
               prompt: typeof target.prompt === 'string' ? target.prompt : '',
-              ...(outputFile ? { outputFile } : {})
+              ...(outputFile ? { outputFile } : {}),
+              ...(promptRefs.length > 0 ? { promptRefs } : {})
             }
           })
         const { references, legacyRefs } = normalizeReferences(node.cli?.references)
@@ -596,12 +661,14 @@ function normalizeFlows(value: unknown): FlowConfig[] {
       }
       if (kind === 'judge') {
         const { references } = normalizeReferences(node.judge?.references)
+        const promptRefs = normalizePromptRefList(node.judge?.promptRefs)
         const maxRuns = typeof node.judge?.maxRuns === 'number' && Number.isFinite(node.judge.maxRuns)
           ? Math.min(50, Math.max(1, Math.floor(node.judge.maxRuns)))
           : undefined
         normalized.judge = {
           profileId: typeof node.judge?.profileId === 'string' ? node.judge.profileId : '',
           prompt: typeof node.judge?.prompt === 'string' ? node.judge.prompt : '',
+          ...(promptRefs.length > 0 ? { promptRefs } : {}),
           ...(references.length > 0 ? { references } : {}),
           ...(maxRuns !== undefined ? { maxRuns } : {})
         }

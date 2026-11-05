@@ -1,7 +1,7 @@
 import type { ChatEntry, TranscriptPage, TranscriptReq } from '../../shared/types'
-import { cachedFsHomes } from '../cli/env'
+import { sessionFsHomes } from '../cli/env'
 import { getAdapter } from '../cli/registry'
-import { expectedSessionPath, locateSessionFile, readChunk } from './sessionFiles'
+import { locateSessionFile, readChunk } from './sessionFiles'
 
 /** 只读尾部：codex 的 rollout 有几十 MB，整读会卡住主进程 */
 const TAIL = 1_500_000
@@ -18,16 +18,17 @@ const MAX_LINE = 200_000
 export async function readTranscript(req: TranscriptReq): Promise<TranscriptPage> {
   const adapter = getAdapter(req.cli)
   if (!adapter) return { entries: [], truncated: false, totalBytes: 0, reason: 'dir-missing' }
-  // 会话可能在 Windows 也可能在某个发行版的家目录里，逐个已解析出的家目录找
-  const homes = cachedFsHomes()
+  // 会话可能在 Windows 也可能在某个发行版的家目录里：按会话记录的环境主动解析，
+  // 逐个家目录找；解析失败或超时就退回已缓存的家目录，不依赖预热时序。
+  const homes = await sessionFsHomes(req.shell, req.wslDistro)
+  const searched = Array.from(new Set(homes.map((home) => adapter.sessionRoot(home))))
   let found: Awaited<ReturnType<typeof locateSessionFile>>
   for (const home of homes) {
     found = await locateSessionFile(adapter, req.nativeSessionId, home)
     if (found) break
   }
   if (!found) {
-    const fallbackPath = homes[0] ? expectedSessionPath(adapter, req.nativeSessionId, homes[0]) : ''
-    return { entries: [], truncated: false, totalBytes: 0, reason: 'file-missing', file: fallbackPath }
+    return { entries: [], truncated: false, totalBytes: 0, reason: 'file-missing', searched }
   }
   const offset = Math.max(0, found.bytes - TAIL)
   const chunk = await readChunk(found.file, offset, TAIL)

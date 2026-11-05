@@ -1,23 +1,31 @@
-import { useEffect, useRef, useState } from 'react'
+import { useEffect, useMemo, useRef, useState } from 'react'
 import ReactMarkdown from 'react-markdown'
 import remarkGfm from 'remark-gfm'
 import type {
   CliId,
   MemoryConfig,
+  MemoryEntry,
+  MemoryEntryKind,
+  MemoryFeedbackConfig,
   MemoryIndexStatus,
+  MemoryOptimizeTarget,
   MemoryOverview,
+  MemoryScope,
   MemorySearchHit,
   SessionMemoryRecord,
   SessionMemoryStatus
 } from '@shared/types'
+import { RULE_ADVICE_MAX } from '@shared/memoryLimits'
 import { AppShell } from '../components/AppShell'
 import type { View } from '../components/AppShell'
 import { Section } from '../components/SettingsSections'
-import { refreshDirPendingMemoryCount, refreshGlobalPendingMemoryCount, saveConfig, useSettings } from '../store'
-import { toast } from '../components/ToastHost'
+import { refreshDirPendingMemoryCount, refreshGlobalPendingMemoryCount, refreshPendingCandidateCount, saveConfig, useSettings } from '../store'
+import { toast, toastOk, toastFail } from '../components/ToastHost'
 import { ErrorBoundary } from '../components/ErrorBoundary'
 import { ProfileChoiceGrid } from '../components/ProfileChoiceGrid'
 import { TranscriptModal } from '../components/TranscriptModal'
+import { FlowRunner } from '../components/flow/FlowRunner'
+import { SelectCombo } from '../components/SelectCombo'
 import { sameDir, sortWorkDirs } from '../notes'
 import { getMemoryWorkDir, rememberMemoryWorkDir } from '../memoryDir'
 
@@ -115,6 +123,422 @@ function SessionTitle({
   )
 }
 
+/** 记忆页统一样式的开关；禁用以外的展示与交互和总开关保持一致 */
+function MemorySwitch({
+  checked,
+  onChange,
+  disabled
+}: {
+  checked: boolean
+  onChange: (next: boolean) => void
+  disabled?: boolean
+}): JSX.Element {
+  return (
+    <label
+      className="switch"
+      style={{ position: 'relative', display: 'inline-block', width: 44, height: 24, flexShrink: 0, opacity: disabled ? 0.5 : 1 }}
+    >
+      <input
+        type="checkbox"
+        checked={checked}
+        disabled={disabled}
+        onChange={(e) => onChange(e.target.checked)}
+        style={{ opacity: 0, width: 0, height: 0 }}
+      />
+      <span
+        style={{
+          position: 'absolute',
+          cursor: disabled ? 'not-allowed' : 'pointer',
+          top: 0,
+          left: 0,
+          right: 0,
+          bottom: 0,
+          background: checked ? 'var(--accent)' : 'var(--border)',
+          borderRadius: 24,
+          transition: '0.2s'
+        }}
+      >
+        <span
+          style={{
+            position: 'absolute',
+            height: 18,
+            width: 18,
+            left: checked ? 22 : 3,
+            bottom: 3,
+            background: '#fff',
+            borderRadius: '50%',
+            transition: '0.2s'
+          }}
+        />
+      </span>
+    </label>
+  )
+}
+
+/** 防错规则与用户画像的分类建议：与迁移出的历史分类保持同一口径 */
+const PITFALL_CATEGORY_SUGGESTIONS = [
+  '环境与构建',
+  '架构与依赖',
+  '数据库与存储',
+  '跨平台与IPC',
+  '业务逻辑规则',
+  '其他经验'
+]
+const USER_CATEGORY_SUGGESTIONS = ['沟通与语言', '技术栈与环境', '代码与协作偏好', '明确禁止/反感']
+
+/** CLI 精简可选目标：规则两个 tab + 任务归档（用户画像必须逐条确认，不参与整组精简） */
+const OPTIMIZE_TARGETS: { key: string; label: string; target: MemoryOptimizeTarget }[] = [
+  { key: 'project-pitfall', label: '项目防错规则', target: { target: 'entries', scope: 'project', kind: 'pitfall' } },
+  { key: 'global-pitfall', label: '全局通用规则', target: { target: 'entries', scope: 'global', kind: 'pitfall' } },
+  { key: 'tasks', label: '任务归档', target: { target: 'tasks' } }
+]
+
+/** 格式化日期为 zh-CN 本地化字符串；缺失或异常日期返回 null 保证不抛错 */
+function formatEntryDate(dateStr?: string): string | null {
+  if (!dateStr) return null
+  const d = new Date(dateStr)
+  if (Number.isNaN(d.getTime())) return null
+  return d.toLocaleDateString('zh-CN')
+}
+
+/** 计算条目已存在天数；当天创建或异常按 0 天兜底显示「今天添加」，其余显示「已存在 N 天」 */
+function formatEntryAge(createdAt?: string): string {
+  if (!createdAt) return '今天添加'
+  const time = new Date(createdAt).getTime()
+  if (Number.isNaN(time)) return '今天添加'
+  const days = Math.floor((Date.now() - time) / 86400000)
+  if (days <= 0) return '今天添加'
+  return `已存在 ${days} 天`
+}
+
+/** 组装条目副信息行文案：使用 N 次 · 最近 YYYY/M/D · 添加 YYYY/M/D · 更新 YYYY/M/D · 已存在 N 天 */
+function buildEntryMetaText(entry: MemoryEntry): string {
+  const parts: string[] = [`使用 ${entry.usedCount ?? 0} 次`]
+  const lastUsed = formatEntryDate(entry.lastUsedAt)
+  if (lastUsed) {
+    parts.push(`最近 ${lastUsed}`)
+  }
+  const created = formatEntryDate(entry.createdAt)
+  if (created) {
+    parts.push(`添加 ${created}`)
+  }
+  const updated = formatEntryDate(entry.updatedAt)
+  if (updated) {
+    parts.push(`更新 ${updated}`)
+  }
+  parts.push(formatEntryAge(entry.createdAt))
+  return parts.join(' · ')
+}
+
+/** 时间筛选档位：只影响「防错规则与任务归档」栏的展示，不写回存储 */
+type MemoryTimeFilter = 'all' | 'today' | 'yesterday' | 'week'
+
+/** 栏内筛选按钮：默认「全部」不设时间条件 */
+const TIME_FILTER_OPTIONS: { value: MemoryTimeFilter; label: string }[] = [
+  { value: 'all', label: '全部' },
+  { value: 'today', label: '今天改动' },
+  { value: 'yesterday', label: '昨天改动' },
+  { value: 'week', label: '一周内改动' }
+]
+
+/** 本地日历日 key：yyyy-mm-dd，用本地时区字段拼出，避免 ISO/UTC 切片造成跨日偏差 */
+function localDayKey(date: Date): string {
+  const y = date.getFullYear()
+  const m = String(date.getMonth() + 1).padStart(2, '0')
+  const d = String(date.getDate()).padStart(2, '0')
+  return `${y}-${m}-${d}`
+}
+
+/** 把 ISO 时间戳或 yyyy-mm-dd 日期统一成本地日历日 key；缺失或异常返回空串 */
+function toLocalDayKey(raw?: string): string {
+  if (!raw) return ''
+  const trimmed = raw.trim()
+  const dateOnly = /^(\d{4})-(\d{2})-(\d{2})$/.exec(trimmed)
+  if (dateOnly) return `${dateOnly[1]}-${dateOnly[2]}-${dateOnly[3]}`
+  const time = new Date(trimmed).getTime()
+  if (Number.isNaN(time)) return ''
+  return localDayKey(new Date(time))
+}
+
+/** 在本地日历上把 dayKey 平移 delta 天：交给 Date 处理跨月、跨年与闰年 */
+function shiftDayKey(dayKey: string, delta: number): string {
+  const [y, m, d] = dayKey.split('-').map(Number)
+  return localDayKey(new Date(y, m - 1, d + delta))
+}
+
+/** 筛选区间 [start, end]（含端点，均为本地日历日 key）；「全部」返回 null；today 由调用方统一传入，避免两次取时差 */
+function getDayRange(filter: MemoryTimeFilter, today: string): { start: string; end: string } | null {
+  if (filter === 'all') return null
+  if (filter === 'today') return { start: today, end: today }
+  if (filter === 'yesterday') {
+    const yesterday = shiftDayKey(today, -1)
+    return { start: yesterday, end: yesterday }
+  }
+  return { start: shiftDayKey(today, -6), end: today }
+}
+
+/** 判断某个日历日是否落在区间内；「全部」直接放行，缺失时间按今天算（与「今天添加」兜底一致） */
+function matchDay(dayKey: string, range: { start: string; end: string } | null, today: string): boolean {
+  if (!range) return true
+  const key = dayKey || today
+  return key >= range.start && key <= range.end
+}
+
+/**
+ * 按 INDEX.md 表格的「日期」列逐行过滤任务归档。
+ * 表头与分隔行必须保留，否则 Markdown 表格会散架；无日期的数据行无法证明落在区间内，筛选时排除。
+ */
+function filterTasksIndexByDay(
+  text: string,
+  range: { start: string; end: string } | null,
+  today: string
+): { text: string; kept: number; total: number; filtered: boolean } {
+  if (!range) return { text, kept: 0, total: 0, filtered: false }
+  let kept = 0
+  let total = 0
+  const lines = text.split('\n').filter((line) => {
+    const trimmed = line.trim()
+    if (!trimmed.startsWith('|')) return true
+    const first = trimmed.split('|')[1]?.trim() ?? ''
+    if (first === '日期' || /^:?-{3,}:?$/.test(first)) return true
+    total += 1
+    const match = /^(\d{4}-\d{2}-\d{2})/.exec(first)
+    if (match && matchDay(match[1], range, today)) {
+      kept += 1
+      return true
+    }
+    return false
+  })
+  return { text: lines.join('\n'), kept, total, filtered: true }
+}
+
+/** 单条记忆条目排序：usedCount 降序 -> updatedAt 降序（缺失按 createdAt）-> content 升序稳定排序 */
+function compareMemoryEntries(a: MemoryEntry, b: MemoryEntry): number {
+  const countA = a.usedCount ?? 0
+  const countB = b.usedCount ?? 0
+  if (countB !== countA) {
+    return countB - countA
+  }
+  const getTime = (entry: MemoryEntry): number => {
+    const raw = entry.updatedAt || entry.createdAt
+    if (!raw) return 0
+    const t = new Date(raw).getTime()
+    return Number.isNaN(t) ? 0 : t
+  }
+  const timeA = getTime(a)
+  const timeB = getTime(b)
+  if (timeB !== timeA) {
+    return timeB - timeA
+  }
+  return (a.content || '').localeCompare(b.content || '')
+}
+
+/** 条目列表：按分组展示 SQLite 条目，行内编辑；删除需要二次确认 */
+function MemoryEntryList({
+  entries,
+  busy,
+  onEdit,
+  onDelete,
+  emptyText = '暂无条目'
+}: {
+  entries: MemoryEntry[]
+  busy: boolean
+  onEdit: (entry: MemoryEntry) => void
+  onDelete: (entry: MemoryEntry) => Promise<void>
+  emptyText?: string
+}): JSX.Element {
+  const [confirmId, setConfirmId] = useState<string | null>(null)
+  useEffect(() => {
+    setConfirmId(null)
+  }, [entries])
+
+  const sortedGroups = useMemo(() => {
+    if (entries.length === 0) return []
+    const groups = new Map<string, MemoryEntry[]>()
+    for (const entry of entries) {
+      const list = groups.get(entry.category) ?? []
+      list.push(entry)
+      groups.set(entry.category, list)
+    }
+    for (const list of groups.values()) {
+      list.sort(compareMemoryEntries)
+    }
+    return [...groups.entries()].sort(([categoryA, listA], [categoryB, listB]) => {
+      const sumA = listA.reduce((sum, item) => sum + (item.usedCount ?? 0), 0)
+      const sumB = listB.reduce((sum, item) => sum + (item.usedCount ?? 0), 0)
+      if (sumB !== sumA) {
+        return sumB - sumA
+      }
+      return categoryA.localeCompare(categoryB)
+    })
+  }, [entries])
+
+  if (entries.length === 0) {
+    return <div style={{ color: 'var(--text-dim)', textAlign: 'center', padding: '32px 0', fontSize: 12 }}>{emptyText}</div>
+  }
+
+  return (
+    <div style={{ display: 'flex', flexDirection: 'column', gap: 12, maxHeight: 'min(62vh, 560px)', overflowY: 'auto', paddingRight: 4 }}>
+      {sortedGroups.map(([category, list]) => (
+        <div key={category}>
+          <div style={{ display: 'flex', alignItems: 'center', gap: 6, marginBottom: 4 }}>
+            <span style={{ fontSize: 12, fontWeight: 600, color: 'var(--text)' }}>{category}</span>
+            <span style={{ fontSize: 11, color: 'var(--text-dim)' }}>{list.length} 条</span>
+          </div>
+          <div style={{ display: 'flex', flexDirection: 'column', gap: 4 }}>
+            {list.map((entry) => {
+              const confirming = confirmId === entry.id
+              return (
+                <div
+                  key={entry.id}
+                  style={{
+                    display: 'flex',
+                    alignItems: 'flex-start',
+                    gap: 8,
+                    border: confirming ? '1px solid var(--err)' : '1px solid var(--border)',
+                    borderRadius: 6,
+                    padding: '7px 10px',
+                    background: 'var(--bg)'
+                  }}
+                >
+                  <div style={{ flex: 1, minWidth: 0 }}>
+                    <div style={{ fontSize: 13, lineHeight: 1.6, color: 'var(--text)', whiteSpace: 'pre-wrap' }}>
+                      {entry.content}
+                    </div>
+                    <div style={{ fontSize: 11, color: 'var(--text-dim)', marginTop: 2 }}>
+                      {buildEntryMetaText(entry)}
+                    </div>
+                  </div>
+                  <button
+                    type="button"
+                    className="secondary"
+                    disabled={busy}
+                    onClick={() => onEdit(entry)}
+                    style={{ fontSize: 12, padding: '2px 8px', flexShrink: 0 }}
+                  >
+                    编辑
+                  </button>
+                  <button
+                    type="button"
+                    className={confirming ? 'primary' : 'secondary'}
+                    disabled={busy}
+                    onClick={() => {
+                      if (!confirming) {
+                        setConfirmId(entry.id)
+                        return
+                      }
+                      void onDelete(entry).then(() => setConfirmId(null))
+                    }}
+                    style={{ fontSize: 12, padding: '2px 8px', flexShrink: 0 }}
+                    title={confirming ? '再次点击确认删除，使用记录一并清除' : '删除这条记忆'}
+                  >
+                    {confirming ? '确认删除' : '删除'}
+                  </button>
+                </div>
+              )
+            })}
+          </div>
+        </div>
+      ))}
+    </div>
+  )
+}
+
+/** 条目编辑弹窗：新增与编辑共用，保存时一次性提交给主进程 */
+function EntryEditorModal({
+  editor,
+  busy,
+  onChange,
+  onSave,
+  onClose
+}: {
+  editor: { scope: MemoryScope; kind: MemoryEntryKind; id?: string; category: string; content: string }
+  busy: boolean
+  onChange: (diff: Partial<typeof editor>) => void
+  onSave: () => void
+  onClose: () => void
+}): JSX.Element {
+  const suggestions = editor.kind === 'user' ? USER_CATEGORY_SUGGESTIONS : PITFALL_CATEGORY_SUGGESTIONS
+  return (
+    <div
+      className="picker-overlay"
+      onMouseDown={(e) => {
+        if (e.target === e.currentTarget && !busy) onClose()
+      }}
+    >
+      <div className="picker-panel" role="dialog" aria-modal="true" aria-label="编辑记忆条目" style={{ maxWidth: 540 }}>
+        <div className="picker-head">
+          <h2>{editor.id ? '编辑条目' : '新增条目'}</h2>
+          <span className="hint">
+            {editor.kind === 'user' ? '用户画像' : editor.scope === 'global' ? '全局通用规则' : '项目防错规则'}
+          </span>
+        </div>
+        <div className="picker-body" style={{ display: 'flex', flexDirection: 'column', gap: 12 }}>
+          <label style={{ fontSize: 12, color: 'var(--text-dim)' }}>
+            分组
+            <input
+              list={`memory-entry-categories-${editor.kind}`}
+              value={editor.category}
+              onChange={(e) => onChange({ category: e.target.value })}
+              placeholder="选择或输入分组名"
+              style={{
+                display: 'block',
+                width: '100%',
+                boxSizing: 'border-box',
+                marginTop: 4,
+                background: 'var(--bg-input)',
+                color: 'var(--text)',
+                border: '1px solid var(--border)',
+                borderRadius: 6,
+                padding: '5px 8px',
+                fontSize: 13
+              }}
+            />
+            <datalist id={`memory-entry-categories-${editor.kind}`}>
+              {suggestions.map((item) => (
+                <option key={item} value={item} />
+              ))}
+            </datalist>
+          </label>
+          <label style={{ fontSize: 12, color: 'var(--text-dim)' }}>
+            正文
+            <textarea
+              value={editor.content}
+              rows={5}
+              onChange={(e) => onChange({ content: e.target.value })}
+              placeholder={`一句话结论：触发场景 -> 必须遵守的做法（不超过 ${RULE_ADVICE_MAX} 字，不要写 [标签] 前缀）`}
+              style={{
+                display: 'block',
+                width: '100%',
+                boxSizing: 'border-box',
+                marginTop: 4,
+                background: 'var(--bg-input)',
+                color: 'var(--text)',
+                border: '1px solid var(--border)',
+                borderRadius: 6,
+                padding: '8px 10px',
+                fontSize: 13,
+                lineHeight: 1.6,
+                resize: 'vertical'
+              }}
+            />
+          </label>
+        </div>
+        <div className="picker-foot">
+          <span className="hint">保存后立即写入 SQLite，PITFALLS.md / USER.md 自动同步为导出镜像</span>
+          <span className="spacer" />
+          <button type="button" disabled={busy} onClick={onClose}>
+            取消
+          </button>
+          <button type="button" className="primary" disabled={busy || !editor.content.trim()} onClick={onSave}>
+            {busy ? '保存中…' : '保存'}
+          </button>
+        </div>
+      </div>
+    </div>
+  )
+}
+
 export default function MemoryPage({ onNav }: Props): JSX.Element {
   const { cfg, clis, setCfg, loadError } = useSettings()
   const [saveOk, setSaveOk] = useState(false)
@@ -123,27 +547,40 @@ export default function MemoryPage({ onNav }: Props): JSX.Element {
   const [actionBusySessionIds, setActionBusySessionIds] = useState<Set<string>>(new Set())
   const [overview, setOverview] = useState<MemoryOverview | null>(null)
   const [selectedWorkDir, setSelectedWorkDir] = useState<string>('')
-  const [editingProjectPitfalls, setEditingProjectPitfalls] = useState<string>('')
-  const [editingGlobalPitfalls, setEditingGlobalPitfalls] = useState<string>('')
-  const [editingUserProfile, setEditingUserProfile] = useState<string>('')
   const [activeTab, setActiveTab] = useState<'project' | 'global' | 'user' | 'candidates' | 'tasks'>('project')
-  const [editingTab, setEditingTab] = useState<'project' | 'global' | 'user' | null>(null)
-  const [newCategory, setNewCategory] = useState<string>('环境与构建')
-  const [newRule, setNewRule] = useState<string>('')
-  const [addingRule, setAddingRule] = useState<boolean>(false)
+  /** 条目编辑器：null = 未打开；id 存在表示编辑 */
+  const [entryEditor, setEntryEditor] = useState<{
+    scope: MemoryScope
+    kind: MemoryEntryKind
+    id?: string
+    category: string
+    content: string
+  } | null>(null)
+  const [entryBusy, setEntryBusy] = useState<boolean>(false)
+  /** CLI 精简弹窗 */
+  const [optimizeOpen, setOptimizeOpen] = useState<boolean>(false)
+  const [optimizeTarget, setOptimizeTarget] = useState<MemoryOptimizeTarget>({
+    target: 'entries',
+    scope: 'project',
+    kind: 'pitfall'
+  })
+  const [optimizeProfileId, setOptimizeProfileId] = useState<string>('')
+  const [optimizeBusy, setOptimizeBusy] = useState<boolean>(false)
+  /** 用户确认「精简可能删除过半」：勾选后主进程才签发大删授权 */
+  const [optimizeAck, setOptimizeAck] = useState<boolean>(false)
   /** 页面保存时发现 AI 已改过文件：保留草稿，让用户选择载入最新还是覆盖 */
   const [indexStatus, setIndexStatus] = useState<MemoryIndexStatus | null>(null)
   const [searchQuery, setSearchQuery] = useState<string>('')
   const [searchEngine, setSearchEngine] = useState<'fts' | 'scan' | ''>('')
   const [searchHits, setSearchHits] = useState<MemorySearchHit[]>([])
   const [searchBusy, setSearchBusy] = useState<boolean>(false)
-  const [conflict, setConflict] = useState<{
-    scope: 'global' | 'project' | 'user'
-    latestContent: string
-    latestVersion: string
-  } | null>(null)
   const [summarizingSession, setSummarizingSession] = useState<SessionMemoryRecord | null>(null)
   const [viewingDetailSession, setViewingDetailSession] = useState<SessionMemoryRecord | null>(null)
+  /** 编排归档读不到时退回对话正文：换一条会话就重置 */
+  const [detailShowTranscript, setDetailShowTranscript] = useState(false)
+  useEffect(() => {
+    setDetailShowTranscript(false)
+  }, [viewingDetailSession?.id])
   const [summaryProfileId, setSummaryProfileId] = useState<string>('')
   const [summaryExtraRequirement, setSummaryExtraRequirement] = useState<string>('')
   const [summarizingBusy, setSummarizingBusy] = useState<boolean>(false)
@@ -152,30 +589,80 @@ export default function MemoryPage({ onNav }: Props): JSX.Element {
   const [batchSummaryExtraRequirement, setBatchSummaryExtraRequirement] = useState<string>('')
   const [batchSummarizingBusy, setBatchSummarizingBusy] = useState<boolean>(false)
   const [sessionListTab, setSessionListTab] = useState<'pending' | 'summarized' | 'skipped'>('pending')
+  /** 「防错规则与任务归档」栏的时间筛选：全部 5 个 tab 共用同一档位 */
+  const [timeFilter, setTimeFilter] = useState<MemoryTimeFilter>('all')
   /** 正在行内改名的会话 id（三张列表共用） */
   const [renamingSessionId, setRenamingSessionId] = useState<string | null>(null)
   const okTimer = useRef<number | undefined>(undefined)
   const reqSeqRef = useRef<number>(0)
-  /** 编辑态的实时镜像：异步的 loadOverview 用它判断「现在能不能覆盖编辑框」 */
-  const editingTabRef = useRef<'project' | 'global' | 'user' | null>(null)
 
   const memory: MemoryConfig = cfg?.memory ?? {
     enabled: false,
     globalDir: '',
-    projectRootDir: ''
+    projectRootDir: '',
+    feedback: { enabled: false }
   }
+  const feedbackConfig: MemoryFeedbackConfig = memory.feedback ?? { enabled: false }
   /** 待确认候选数：标签上的徽标与列表共用同一口径 */
   const pendingCandidateCount = overview?.candidates.filter((item) => item.status === 'pending').length ?? 0
 
+  /** 规则区当前 tab 对应的 SQLite 查询条件与数据 */
+  const activeScope: MemoryScope = activeTab === 'global' || activeTab === 'user' ? 'global' : 'project'
+  const activeKind: MemoryEntryKind = activeTab === 'user' ? 'user' : 'pitfall'
+  const activeEntries =
+    activeTab === 'project'
+      ? overview?.projectEntries ?? []
+      : activeTab === 'global'
+        ? overview?.globalEntries ?? []
+        : activeTab === 'user'
+          ? overview?.userEntries ?? []
+          : []
+
+  /** 时间筛选派生数据：5 个 tab 共用同一区间，按本地日历日比较；用 useMemo 固定数组引用，避免每次重渲染重置子组件的删除确认态 */
+  const todayKey = localDayKey(new Date())
+  const dayRange = useMemo(() => getDayRange(timeFilter, todayKey), [timeFilter, todayKey])
+  const visibleEntries = useMemo(
+    () => activeEntries.filter((entry) => matchDay(toLocalDayKey(entry.updatedAt || entry.createdAt), dayRange, todayKey)),
+    [activeEntries, dayRange, todayKey]
+  )
+  const visibleCandidates = useMemo(
+    () =>
+      (overview?.candidates ?? [])
+        .filter((item) => item.status === 'pending')
+        .filter((item) => matchDay(toLocalDayKey(item.createdAt), dayRange, todayKey)),
+    [overview, dayRange, todayKey]
+  )
+  const taskIndexView = useMemo(
+    () => filterTasksIndexByDay(overview?.tasksIndex ?? '', dayRange, todayKey),
+    [overview?.tasksIndex, dayRange, todayKey]
+  )
+
+  const activeLabel =
+    activeTab === 'project' ? '项目防错规则' : activeTab === 'global' ? '全局通用规则' : activeTab === 'user' ? '用户画像' : ''
+  /** 精简弹窗当前目标的规模：条目按列表、任务按归档文件数 */
+  const optimizeEntryCount =
+    optimizeTarget.target === 'tasks'
+      ? overview?.taskCount ?? 0
+      : optimizeTarget.scope === 'global'
+        ? overview?.globalEntries.length ?? 0
+        : overview?.projectEntries.length ?? 0
+  const optimizeTargetLabel =
+    optimizeTarget.target === 'tasks'
+      ? '任务归档'
+      : optimizeTarget.scope === 'global'
+        ? '全局通用规则'
+        : '项目防错规则'
+
   // 弹窗打开时预选默认主 CLI 或可用 CLI
   useEffect(() => {
-    if ((summarizingSession || batchSummarizingModalOpen) && cfg) {
+    if ((summarizingSession || batchSummarizingModalOpen || optimizeOpen) && cfg) {
       const available = cfg.cliConfigs.filter((p) => clis.some((c) => c.id === p.cli && c.installed))
       const defId = available.find((p) => p.id === cfg.launch.mainCliId)?.id ?? available[0]?.id ?? ''
       if (summarizingSession) setSummaryProfileId(defId)
       if (batchSummarizingModalOpen) setBatchSummaryProfileId(defId)
+      if (optimizeOpen) setOptimizeProfileId(defId)
     }
-  }, [summarizingSession, batchSummarizingModalOpen, cfg, clis])
+  }, [summarizingSession, batchSummarizingModalOpen, optimizeOpen, cfg, clis])
 
   // 初始化当前选中的工作目录：优先跟随最近一次会话目录，其次配置里的启动目录。
   // 记忆值只用于比较，回填的必须是 workDirs 里的原文，否则 select 会因为写法差异显示空白。
@@ -185,10 +672,6 @@ export default function MemoryPage({ onNav }: Props): JSX.Element {
     const matched = remembered ? cfg.workDirs.find((dir) => sameDir(dir, remembered)) : undefined
     setSelectedWorkDir(matched ?? cfg.launch?.workDir ?? cfg.workDirs[0])
   }, [cfg?.workDirs, cfg?.launch?.workDir, selectedWorkDir])
-
-  useEffect(() => {
-    editingTabRef.current = editingTab
-  }, [editingTab])
 
   // 加载记忆概览数据，增加时序序号防止快速切换目录时发生竞态覆盖
   const loadOverview = async (workDir?: string, options?: { skipSessions?: boolean }): Promise<void> => {
@@ -205,33 +688,19 @@ export default function MemoryPage({ onNav }: Props): JSX.Element {
     try {
       const data = await window.clichilds.memoryGetOverview(targetDir)
       if (currentSeq !== reqSeqRef.current) return
-      // 编辑期间刷新不能覆盖草稿，也不能顺手把版本号刷新到最新：
-      // 否则「旧草稿 + 新版本号」会绕过冲突检测，把 AI 刚写的规则整文件盖掉。
-      const editing = editingTabRef.current
+      // 条目级写入不依赖整页版本号：刷新时直接采用主进程返回的最新列表
       setOverview((prev) => {
         if (!prev) return data
-        const next = {
+        return {
           ...data,
           pendingSessions: options?.skipSessions ? prev.pendingSessions : data.pendingSessions
         }
-        if (!editing) return next
-        return {
-          ...next,
-          globalPitfalls: prev.globalPitfalls,
-          projectPitfalls: prev.projectPitfalls,
-          globalPitfallsVersion: prev.globalPitfallsVersion,
-          projectPitfallsVersion: prev.projectPitfallsVersion
-        }
       })
-      if (!editing) {
-        setEditingProjectPitfalls(data.projectPitfalls)
-        setEditingGlobalPitfalls(data.globalPitfalls)
-        setEditingUserProfile(data.userProfile)
-      }
       void refreshGlobalPendingMemoryCount()
+      void refreshPendingCandidateCount(targetDir)
     } catch (err: unknown) {
       if (currentSeq === reqSeqRef.current) {
-        toast(`加载长期记忆数据失败: ${err instanceof Error ? err.message : String(err)}`)
+        toastFail(`加载长期记忆数据失败: ${err instanceof Error ? err.message : String(err)}`)
       }
     } finally {
       if (currentSeq === reqSeqRef.current) {
@@ -249,25 +718,27 @@ export default function MemoryPage({ onNav }: Props): JSX.Element {
     }
   }, [selectedWorkDir])
 
-  // 更新配置并持久化保存
-  const patchMemory = (diff: Partial<MemoryConfig>): void => {
+  // 更新配置并持久化保存：必须等 saveConfig 真正落盘，
+  // 否则紧接着的 sessionStart 可能读到尚未写入的 enabled=false，精简会话拿不到记忆协议。
+  const patchMemory = async (diff: Partial<MemoryConfig>): Promise<void> => {
     if (!cfg) return
     const nextMemory = { ...memory, ...diff }
     const nextCfg = { ...cfg, memory: nextMemory }
     setCfg(nextCfg)
-    void saveConfig(nextCfg)
-      .then(() => {
-        setSaveOk(true)
-        if (okTimer.current !== undefined) window.clearTimeout(okTimer.current)
-        okTimer.current = window.setTimeout(() => setSaveOk(false), 2000)
-        // 若仅更改全局配置项，跳过未总结会话列表刷新，避免卡死界面；
-        // 若更改了 projectRootDir，只在未总结列表局部显示异步加载，全局配置保持可操作
-        const isOnlyGlobal = Object.keys(diff).every((k) => k === 'globalDir' || k === 'enabled')
-        void loadOverview(selectedWorkDir, { skipSessions: isOnlyGlobal })
-      })
-      .catch((err: unknown) => {
-        toast(`保存记忆配置失败: ${err instanceof Error ? err.message : String(err)}`)
-      })
+    try {
+      await saveConfig(nextCfg)
+      setSaveOk(true)
+      if (okTimer.current !== undefined) window.clearTimeout(okTimer.current)
+      okTimer.current = window.setTimeout(() => setSaveOk(false), 2000)
+      // 若仅更改与会话列表无关的全局配置项，跳过未总结会话列表刷新，避免卡死界面；
+      // 若更改了 projectRootDir，只在未总结列表局部显示异步加载，全局配置保持可操作
+      const isOnlyGlobal = Object.keys(diff).every(
+        (k) => k === 'globalDir' || k === 'enabled' || k === 'feedback'
+      )
+      void loadOverview(selectedWorkDir, { skipSessions: isOnlyGlobal })
+    } catch (err: unknown) {
+      toastFail(`保存记忆配置失败: ${err instanceof Error ? err.message : String(err)}`)
+    }
   }
 
   // 选择全局存储目录
@@ -276,10 +747,10 @@ export default function MemoryPage({ onNav }: Props): JSX.Element {
       const picked = await window.clichilds.dirPick({ create: true })
       if (picked) {
         patchMemory({ globalDir: picked })
-        toast(`已更新全局记忆目录: ${picked}`)
+        toastOk(`已更新全局记忆目录: ${picked}`)
       }
     } catch (err: unknown) {
-      toast(`选择目录出错: ${err instanceof Error ? err.message : String(err)}`)
+      toastFail(`选择目录出错: ${err instanceof Error ? err.message : String(err)}`)
     }
   }
 
@@ -289,10 +760,10 @@ export default function MemoryPage({ onNav }: Props): JSX.Element {
       const picked = await window.clichilds.dirPick({ create: true })
       if (picked) {
         patchMemory({ projectRootDir: picked })
-        toast(`已更新项目记忆根目录: ${picked}`)
+        toastOk(`已更新项目记忆根目录: ${picked}`)
       }
     } catch (err: unknown) {
-      toast(`选择目录出错: ${err instanceof Error ? err.message : String(err)}`)
+      toastFail(`选择目录出错: ${err instanceof Error ? err.message : String(err)}`)
     }
   }
 
@@ -302,8 +773,15 @@ export default function MemoryPage({ onNav }: Props): JSX.Element {
     try {
       await window.clichilds.dirOpen(dirPath)
     } catch (err: unknown) {
-      toast(`打开文件夹失败: ${err instanceof Error ? err.message : String(err)}`)
+      toastFail(`打开文件夹失败: ${err instanceof Error ? err.message : String(err)}`)
     }
+  }
+
+  // ---- AI 自主评价 ----
+
+  /** 开关只改反馈配置，不动记忆总开关 */
+  const patchFeedback = (diff: Partial<MemoryFeedbackConfig>): void => {
+    patchMemory({ feedback: { ...feedbackConfig, ...diff } })
   }
 
   // 变更某个会话的状态（已总结 / 跳过）
@@ -352,12 +830,12 @@ export default function MemoryPage({ onNav }: Props): JSX.Element {
         sessionId,
         status
       })
-      toast(status === 'summarized' ? '已标记会话为已总结' : status === 'pending' ? '已重新标记为待总结' : '已跳过该会话总结')
+      toastOk(status === 'summarized' ? '已标记会话为已总结' : status === 'pending' ? '已重新标记为待总结' : '已跳过该会话总结')
       void refreshGlobalPendingMemoryCount()
       void refreshDirPendingMemoryCount(selectedWorkDir)
       // 成功后绝不触发整表 reload（不调用 loadOverview），消除卡顿与闪烁重绘
     } catch (err: unknown) {
-      toast(`更新会话状态失败: ${err instanceof Error ? err.message : String(err)}`)
+      toastFail(`更新会话状态失败: ${err instanceof Error ? err.message : String(err)}`)
       // 出错时才重新刷新列表恢复真实状态
       void loadOverview(selectedWorkDir)
     } finally {
@@ -399,7 +877,7 @@ export default function MemoryPage({ onNav }: Props): JSX.Element {
       .memoryRenameSession({ workDir: selectedWorkDir, sessionId: sess.id, name })
       .catch((err: unknown) => {
         applyTitle(previous)
-        toast(`会话改名失败: ${err instanceof Error ? err.message : String(err)}`)
+        toastFail(`会话改名失败: ${err instanceof Error ? err.message : String(err)}`)
       })
   }
 
@@ -410,7 +888,9 @@ export default function MemoryPage({ onNav }: Props): JSX.Element {
       try {
         const res = await window.clichilds.transcriptRead({
           cli: sess.cli as CliId,
-          nativeSessionId: sess.nativeSessionId
+          nativeSessionId: sess.nativeSessionId,
+          shell: sess.shell,
+          wslDistro: sess.wslDistro
         })
         if (res.file) {
           setSummarizingSession((curr) => {
@@ -434,78 +914,26 @@ export default function MemoryPage({ onNav }: Props): JSX.Element {
       // 1. 若当前尚未开启长期记忆，自动开启并保存，确保技能与数据目录处于就绪状态
       if (!memory.enabled) {
         await patchMemory({ enabled: true })
+        toast('长期记忆原为关闭，已自动开启；如需关闭请在记忆页调整')
       }
 
-      const bridge = await window.clichilds.bridgeInfo()
-      const bridgeUrl = bridge.baseUrl
       const sess = summarizingSession
-      const extraReq = summaryExtraRequirement.trim()
-        ? `\n用户特别指定的补充复盘要求：${summaryExtraRequirement.trim()}\n`
-        : ''
-
-      const toPosix = (p: string): string =>
-        p.replace(/\\/g, '/').replace(/^([a-zA-Z]):/, (_, d) => `/mnt/${(d as string).toLowerCase()}`)
-
-      const projectMemDir = overview?.currentProjectMemoryDir || ''
-      const posixMemDir = projectMemDir ? toPosix(projectMemDir) : ''
-      const sessTranscript = sess.transcriptFile || ''
-      const posixTranscript = sessTranscript ? toPosix(sessTranscript) : ''
-
-      const transcriptNotice = sessTranscript
-        ? [
-            `【待复盘历史会话的对话记录物理路径】`,
-            `文件位置（Windows）：${sessTranscript}`,
-            posixTranscript !== sessTranscript ? `文件位置（WSL/POSIX）：${posixTranscript}` : '',
-            `执行 CLI：${sess.cli || '主终端'}，原生会话 ID：${sess.nativeSessionId || sess.id}`,
-            `>> 请直接使用 view_file 或对应工具读取该文件还原上下文，无需在工程全仓模糊搜索！<<`
-          ].filter(Boolean).join('\n')
-        : [
-            `【待复盘历史会话信息】`,
-            `会话 ID：${sess.id}`,
-            sess.cli ? `执行 CLI：${sess.cli}` : '',
-            sess.nativeSessionId ? `原生会话 ID：${sess.nativeSessionId}` : ''
-          ].filter(Boolean).join('\n')
-
-      const dirNotice = projectMemDir
-        ? [
-            `【长期记忆专用存储库物理路径（注意：知识库保存在此处，不要写到代码工程根目录下）】`,
-            `- 长期记忆项目根目录：${projectMemDir}（WSL：${posixMemDir}）`,
-            `- 防错踩坑规则文件：${projectMemDir}/PITFALLS.md（WSL：${posixMemDir}/PITFALLS.md）`,
-            `- 任务归档 Markdown 存放目录：${projectMemDir}/tasks/（WSL：${posixMemDir}/tasks/）`,
-            `- 任务归档索引表文件：${projectMemDir}/tasks/INDEX.md（WSL：${posixMemDir}/tasks/INDEX.md）`
-          ].join('\n')
-        : ''
-
-      const curlBody = JSON.stringify({
-        workDir: selectedWorkDir.replace(/\\/g, '/'),
-        sessionId: sess.id,
-        status: 'summarized'
+      // 提示词在主进程按真实终端方言组装，渲染层不再猜 curl 写法
+      const prompt = await window.clichilds.memorySummarizePrompt({
+        workDir: selectedWorkDir,
+        sessions: [
+          {
+            sessionId: sess.workspaceSessionId || sess.id,
+            statusSessionId: sess.id,
+            nativeSessionId: sess.nativeSessionId,
+            cli: sess.cli,
+            title: sess.title,
+            startedAt: sess.startedAt,
+            transcriptFile: sess.transcriptFile
+          }
+        ],
+        extraRequirement: summaryExtraRequirement.trim() || undefined
       })
-      // 注意：末尾添加 < /dev/null 防止在 WSL/Bash 环境调用 Windows 二进制 curl.exe 时卡死等待 stdin
-      const curlCmd = `curl.exe -sS -X POST ${bridgeUrl}/memory/session-status -H "content-type:application/json" -d "${curlBody.replace(/"/g, '\\"')}" < /dev/null`
-
-      const prompt = [
-        `请对历史会话【${sess.title || sess.id}】进行全方位复盘与长期记忆知识沉淀。`,
-        transcriptNotice,
-        dirNotice,
-        extraReq,
-        `【核心总结准则与防错铁律】\n` +
-        `1. 重点提炼用户纠错与教训：必须通读历史会话记录，重点总结提炼任务中【用户明确提到的改动错误的点】、【用户反复强调/纠正的点】、以及多次试错排错暴露的根因与教训。\n` +
-        `2. 区分踩坑总结（项目级）与全局总结（全局级）：\n` +
-        `   - 若属于当前项目特有的业务逻辑、模块边界、配置或特有深坑，追加到本项目的 PITFALLS.md（或调用 POST /memory/pitfall，scope="project"）；\n` +
-        `   - 若属于跨项目通用的编码范式、平台差异（如 Windows/WSL、路径与引号转义、并发锁竞争、通用 IPC 规范等），提炼至全局通用规则（或调用 POST /memory/pitfall，scope="global"）。\n` +
-        `   - 单条规则不超过 100 字：只写【触发场景 + 必须遵守的规则】；现象、根因与排查过程写入 tasks/ 任务归档，不要塞进 PITFALLS。\n` +
-        `3. 严禁无病呻吟与强行总结：\n` +
-        `   - 若该会话任务是一次性顺利完成的常规改动、问答交流，且会话中用户未提出改错、未暴露出明确的踩坑教训，【绝不要在没有可总结内容时强行总结】！保持防错规则库高信噪比，严禁塞入无意义套话。\n` +
-        `   - 无实质踩坑内容时，直接跳过防错规则的追加更新，仅在 tasks/ 库中客观记录任务归档（若会话完全无技术价值亦可直接跳过）。`,
-        `执行步骤如下：`,
-        `1. 阅读上述历史会话记录，定位是否存在用户明确指出的改动错误、反复强调的约束或排错返工教训；`,
-        `2. 若有明确踩坑点，精炼为不可违反的操作规则写入项目或全局 PITFALLS.md（或通过 POST /memory/pitfall 写入）；若无实质踩坑内容，严禁强行总结，保持规则库不变；`,
-        `3. 用户画像只提交候选：若发现跨项目稳定的偏好（回复语言、技术栈、协作禁忌等），调用 POST /memory/candidate 提交 kind="user-profile" 的候选，禁止直接修改 USER.md；若同一类问题在多个会话反复出现且步骤固定，可提交 kind="skill" 候选，并在 name 字段给出小写字母/数字/连字符组成的命令名；`,
-        `4. 在长期记忆任务库（tasks/ 目录）中为本次任务创建客观简明的归档文档，并在 tasks/INDEX.md 中追加一行索引记录；`,
-        `5. 总结归档完成后，调用以下命令将该会话在注册表中自动标记为已总结（summarized）：`,
-        curlCmd
-      ].filter(Boolean).join('\n\n')
 
       await window.clichilds.sessionStart({
         workDir: selectedWorkDir,
@@ -513,13 +941,13 @@ export default function MemoryPage({ onNav }: Props): JSX.Element {
         initialPrompt: prompt,
         isMemorySummary: true
       })
-      toast('已启动总结会话，正在前往工作台查看…')
+      toastOk('已启动总结会话，正在前往工作台查看…')
       setSummarizingSession(null)
       setSummaryExtraRequirement('')
       void refreshGlobalPendingMemoryCount()
       onNav('run')
     } catch (err: unknown) {
-      toast(`启动总结会话失败: ${err instanceof Error ? err.message : String(err)}`)
+      toastFail(`启动总结会话失败: ${err instanceof Error ? err.message : String(err)}`)
     } finally {
       setSummarizingBusy(false)
     }
@@ -532,10 +960,8 @@ export default function MemoryPage({ onNav }: Props): JSX.Element {
     try {
       if (!memory.enabled) {
         await patchMemory({ enabled: true })
+        toast('长期记忆原为关闭，已自动开启；如需关闭请在记忆页调整')
       }
-
-      const bridge = await window.clichilds.bridgeInfo()
-      const bridgeUrl = bridge.baseUrl
 
       // 严格按创建时间升序排序（最早创建排在第一位）
       const sessionsToSummarize = [...overview.pendingSessions].sort(
@@ -550,7 +976,9 @@ export default function MemoryPage({ onNav }: Props): JSX.Element {
             try {
               const res = await window.clichilds.transcriptRead({
                 cli: sess.cli as CliId,
-                nativeSessionId: sess.nativeSessionId
+                nativeSessionId: sess.nativeSessionId,
+                shell: sess.shell,
+                wslDistro: sess.wslDistro
               })
               if (res.file) return { ...sess, transcriptFile: res.file }
             } catch {
@@ -561,73 +989,20 @@ export default function MemoryPage({ onNav }: Props): JSX.Element {
         })
       )
 
-      const toPosix = (p: string): string =>
-        p.replace(/\\/g, '/').replace(/^([a-zA-Z]):/, (_, d) => `/mnt/${(d as string).toLowerCase()}`)
-
-      const projectMemDir = overview?.currentProjectMemoryDir || ''
-      const posixMemDir = projectMemDir ? toPosix(projectMemDir) : ''
-
-      const dirNotice = projectMemDir
-        ? [
-            `【长期记忆专用存储库物理路径（注意：知识库保存在此处，不要写到代码工程根目录下）】`,
-            `- 长期记忆项目根目录：${projectMemDir}（WSL：${posixMemDir}）`,
-            `- 防错踩坑规则文件：${projectMemDir}/PITFALLS.md（WSL：${posixMemDir}/PITFALLS.md）`,
-            `- 任务归档 Markdown 存放目录：${projectMemDir}/tasks/（WSL：${posixMemDir}/tasks/）`,
-            `- 任务归档索引表文件：${projectMemDir}/tasks/INDEX.md（WSL：${posixMemDir}/tasks/INDEX.md）`
-          ].join('\n')
-        : ''
-
-      const extraReq = batchSummaryExtraRequirement.trim()
-        ? `\n用户特别指定的补充复盘要求：${batchSummaryExtraRequirement.trim()}\n`
-        : ''
-
-      // 组装每个会话的具体信息与专属完成标记命令
-      const sessionSections = sessionsWithTranscript.map((sess, idx) => {
-        const sessTranscript = sess.transcriptFile || ''
-        const posixTranscript = sessTranscript ? toPosix(sessTranscript) : ''
-        const transcriptText = sessTranscript
-          ? [
-              `- 对话记录物理路径（Windows）：${sessTranscript}`,
-              posixTranscript !== sessTranscript ? `- 对话记录物理路径（WSL/POSIX）：${posixTranscript}` : '',
-              `- 说明：请优先直接使用 view_file 或文件查看工具读取该文件还原历史上下文。`
-            ].filter(Boolean).join('\n')
-          : `- 说明：未获取到独立 transcript 文件，请根据会话 ID (${sess.id}) 与原生 ID (${sess.nativeSessionId || '无'}) 复盘。`
-
-        const curlBody = JSON.stringify({
-          workDir: selectedWorkDir.replace(/\\/g, '/'),
-          sessionId: sess.id,
-          status: 'summarized'
-        })
-        const curlCmd = `curl.exe -sS -X POST ${bridgeUrl}/memory/session-status -H "content-type:application/json" -d "${curlBody.replace(/"/g, '\\"')}" < /dev/null`
-
-        return [
-          `### 任务 ${idx + 1} / ${sessionsWithTranscript.length}：历史会话【${sess.title || sess.id}】`,
-          `- 会话 ID：${sess.id}`,
-          `- 原生会话 ID：${sess.nativeSessionId || '无'}（执行 CLI：${sess.cli || '主终端'}）`,
-          `- 会话创建时间：${new Date(sess.startedAt).toLocaleString()}`,
-          transcriptText,
-          `> 该会话复盘与归档完成后，必须立即执行的标记命令：`,
-          curlCmd
-        ].join('\n')
-      }).join('\n\n---\n\n')
-
-      const prompt = [
-        `请对当前项目的共 ${sessionsWithTranscript.length} 个历史会话进行【按创建时间升序排列】的长期记忆流式复盘与知识沉淀。`,
-        dirNotice,
-        extraReq,
-        `【核心复盘准则与防错铁律】\n` +
-        `1. 按时间先后顺序递进复盘：本次任务已将历史会话严格按照创建时间升序排列（最早创建的排在第一位）。先发生的任务先提炼，后续任务可以在前序已沉淀规则的基础上进行校验与深化，避免规则重复与矛盾。\n` +
-        `2. 重点提炼用户纠错与教训：通读历史会话记录，重点总结提炼【用户明确提到的改动错误的点】、【用户反复强调/纠正的点】、以及多次试错排错暴露的根因与教训。\n` +
-        `3. 区分踩坑总结（项目级）与全局总结（全局级）：\n` +
-        `   - 若属于当前项目特有的业务逻辑、模块边界、配置或特有深坑，追加到本项目的 PITFALLS.md（或调用 POST /memory/pitfall，scope="project"）；\n` +
-        `   - 若属于跨项目通用的编码范式、平台差异（如 Windows/WSL、路径与引号转义、并发锁竞争、通用 IPC 规范等），提炼至全局通用规则（或调用 POST /memory/pitfall，scope="global"）。\n` +
-        `   - 单条规则不超过 100 字：只写【触发场景 + 必须遵守的规则】；现象、根因与排查过程写入 tasks/ 任务归档，不要塞进 PITFALLS。\n` +
-        `4. 用户画像只提交候选：若发现跨项目稳定的偏好（回复语言、技术栈、协作禁忌等），调用 POST /memory/candidate 提交 kind="user-profile" 的候选，禁止直接修改 USER.md；若同一类问题在多个会话反复出现且步骤固定，可提交 kind="skill" 候选，并在 name 字段给出小写字母/数字/连字符组成的命令名；\n` +
-        `5. 严禁无病呻吟与强行总结：\n` +
-        `   - 若某个会话任务是一次性顺利完成的常规改动、问答交流，且会话中用户未提出改错、未暴露出明确踩坑教训，【绝不要在没有可总结内容时强行总结】！保持防错规则库高信噪比，严禁塞入无意义套话。直接跳过 PITFALLS 的追加，仅在 tasks/ 库中记录客观的任务归档；完全无技术价值的闲聊会话亦可跳过归档直接标记完成。\n` +
-        `6. 【关键执行步骤】：必须按序执行，每复盘归档完成一个会话，必须【立即执行该会话专属的 curl 标记命令】将其置为已总结（summarized），然后再进入下一个会话，直至全部完成！`,
-        `【待复盘历史会话清单（升序）】\n\n` + sessionSections
-      ].filter(Boolean).join('\n\n')
+      // 提示词在主进程按真实终端方言组装，并逐个会话附上专属的完成标记与评价命令
+      const prompt = await window.clichilds.memorySummarizePrompt({
+        workDir: selectedWorkDir,
+        sessions: sessionsWithTranscript.map((sess) => ({
+          sessionId: sess.workspaceSessionId || sess.id,
+          statusSessionId: sess.id,
+          nativeSessionId: sess.nativeSessionId,
+          cli: sess.cli,
+          title: sess.title,
+          startedAt: sess.startedAt,
+          transcriptFile: sess.transcriptFile
+        })),
+        extraRequirement: batchSummaryExtraRequirement.trim() || undefined
+      })
 
       await window.clichilds.sessionStart({
         workDir: selectedWorkDir,
@@ -635,84 +1010,15 @@ export default function MemoryPage({ onNav }: Props): JSX.Element {
         initialPrompt: prompt,
         isMemorySummary: true
       })
-      toast(`已启动一键批量总结（共 ${sessionsWithTranscript.length} 个会话），正在前往工作台查看…`)
+      toastOk(`已启动一键批量总结（共 ${sessionsWithTranscript.length} 个会话），正在前往工作台查看…`)
       setBatchSummarizingModalOpen(false)
       setBatchSummaryExtraRequirement('')
       void refreshGlobalPendingMemoryCount()
       onNav('run')
     } catch (err: unknown) {
-      toast(`启动一键批量总结失败: ${err instanceof Error ? err.message : String(err)}`)
+      toastFail(`启动一键批量总结失败: ${err instanceof Error ? err.message : String(err)}`)
     } finally {
       setBatchSummarizingBusy(false)
-    }
-  }
-
-  // 保存 PITFALLS 内容：带上打开页面时的版本号，AI 期间写过规则时提示冲突而不是静默覆盖
-  const handleSavePitfalls = async (scope: 'global' | 'project'): Promise<void> => {
-    const baseVersion = scope === 'global'
-      ? overview?.globalPitfallsVersion
-      : overview?.projectPitfallsVersion
-    if (!baseVersion) {
-      toast('规则版本尚未加载完成，请先刷新再保存')
-      return
-    }
-    try {
-      const content = scope === 'global' ? editingGlobalPitfalls : editingProjectPitfalls
-      const result = await window.clichilds.memorySavePitfalls({
-        workDir: selectedWorkDir,
-        scope,
-        content,
-        baseVersion
-      })
-      if (!result.ok) {
-        if (result.code === 'NO_WORKDIR') {
-          toast('未选择工作目录，规则没有写入')
-          return
-        }
-        setConflict({ scope, latestContent: result.latestContent, latestVersion: result.latestVersion })
-        toast('规则文件已被 AI 更新，请先选择保留哪一份')
-        return
-      }
-      toast(`✓ ${scope === 'global' ? '全局' : '项目'}防错规则已保存`)
-      // 先同步清掉镜像，再触发刷新：否则 loadOverview 会以为仍处于编辑态，
-      // 把刚保存的新版本号又钉回旧值，下一次保存必然误报冲突。
-      editingTabRef.current = null
-      setEditingTab(null)
-      setConflict(null)
-      void loadOverview(selectedWorkDir)
-    } catch (err: unknown) {
-      toast(`保存规则失败: ${err instanceof Error ? err.message : String(err)}`)
-    }
-  }
-
-  /** 保存用户画像（只由人确认写入，AI 只能提交候选） */
-  const handleSaveUserProfile = async (): Promise<void> => {
-    const baseVersion = overview?.userProfileVersion
-    if (!baseVersion) {
-      toast('画像版本尚未加载完成，请先刷新再保存')
-      return
-    }
-    try {
-      const result = await window.clichilds.memorySaveUserProfile({
-        content: editingUserProfile,
-        baseVersion
-      })
-      if (!result.ok) {
-        if (result.code === 'NO_WORKDIR') {
-          toast('缺少工作目录，画像没有写入')
-          return
-        }
-        setConflict({ scope: 'user', latestContent: result.latestContent, latestVersion: result.latestVersion })
-        toast('画像已被其它操作更新，请先选择保留哪一份')
-        return
-      }
-      toast('✓ 用户画像已保存')
-      editingTabRef.current = null
-      setEditingTab(null)
-      setConflict(null)
-      void loadOverview(selectedWorkDir)
-    } catch (err: unknown) {
-      toast(`保存画像失败: ${err instanceof Error ? err.message : String(err)}`)
     }
   }
 
@@ -721,16 +1027,17 @@ export default function MemoryPage({ onNav }: Props): JSX.Element {
     try {
       const result = await window.clichilds.memoryResolveCandidate({ workDir: selectedWorkDir, id, action })
       if (!result.ok) {
-        toast(result.message || '处理候选失败')
+        toastFail(result.message || '处理候选失败')
         return
       }
       setOverview((prev) =>
         prev ? { ...prev, candidates: prev.candidates.filter((item) => item.id !== id) } : prev
       )
-      toast(action === 'accept' ? '✓ 已采纳' : '已忽略')
+      toastOk(action === 'accept' ? '✓ 已采纳' : '已忽略')
       void loadOverview(selectedWorkDir, { skipSessions: true })
+      void refreshPendingCandidateCount(selectedWorkDir)
     } catch (err: unknown) {
-      toast(`处理候选失败: ${err instanceof Error ? err.message : String(err)}`)
+      toastFail(`处理候选失败: ${err instanceof Error ? err.message : String(err)}`)
     }
   }
 
@@ -759,7 +1066,7 @@ export default function MemoryPage({ onNav }: Props): JSX.Element {
       setSearchHits(result.results)
       void loadIndexStatus()
     } catch (err: unknown) {
-      toast(`检索失败: ${err instanceof Error ? err.message : String(err)}`)
+      toastFail(`检索失败: ${err instanceof Error ? err.message : String(err)}`)
     } finally {
       setSearchBusy(false)
     }
@@ -772,103 +1079,113 @@ export default function MemoryPage({ onNav }: Props): JSX.Element {
       setSearchBusy(true)
       const result = await window.clichilds.memoryRebuildIndex(selectedWorkDir)
       if (!result.ok) {
-        toast('重建索引失败，检索会自动退回扫描')
+        toastFail('重建索引失败，检索会自动退回扫描')
         return
       }
-      toast(`✓ 索引已重建（${result.docs} 条）`)
+      toastOk(`✓ 索引已重建（${result.docs} 条）`)
       await loadIndexStatus()
     } catch (err: unknown) {
-      toast(`重建索引失败: ${err instanceof Error ? err.message : String(err)}`)
+      toastFail(`重建索引失败: ${err instanceof Error ? err.message : String(err)}`)
     } finally {
       setSearchBusy(false)
     }
   }
 
-  /** 冲突处理：载入磁盘最新内容（放弃本地草稿），同时把版本号刷新到最新 */
-  const handleConflictReload = (): void => {
-    if (!conflict) return
-    if (conflict.scope === 'global') {
-      setEditingGlobalPitfalls(conflict.latestContent)
-      setOverview((prev) => prev ? { ...prev, globalPitfallsVersion: conflict.latestVersion } : prev)
-    } else if (conflict.scope === 'user') {
-      setEditingUserProfile(conflict.latestContent)
-      setOverview((prev) => prev ? { ...prev, userProfileVersion: conflict.latestVersion } : prev)
-    } else {
-      setEditingProjectPitfalls(conflict.latestContent)
-      setOverview((prev) => prev ? { ...prev, projectPitfallsVersion: conflict.latestVersion } : prev)
-    }
-    setConflict(null)
-    toast('已载入最新内容，本地草稿已放弃')
+  /** 打开条目编辑器；旧 Markdown 兜底产生的 legacy id 不入库，编辑时按新增处理 */
+  const handleOpenEntryEditor = (scope: MemoryScope, kind: MemoryEntryKind, entry?: MemoryEntry): void => {
+    setEntryEditor({
+      scope: kind === 'user' ? 'global' : scope,
+      kind,
+      id: entry && !entry.id.startsWith('legacy-') ? entry.id : undefined,
+      category:
+        entry?.category ||
+        (kind === 'user' ? USER_CATEGORY_SUGGESTIONS[2] : PITFALL_CATEGORY_SUGGESTIONS[5]),
+      content: entry?.content || ''
+    })
   }
 
-  /** 冲突处理：用本地草稿覆盖最新版本（用户明确确认后才写） */
-  const handleConflictOverwrite = async (): Promise<void> => {
-    if (!conflict) return
+  /** 保存条目：带 id 编辑，不带 id 新增；写入后刷新列表与占用统计 */
+  const handleSaveEntry = async (): Promise<void> => {
+    if (!entryEditor || !entryEditor.content.trim()) return
+    setEntryBusy(true)
     try {
-      const content =
-        conflict.scope === 'user'
-          ? editingUserProfile
-          : conflict.scope === 'global'
-            ? editingGlobalPitfalls
-            : editingProjectPitfalls
-      const result =
-        conflict.scope === 'user'
-          ? await window.clichilds.memorySaveUserProfile({ content, baseVersion: conflict.latestVersion })
-          : await window.clichilds.memorySavePitfalls({
-              workDir: selectedWorkDir,
-              scope: conflict.scope,
-              content,
-              baseVersion: conflict.latestVersion
-            })
-      if (!result.ok) {
-        if (result.code === 'NO_WORKDIR') {
-          toast('未选择工作目录，规则没有写入')
-          return
-        }
-        toast('文件又被更新了，请重新选择')
-        setConflict({ scope: conflict.scope, latestContent: result.latestContent, latestVersion: result.latestVersion })
-        return
-      }
-      toast('✓ 已用本地草稿覆盖最新内容')
-      setConflict(null)
-      editingTabRef.current = null
-      setEditingTab(null)
-      void loadOverview(selectedWorkDir)
-    } catch (err: unknown) {
-      toast(`覆盖保存失败: ${err instanceof Error ? err.message : String(err)}`)
-    }
-  }
-
-  // 快捷添加一条规则：交给主进程读改写。
-  // 前端拼全文再覆盖会把页面打开后 AI 新写的规则冲掉，冲突拦截又会让「加一条」频繁失败。
-  const handleAddRule = async (): Promise<void> => {
-    if (!newRule.trim()) {
-      toast('请输入具体的防错规则内容')
-      return
-    }
-    if (editingTab !== null) {
-      toast('请先保存或取消当前编辑，再快捷新增规则')
-      return
-    }
-    try {
-      setAddingRule(true)
-      const result = await window.clichilds.memoryAddPitfallRule({
+      const result = await window.clichilds.memoryEntryUpsert({
         workDir: selectedWorkDir,
-        scope: 'project',
-        category: newCategory,
-        rule: newRule.trim()
+        entry: {
+          id: entryEditor.id,
+          scope: entryEditor.scope,
+          kind: entryEditor.kind,
+          category: entryEditor.category.trim(),
+          content: entryEditor.content.trim()
+        }
       })
       if (!result.ok) {
-        toast(result.code === 'NO_WORKDIR' ? '未选择工作目录，规则没有写入' : '规则内容不完整，规则没有写入')
+        toastFail(result.message || '条目没有写入')
         return
       }
-      setNewRule('')
-      toast(result.warning ? `✓ 已保存；${result.warning}` : '✓ 新增防错规则已保存')
-      void loadOverview(selectedWorkDir)
+      toastOk(entryEditor.id ? '✓ 条目已更新' : '✓ 条目已新增')
+      setEntryEditor(null)
+      void loadOverview(selectedWorkDir, { skipSessions: true })
     } catch (err: unknown) {
-      toast(`添加规则失败: ${err instanceof Error ? err.message : String(err)}`)
+      toastFail(`保存条目失败: ${err instanceof Error ? err.message : String(err)}`)
     } finally {
-      setAddingRule(false)
+      setEntryBusy(false)
+    }
+  }
+
+  /** 删除条目：列表内已做二次确认，这里直接调用主进程 */
+  const handleDeleteEntry = async (entry: MemoryEntry): Promise<void> => {
+    try {
+      const result = await window.clichilds.memoryEntryDelete({ workDir: selectedWorkDir, id: entry.id })
+      if (!result.ok) {
+        toastFail(result.message || '删除失败')
+        return
+      }
+      toastOk('✓ 条目已删除')
+      void loadOverview(selectedWorkDir, { skipSessions: true })
+    } catch (err: unknown) {
+      toastFail(`删除条目失败: ${err instanceof Error ? err.message : String(err)}`)
+    }
+  }
+
+  /** 打开 CLI 精简弹窗：默认跟随当前 tab 的目标范围 */
+  const handleOpenOptimize = (scope: MemoryScope, kind: 'pitfall'): void => {
+    setOptimizeTarget({ target: 'entries', scope, kind })
+    setOptimizeAck(false)
+    setOptimizeOpen(true)
+  }
+
+  const handleOpenOptimizeTasks = (): void => {
+    setOptimizeTarget({ target: 'tasks' })
+    setOptimizeAck(false)
+    setOptimizeOpen(true)
+  }
+
+  /**
+   * 启动 CLI 精简：提示词由主进程按当前终端方言生成（curl 命令、临时文件路径），
+   * 这里只传精简目标，避免渲染层再手拼 PowerShell 不认的命令。
+   */
+  const handleStartOptimize = async (): Promise<void> => {
+    if (!optimizeProfileId || !selectedWorkDir || !cfg) return
+    setOptimizeBusy(true)
+    try {
+      if (!memory.enabled) {
+        await patchMemory({ enabled: true })
+        toast('长期记忆原为关闭，已自动开启；如需关闭请在记忆页调整')
+      }
+      await window.clichilds.sessionStart({
+        workDir: selectedWorkDir,
+        profileId: optimizeProfileId,
+        memoryOptimize: optimizeTarget,
+        isMemorySummary: true
+      })
+      toastOk(`已启动 CLI 精简（${optimizeTargetLabel}），正在前往工作台查看…`)
+      setOptimizeOpen(false)
+      onNav('run')
+    } catch (err: unknown) {
+      toastFail(`启动 CLI 精简失败: ${err instanceof Error ? err.message : String(err)}`)
+    } finally {
+      setOptimizeBusy(false)
     }
   }
 
@@ -1034,32 +1351,21 @@ export default function MemoryPage({ onNav }: Props): JSX.Element {
           <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', marginBottom: 12 }}>
             <div style={{ display: 'flex', alignItems: 'center', gap: 8 }}>
               <span style={{ fontSize: 13, fontWeight: 600, color: 'var(--text)' }}>当前工作目录：</span>
-              <select
+              <SelectCombo
                 value={selectedWorkDir}
-                onChange={(e) => {
-                  // 切目录先把编辑态收干净：否则 A 项目的草稿会带着 A 的版本号去覆盖 B 项目的文件
-                  editingTabRef.current = null
-                  setEditingTab(null)
-                  setConflict(null)
-                  setSelectedWorkDir(e.target.value)
+                onChange={(val) => {
+                  // 换目录时关闭编辑器：避免把 A 项目的条目写到 B 项目
+                  setEntryEditor(null)
+                  setSelectedWorkDir(val)
                   // 不切换会话时，手动选择也要被记住
-                  rememberMemoryWorkDir(e.target.value)
+                  rememberMemoryWorkDir(val)
                 }}
-                style={{
-                  background: 'var(--bg-input)',
-                  color: 'var(--text)',
-                  border: '1px solid var(--border)',
-                  borderRadius: 6,
-                  padding: '4px 8px',
-                  fontSize: 13,
-                  outline: 'none',
-                  cursor: 'pointer'
-                }}
-              >
-                {sortWorkDirs(cfg?.workDirs || []).map((dir) => (
-                  <option key={dir} value={dir}>{dir}</option>
-                ))}
-              </select>
+                style={{ minWidth: 260 }}
+                options={sortWorkDirs(cfg?.workDirs || []).map((dir) => ({
+                  value: dir,
+                  label: dir
+                }))}
+              />
             </div>
             {overview?.currentProjectMemoryDir && (
               <button
@@ -1556,66 +1862,130 @@ export default function MemoryPage({ onNav }: Props): JSX.Element {
           </div>
         </Section>
 
-        {/* 3. 记忆规则与任务索引查看/编辑 */}
-        <Section title="防错规则与任务归档">
+        {/* 3. AI 自主评价：会话结束时列出本轮真正用到的踩坑条目 */}
+        <Section title="AI 自主评价">
+          <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', padding: '10px 2px 10px 0', gap: 16 }}>
+            <div>
+              <div style={{ fontWeight: 600, fontSize: 14 }}>开启 AI 自主评价</div>
+              <div style={{ fontSize: 12, color: 'var(--text-dim)', marginTop: 4, lineHeight: 1.6 }}>
+                开启后主 CLI 启动时追加评价协议：任务交付前列出本轮实际参考或遵守过的踩坑条目，
+                通过 Bridge 记录使用次数。使用次数用于「防错规则与任务归档」的 CLI 精简排序，不影响任务本身。
+              </div>
+            </div>
+            <MemorySwitch
+              checked={feedbackConfig.enabled}
+              disabled={!memory.enabled}
+              onChange={(next) => patchFeedback({ enabled: next })}
+            />
+          </div>
+          {!memory.enabled && (
+            <div style={{ fontSize: 12, color: 'var(--text-dim)', marginBottom: 10 }}>
+              长期记忆总开关已关闭，自主评价不会注入到 CLI；开启记忆后此开关才生效。
+            </div>
+          )}
+        </Section>
+
+        {/* 4. 记忆规则与任务索引查看/编辑 */}
+        <Section
+          title="防错规则与任务归档"
+          action={
+            (activeTab === 'project' || activeTab === 'global' || activeTab === 'user' || activeTab === 'tasks') && (
+              <div style={{ display: 'flex', alignItems: 'center', gap: 6 }}>
+                {activeTab !== 'user' && (
+                  <button
+                    type="button"
+                    className="secondary"
+                    onClick={() => (activeTab === 'tasks' ? handleOpenOptimizeTasks() : handleOpenOptimize(activeScope, 'pitfall'))}
+                    disabled={activeTab === 'tasks' ? (overview?.taskCount ?? 0) === 0 : activeEntries.length === 0}
+                    style={{ fontSize: 12, padding: '3px 10px', display: 'flex', alignItems: 'center', gap: 5 }}
+                    title={
+                      activeTab === 'tasks'
+                        ? '选择 CLI 合并压缩任务归档并重建索引'
+                        : `选择 CLI 按使用次数精简「${activeLabel}」`
+                    }
+                  >
+                    {iconSvg(
+                      <>
+                        <path d="M12 3v3M12 18v3M3 12h3M18 12h3M5.6 5.6l2.1 2.1M16.3 16.3l2.1 2.1M18.4 5.6l-2.1 2.1M7.7 16.3l-2.1 2.1" />
+                        <circle cx="12" cy="12" r="3" />
+                      </>
+                    )}
+                    CLI 精简
+                  </button>
+                )}
+              </div>
+            )
+          }
+        >
           {/* Tab 切换 */}
           <div style={{ display: 'flex', gap: 6, borderBottom: '1px solid var(--border)', paddingBottom: 8, marginBottom: 12 }}>
             <button
               type="button"
               className={activeTab === 'project' ? 'primary' : 'secondary'}
-              onClick={() => {
-                setActiveTab('project')
-                setEditingTab(null)
-              }}
+              onClick={() => setActiveTab('project')}
               style={{ fontSize: 12, padding: '4px 12px' }}
             >
-              项目防错规则 (PITFALLS.md)
+              项目防错规则
             </button>
             <button
               type="button"
               className={activeTab === 'global' ? 'primary' : 'secondary'}
-              onClick={() => {
-                setActiveTab('global')
-                setEditingTab(null)
-              }}
+              onClick={() => setActiveTab('global')}
               style={{ fontSize: 12, padding: '4px 12px' }}
             >
-              全局通用规则 (Global)
+              全局通用规则
             </button>
             <button
               type="button"
               className={activeTab === 'user' ? 'primary' : 'secondary'}
-              onClick={() => {
-                setActiveTab('user')
-                setEditingTab(null)
-              }}
+              onClick={() => setActiveTab('user')}
               style={{ fontSize: 12, padding: '4px 12px' }}
             >
-              用户画像 (USER.md)
+              用户画像
             </button>
             <button
               type="button"
               className={activeTab === 'candidates' ? 'primary' : 'secondary'}
-              onClick={() => {
-                setActiveTab('candidates')
-                setEditingTab(null)
-              }}
-              style={{ fontSize: 12, padding: '4px 12px' }}
+              onClick={() => setActiveTab('candidates')}
+              style={{ fontSize: 12, padding: '4px 12px', position: 'relative' }}
             >
               待确认候选
               {pendingCandidateCount > 0 ? ` (${pendingCandidateCount})` : ''}
+              {pendingCandidateCount > 0 && <span className="memory-tab-dot" aria-hidden="true" />}
             </button>
             <button
               type="button"
               className={activeTab === 'tasks' ? 'primary' : 'secondary'}
-              onClick={() => {
-                setActiveTab('tasks')
-                setEditingTab(null)
-              }}
+              onClick={() => setActiveTab('tasks')}
               style={{ fontSize: 12, padding: '4px 12px' }}
             >
-              任务归档索引 (INDEX.md)
+              任务归档索引
             </button>
+          </div>
+
+          {/* 时间筛选：作用于本栏全部 5 个 tab，默认「全部」不设条件 */}
+          <div style={{ display: 'flex', alignItems: 'center', gap: 6, flexWrap: 'wrap', marginBottom: 12 }}>
+            <span style={{ fontSize: 12, color: 'var(--text-dim)' }}>时间筛选</span>
+            {TIME_FILTER_OPTIONS.map((option) => (
+              <button
+                key={option.value}
+                type="button"
+                className={timeFilter === option.value ? 'primary' : 'secondary'}
+                onClick={() => setTimeFilter(option.value)}
+                style={{ fontSize: 12, padding: '4px 12px' }}
+              >
+                {option.label}
+              </button>
+            ))}
+            {dayRange && (
+              <span style={{ fontSize: 11, color: 'var(--text-dim)', marginLeft: 4 }}>
+                {activeTab === 'tasks'
+                  ? `任务归档 ${taskIndexView.kept}/${taskIndexView.total} 行`
+                  : activeTab === 'candidates'
+                    ? `候选 ${visibleCandidates.length} 条`
+                    : `显示 ${visibleEntries.length}/${activeEntries.length} 条`}
+              </span>
+            )}
           </div>
 
           {/* 常驻记忆占用：只做提示，不影响任何写入 */}
@@ -1637,342 +2007,71 @@ export default function MemoryPage({ onNav }: Props): JSX.Element {
             </div>
           )}
 
-          {/* 保存冲突：AI 在页面停留期间改过同一份规则 */}
-          {conflict && (
+          {/* 库不可用时页面退回只读镜像：必须显式提示，避免用户以为条目只是「变少了」 */}
+          {overview && !overview.storeReady && (
             <div
               style={{
-                background: 'var(--err-soft)',
+                display: 'flex',
+                flexDirection: 'column',
+                gap: 4,
+                marginBottom: 10,
+                padding: '8px 10px',
                 border: '1px solid var(--err)',
                 borderRadius: 6,
-                padding: '10px 12px',
-                marginBottom: 12,
-                fontSize: 12,
+                fontSize: 11,
+                lineHeight: 1.6,
                 color: 'var(--text)',
-                display: 'flex',
-                alignItems: 'center',
-                justifyContent: 'space-between',
-                gap: 12
+                background: 'var(--bg)'
               }}
             >
-              <span>{conflict.scope === 'global' ? '全局' : '项目'}规则在你编辑期间被 AI 更新过。你的修改还保留在编辑框里，请选择如何处理。</span>
-              <span style={{ display: 'flex', gap: 8, flexShrink: 0 }}>
-                <button type="button" className="secondary" style={{ fontSize: 12, padding: '3px 10px' }} onClick={handleConflictReload}>
-                  载入最新（放弃草稿）
-                </button>
-                <button type="button" className="primary" style={{ fontSize: 12, padding: '3px 10px' }} onClick={() => void handleConflictOverwrite()}>
-                  用草稿覆盖
-                </button>
+              <span style={{ fontWeight: 600 }}>长期记忆库不可用（SQLite 未就绪）</span>
+              <span style={{ color: 'var(--text-dim)' }}>
+                当前展示的是旧 Markdown 镜像的只读副本；新增、编辑、删除与精简都会被拒绝。请重启应用，或检查记忆库文件权限与原生模块是否完整。
               </span>
             </div>
           )}
 
-          {/* 项目规则快速添加单条条目 */}
-          {activeTab === 'project' && (
-            <div
-              style={{
-                background: 'var(--bg)',
-                border: '1px solid var(--border)',
-                borderRadius: 6,
-                padding: '12px',
-                marginBottom: 12
-              }}
-            >
-              <div style={{ fontSize: 12, fontWeight: 600, marginBottom: 8, display: 'flex', alignItems: 'center', gap: 6, color: 'var(--text)' }}>
-                {iconSvg(<path d="M12 5v14M5 12h14" />)}
-                快捷新增规则
-              </div>
-              <div style={{ display: 'flex', gap: 8, alignItems: 'center' }}>
-                <select
-                  value={newCategory}
-                  onChange={(e) => setNewCategory(e.target.value)}
-                  style={{
-                    background: 'var(--bg-input)',
-                    color: 'var(--text)',
-                    border: '1px solid var(--border)',
-                    borderRadius: 6,
-                    padding: '4px 8px',
-                    fontSize: 12,
-                    flexShrink: 0
-                  }}
-                >
-                  <option value="环境与构建">环境与构建</option>
-                  <option value="架构与依赖">架构与依赖</option>
-                  <option value="数据库与存储">数据库与存储</option>
-                  <option value="跨平台与IPC">跨平台与IPC</option>
-                  <option value="业务逻辑规则">业务逻辑规则</option>
-                  <option value="其他经验">其他经验</option>
-                </select>
-                <input
-                  type="text"
-                  placeholder="格式：[场景或模块] 报错原因 -> **必须遵守的操作规则**"
-                  value={newRule}
-                  onChange={(e) => setNewRule(e.target.value)}
-                  style={{
-                    flex: 1,
-                    background: 'var(--bg-input)',
-                    color: 'var(--text)',
-                    border: '1px solid var(--border)',
-                    borderRadius: 6,
-                    padding: '4px 8px',
-                    fontSize: 12
-                  }}
-                  onKeyDown={(e) => {
-                    if (e.key === 'Enter') void handleAddRule()
-                  }}
-                />
+          {/* 规则列表：SQLite 条目按分组展示，新增、编辑、删除都走条目接口 */}
+          {(activeTab === 'project' || activeTab === 'global' || activeTab === 'user') && (
+            <div>
+              <div
+                style={{
+                  display: 'flex',
+                  justifyContent: 'space-between',
+                  alignItems: 'center',
+                  gap: 8,
+                  marginBottom: 8,
+                  flexWrap: 'wrap'
+                }}
+              >
+                <div style={{ fontSize: 11, color: 'var(--text-dim)', lineHeight: 1.6 }}>
+                  {activeTab === 'user'
+                    ? '只记录跨项目稳定的偏好（语言、技术栈、协作禁忌）。AI 只能提交候选，不能直接改这里。'
+                    : `共 ${activeEntries.length} 条${dayRange ? `，筛选后 ${visibleEntries.length} 条` : ''}；使用次数由 AI 自主评价与会话总结共同累计，用于 CLI 精简排序。`}
+                </div>
                 <button
                   type="button"
                   className="primary"
-                  onClick={handleAddRule}
-                  disabled={addingRule || !newRule.trim()}
-                  style={{ fontSize: 12, padding: '4px 10px', flexShrink: 0 }}
+                  onClick={() => handleOpenEntryEditor(activeScope, activeKind)}
+                  style={{ fontSize: 12, padding: '3px 10px', flexShrink: 0 }}
                 >
-                  {addingRule ? '添加中…' : '添加'}
+                  + 新增条目
                 </button>
               </div>
-              {newRule.trim().length > (overview?.usage.ruleSoftMax ?? 100) && (
-                <div style={{ fontSize: 11, color: 'var(--warn)', marginTop: 6 }}>
-                  当前 {newRule.trim().length} 字，建议单条不超过 {overview?.usage.ruleSoftMax ?? 100} 字（不拦截保存）
-                </div>
-              )}
-            </div>
-          )}
-
-          {/* 项目防错规则区 */}
-          {activeTab === 'project' && (
-            <div>
-              {editingTab !== 'project' ? (
-                <div>
-                  <div style={{ display: 'flex', justifyContent: 'flex-end', marginBottom: 6 }}>
-                    <button
-                      type="button"
-                      className="secondary"
-                      onClick={() => setEditingTab('project')}
-                      style={{ fontSize: 12, padding: '3px 10px', display: 'flex', alignItems: 'center', gap: 4 }}
-                      title="切换为文本编辑"
-                    >
-                      {iconSvg(
-                        <path d="M11 4H4a2 2 0 0 0-2 2v14a2 2 0 0 0 2 2h14a2 2 0 0 0 2-2v-7M18.5 2.5a2.121 2.121 0 0 1 3 3L12 15l-4 1 1-4 9.5-9.5z" />
-                      )}
-                      编辑
-                    </button>
-                  </div>
-                  <div className="memory-md-preview">
-                    {editingProjectPitfalls?.trim() ? (
-                      <ReactMarkdown remarkPlugins={[remarkGfm]}>
-                        {editingProjectPitfalls}
-                      </ReactMarkdown>
-                    ) : (
-                      <div style={{ color: 'var(--text-dim)', textAlign: 'center', padding: '32px 0' }}>
-                        暂无项目防错规则，可使用上方快速新增，或点击右上角「编辑」录入
-                      </div>
-                    )}
-                  </div>
-                </div>
-              ) : (
-                <div>
-                  <div style={{ display: 'flex', justifyContent: 'flex-end', gap: 8, alignItems: 'center', marginBottom: 6 }}>
-                    <button
-                      type="button"
-                      className="secondary"
-                      onClick={() => {
-                        setEditingProjectPitfalls(overview?.projectPitfalls || '')
-                        setEditingTab(null)
-                      }}
-                      style={{ fontSize: 12, padding: '2px 10px' }}
-                    >
-                      取消
-                    </button>
-                    <button
-                      type="button"
-                      className="primary"
-                      onClick={() => handleSavePitfalls('project')}
-                      style={{ fontSize: 12, padding: '2px 10px', display: 'flex', alignItems: 'center', gap: 4 }}
-                    >
-                      {iconSvg(<path d="M19 21H5a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h11l5 5v11a2 2 0 0 1-2 2z" />)}
-                      保存修改
-                    </button>
-                  </div>
-                  <textarea
-                    value={editingProjectPitfalls}
-                    onChange={(e) => setEditingProjectPitfalls(e.target.value)}
-                    rows={14}
-                    style={{
-                      width: '100%',
-                      boxSizing: 'border-box',
-                      fontFamily: 'var(--font-mono, monospace)',
-                      fontSize: 12,
-                      lineHeight: 1.6,
-                      padding: '8px 12px',
-                      background: 'var(--bg-input)',
-                      color: 'var(--text)',
-                      border: '1px solid var(--border)',
-                      borderRadius: 6,
-                      resize: 'vertical'
-                    }}
-                  />
-                </div>
-              )}
-            </div>
-          )}
-
-          {/* 全局防错规则区 */}
-          {activeTab === 'global' && (
-            <div>
-              {editingTab !== 'global' ? (
-                <div>
-                  <div style={{ display: 'flex', justifyContent: 'flex-end', marginBottom: 6 }}>
-                    <button
-                      type="button"
-                      className="secondary"
-                      onClick={() => setEditingTab('global')}
-                      style={{ fontSize: 12, padding: '3px 10px', display: 'flex', alignItems: 'center', gap: 4 }}
-                      title="切换为文本编辑"
-                    >
-                      {iconSvg(
-                        <path d="M11 4H4a2 2 0 0 0-2 2v14a2 2 0 0 0 2 2h14a2 2 0 0 0 2-2v-7M18.5 2.5a2.121 2.121 0 0 1 3 3L12 15l-4 1 1-4 9.5-9.5z" />
-                      )}
-                      编辑
-                    </button>
-                  </div>
-                  <div className="memory-md-preview">
-                    {editingGlobalPitfalls?.trim() ? (
-                      <ReactMarkdown remarkPlugins={[remarkGfm]}>
-                        {editingGlobalPitfalls}
-                      </ReactMarkdown>
-                    ) : (
-                      <div style={{ color: 'var(--text-dim)', textAlign: 'center', padding: '32px 0' }}>
-                        暂无全局通用规则，点击右上角「编辑」录入
-                      </div>
-                    )}
-                  </div>
-                </div>
-              ) : (
-                <div>
-                  <div style={{ display: 'flex', justifyContent: 'flex-end', gap: 8, alignItems: 'center', marginBottom: 6 }}>
-                    <button
-                      type="button"
-                      className="secondary"
-                      onClick={() => {
-                        setEditingGlobalPitfalls(overview?.globalPitfalls || '')
-                        setEditingTab(null)
-                      }}
-                      style={{ fontSize: 12, padding: '2px 10px' }}
-                    >
-                      取消
-                    </button>
-                    <button
-                      type="button"
-                      className="primary"
-                      onClick={() => handleSavePitfalls('global')}
-                      style={{ fontSize: 12, padding: '2px 10px', display: 'flex', alignItems: 'center', gap: 4 }}
-                    >
-                      {iconSvg(<path d="M19 21H5a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h11l5 5v11a2 2 0 0 1-2 2z" />)}
-                      保存全局修改
-                    </button>
-                  </div>
-                  <textarea
-                    value={editingGlobalPitfalls}
-                    onChange={(e) => setEditingGlobalPitfalls(e.target.value)}
-                    rows={14}
-                    style={{
-                      width: '100%',
-                      boxSizing: 'border-box',
-                      fontFamily: 'var(--font-mono, monospace)',
-                      fontSize: 12,
-                      lineHeight: 1.6,
-                      padding: '8px 12px',
-                      background: 'var(--bg-input)',
-                      color: 'var(--text)',
-                      border: '1px solid var(--border)',
-                      borderRadius: 6,
-                      resize: 'vertical'
-                    }}
-                  />
-                </div>
-              )}
-            </div>
-          )}
-
-          {/* 用户画像 */}
-          {activeTab === 'user' && (
-            <div>
-              <div style={{ display: 'flex', justifyContent: 'flex-end', gap: 8, alignItems: 'center', marginBottom: 6 }}>
-                {editingTab !== 'user' ? (
-                  <button
-                    type="button"
-                    className="secondary"
-                    onClick={() => setEditingTab('user')}
-                    style={{ fontSize: 12, padding: '3px 10px', display: 'flex', alignItems: 'center', gap: 4 }}
-                    title="切换为文本编辑"
-                  >
-                    {iconSvg(<path d="M11 4H4a2 2 0 0 0-2 2v14a2 2 0 0 0 2 2h14a2 2 0 0 0 2-2v-7M18.5 2.5a2.121 2.121 0 0 1 3 3L12 15l-4 1 1-4 9.5-9.5z" />)}
-                    编辑
-                  </button>
-                ) : (
-                  <>
-                    <button
-                      type="button"
-                      className="secondary"
-                      onClick={() => {
-                        setEditingUserProfile(overview?.userProfile || '')
-                        setEditingTab(null)
-                      }}
-                      style={{ fontSize: 12, padding: '3px 10px' }}
-                    >
-                      取消
-                    </button>
-                    <button
-                      type="button"
-                      className="primary"
-                      onClick={() => void handleSaveUserProfile()}
-                      style={{ fontSize: 12, padding: '3px 10px', display: 'flex', alignItems: 'center', gap: 4 }}
-                    >
-                      {iconSvg(<path d="M19 21H5a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h11l5 5v11a2 2 0 0 1-2 2z" />)}
-                      保存画像
-                    </button>
-                  </>
-                )}
-              </div>
-              <div style={{ fontSize: 11, color: 'var(--text-dim)', marginBottom: 8 }}>
-                只记录跨项目稳定的偏好（语言、技术栈、协作禁忌）。AI 只能提交候选，不能直接改这里。
-              </div>
-              {editingTab !== 'user' ? (
-                <div className="memory-md-preview">
-                  {overview?.userProfile?.trim() ? (
-                    <ReactMarkdown remarkPlugins={[remarkGfm]}>{overview.userProfile}</ReactMarkdown>
-                  ) : (
-                    <div style={{ color: 'var(--text-dim)', textAlign: 'center', padding: '32px 0' }}>
-                      暂无用户画像，可在「待确认候选」里采纳，或点右上角「编辑」手动录入
-                    </div>
-                  )}
-                </div>
-              ) : (
-                <textarea
-                  value={editingUserProfile}
-                  onChange={(e) => setEditingUserProfile(e.target.value)}
-                  rows={14}
-                  style={{
-                    width: '100%',
-                    background: 'var(--bg-input)',
-                    color: 'var(--text)',
-                    border: '1px solid var(--border)',
-                    borderRadius: 6,
-                    padding: '10px 12px',
-                    fontSize: 12,
-                    fontFamily: 'var(--font-mono, monospace)',
-                    lineHeight: 1.7,
-                    resize: 'vertical'
-                  }}
-                />
-              )}
+              <MemoryEntryList
+                entries={visibleEntries}
+                busy={entryBusy}
+                onEdit={(entry) => handleOpenEntryEditor(activeScope, activeKind, entry)}
+                onDelete={handleDeleteEntry}
+                emptyText={dayRange ? '当前时间范围内没有条目' : undefined}
+              />
             </div>
           )}
 
           {/* 待确认候选 */}
           {activeTab === 'candidates' && (
             <div>
-              {pendingCandidateCount === 0 ? (
+              {visibleCandidates.length === 0 ? (
                 <div
                   style={{
                     padding: '24px 16px',
@@ -1984,13 +2083,13 @@ export default function MemoryPage({ onNav }: Props): JSX.Element {
                     fontSize: 12
                   }}
                 >
-                  没有待确认的候选。AI 总结时发现的用户偏好与可复用流程会先出现在这里。
+                  {dayRange && pendingCandidateCount > 0
+                    ? '当前时间范围内没有待确认的候选。'
+                    : '没有待确认的候选。AI 总结时发现的用户偏好与可复用流程会先出现在这里。'}
                 </div>
               ) : (
                 <div style={{ display: 'flex', flexDirection: 'column', gap: 8, maxHeight: 420, overflowY: 'auto', paddingRight: 4 }}>
-                  {overview?.candidates
-                    .filter((item) => item.status === 'pending')
-                    .map((item) => (
+                  {visibleCandidates.map((item) => (
                       <div
                         key={item.id}
                         style={{
@@ -2117,10 +2216,12 @@ export default function MemoryPage({ onNav }: Props): JSX.Element {
                 </div>
               )}
               <div className="memory-md-preview">
-                {overview?.tasksIndex?.trim() ? (
-                  <ReactMarkdown remarkPlugins={[remarkGfm]}>
-                    {overview.tasksIndex}
-                  </ReactMarkdown>
+                {taskIndexView.filtered && taskIndexView.kept === 0 ? (
+                  <div style={{ color: 'var(--text-dim)', textAlign: 'center', padding: '32px 0' }}>
+                    {taskIndexView.total === 0 ? '暂无任务归档索引记录' : '当前时间范围内没有任务归档'}
+                  </div>
+                ) : taskIndexView.text.trim() ? (
+                  <ReactMarkdown remarkPlugins={[remarkGfm]}>{taskIndexView.text}</ReactMarkdown>
                 ) : (
                   <div style={{ color: 'var(--text-dim)', textAlign: 'center', padding: '32px 0' }}>
                     暂无任务归档索引记录
@@ -2131,7 +2232,7 @@ export default function MemoryPage({ onNav }: Props): JSX.Element {
           )}
         </Section>
 
-        {/* 4. AI 总结弹窗 */}
+        {/* 5. AI 总结弹窗 */}
         {summarizingSession && (
           <div
             className="picker-overlay"
@@ -2227,23 +2328,49 @@ export default function MemoryPage({ onNav }: Props): JSX.Element {
           </div>
         )}
 
-        {/* 5. 查看会话详情弹窗 */}
+        {/* 6. 查看会话详情弹窗：编排任务直接回放运行画布，与历史会话详情保持一致 */}
         {viewingDetailSession && (
-          <TranscriptModal
-            title={viewingDetailSession.title || viewingDetailSession.id}
-            subtitle={`${viewingDetailSession.cli || '主终端'} · ${new Date(viewingDetailSession.startedAt).toLocaleString()}`}
-            tabs={[{
-              key: viewingDetailSession.id,
-              label: viewingDetailSession.cli || '主终端',
-              cli: (viewingDetailSession.cli as CliId) || 'codex',
-              nativeSessionId: viewingDetailSession.nativeSessionId,
-              cwd: selectedWorkDir
-            }]}
-            onClose={() => setViewingDetailSession(null)}
-          />
+          viewingDetailSession.flowId && !detailShowTranscript ? (
+            <div
+              className="picker-overlay memory-flow-overlay"
+              onMouseDown={(e) => {
+                if (e.target === e.currentTarget) setViewingDetailSession(null)
+              }}
+            >
+              <div className="memory-flow-panel" role="dialog" aria-modal="true" aria-label="编排运行详情">
+                <FlowRunner
+                  key={viewingDetailSession.id}
+                  sessionId={viewingDetailSession.id}
+                  sessions={[]}
+                  archive={{
+                    workDir: viewingDetailSession.workDir,
+                    workspaceSessionId: viewingDetailSession.workspaceSessionId ?? viewingDetailSession.id
+                  }}
+                  onExit={() => setViewingDetailSession(null)}
+                  onShowTranscript={() => setDetailShowTranscript(true)}
+                />
+              </div>
+            </div>
+          ) : (
+            <TranscriptModal
+              title={viewingDetailSession.title || viewingDetailSession.id}
+              subtitle={`${viewingDetailSession.cli || '主终端'} · ${new Date(viewingDetailSession.startedAt).toLocaleString()}`}
+              tabs={[{
+                key: viewingDetailSession.id,
+                label: viewingDetailSession.cli || '主终端',
+                cli: (viewingDetailSession.cli as CliId) || 'codex',
+                nativeSessionId: viewingDetailSession.nativeSessionId,
+                cwd: selectedWorkDir
+              }]}
+              onClose={() => {
+                setViewingDetailSession(null)
+                setDetailShowTranscript(false)
+              }}
+            />
+          )
         )}
 
-        {/* 6. AI 批量复盘与一键总结弹窗 */}
+        {/* 7. AI 批量复盘与一键总结弹窗 */}
         {batchSummarizingModalOpen && (
           <div
             className="picker-overlay"
@@ -2391,6 +2518,131 @@ export default function MemoryPage({ onNav }: Props): JSX.Element {
                   onClick={() => void handleStartBatchSummarize()}
                 >
                   {batchSummarizingBusy ? '正在启动…' : '开始一键总结'}
+                </button>
+              </div>
+            </div>
+          </div>
+        )}
+
+        {/* 8. 条目编辑弹窗：新增与编辑共用 */}
+        {entryEditor && (
+          <EntryEditorModal
+            editor={entryEditor}
+            busy={entryBusy}
+            onChange={(diff) => setEntryEditor((prev) => (prev ? { ...prev, ...diff } : prev))}
+            onSave={() => void handleSaveEntry()}
+            onClose={() => setEntryEditor(null)}
+          />
+        )}
+
+        {/* 9. CLI 精简弹窗：选 CLI，按使用次数合并压缩条目 */}
+        {optimizeOpen && (
+          <div
+            className="picker-overlay"
+            onMouseDown={(e) => {
+              if (e.target === e.currentTarget && !optimizeBusy) setOptimizeOpen(false)
+            }}
+          >
+            <div
+              className="picker-panel"
+              role="dialog"
+              aria-modal="true"
+              aria-label="CLI 精简长期记忆"
+              style={{ maxWidth: 560 }}
+            >
+              <div className="picker-head">
+                <h2>CLI 精简长期记忆</h2>
+                <span className="hint">按使用次数合并、压缩条目，回写时直接覆盖</span>
+              </div>
+              <div className="picker-body" style={{ display: 'flex', flexDirection: 'column', gap: 14 }}>
+                <div>
+                  <div style={{ fontSize: 12, fontWeight: 600, color: 'var(--text)', marginBottom: 6 }}>精简目标</div>
+                  <div style={{ display: 'flex', gap: 6, flexWrap: 'wrap' }}>
+                    {OPTIMIZE_TARGETS.map((target) => {
+                      const selected =
+                        target.target.target === optimizeTarget.target &&
+                        (target.target.target === 'tasks' ||
+                          (optimizeTarget.target === 'entries' &&
+                            target.target.scope === optimizeTarget.scope &&
+                            target.target.kind === optimizeTarget.kind))
+                      return (
+                        <button
+                          key={target.key}
+                          type="button"
+                          className={selected ? 'primary' : 'secondary'}
+                          onClick={() => {
+                            setOptimizeTarget(target.target)
+                            setOptimizeAck(false)
+                          }}
+                          style={{ fontSize: 12, padding: '3px 10px' }}
+                        >
+                          {target.label}
+                        </button>
+                      )
+                    })}
+                  </div>
+                  <div style={{ fontSize: 11, color: 'var(--text-dim)', marginTop: 6 }}>
+                    {optimizeTarget.target === 'tasks'
+                      ? `当前 ${optimizeEntryCount} 个任务归档。AI 会先列出摘要、合并重复归档，回写时直接覆盖 tasks/ 并重建 INDEX。`
+                      : `当前 ${optimizeEntryCount} 条。AI 会先读取条目及使用次数，使用多的保留并压缩，使用为 0 且无独立价值的删除或合并。`}
+                  </div>
+                </div>
+
+                <label
+                  style={{
+                    display: 'flex',
+                    alignItems: 'flex-start',
+                    gap: 8,
+                    fontSize: 12,
+                    lineHeight: 1.6,
+                    padding: '8px 10px',
+                    border: '1px solid var(--border)',
+                    borderRadius: 6,
+                    color: 'var(--text-dim)'
+                  }}
+                >
+                  <input
+                    type="checkbox"
+                    checked={optimizeAck}
+                    onChange={(e) => setOptimizeAck(e.target.checked)}
+                    style={{ marginTop: 2 }}
+                  />
+                  <span>
+                    我了解精简可能删除超过一半的{optimizeTarget.target === 'tasks' ? '任务归档' : '条目'}。
+                    回写会直接覆盖当前整组，未提交的旧条目会被删除。
+                  </span>
+                </label>
+
+                <section className="section" style={{ margin: 0, padding: '12px' }}>
+                  <div className="section-head" style={{ marginBottom: 8, paddingBottom: 6 }}>
+                    <h2>选择执行精简的 CLI</h2>
+                    <span className="hint">单选</span>
+                  </div>
+                  {cfg && cfg.cliConfigs.length > 0 ? (
+                    <ProfileChoiceGrid
+                      profiles={cfg.cliConfigs}
+                      clis={clis}
+                      selectedIds={optimizeProfileId ? [optimizeProfileId] : []}
+                      onChange={(ids) => setOptimizeProfileId(ids[0] ?? '')}
+                    />
+                  ) : (
+                    <div className="empty">暂无可用 CLI 配置</div>
+                  )}
+                </section>
+              </div>
+              <div className="picker-foot">
+                <span className="hint">启动后前往工作台查看；精简完成后回到本页点「刷新」</span>
+                <span className="spacer" />
+                <button type="button" disabled={optimizeBusy} onClick={() => setOptimizeOpen(false)}>
+                  取消
+                </button>
+                <button
+                  type="button"
+                  className="primary"
+                  disabled={optimizeBusy || !optimizeProfileId || optimizeEntryCount === 0 || !optimizeAck}
+                  onClick={() => void handleStartOptimize()}
+                >
+                  {optimizeBusy ? '正在启动…' : '开始精简'}
                 </button>
               </div>
             </div>

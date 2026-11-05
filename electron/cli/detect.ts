@@ -326,17 +326,21 @@ export async function getCliBin(id: string, env: CliEnv): Promise<string | null>
   const a = adapters.find((x) => x.id === id)
   if (!a) return null
   let bin: string | null = null
+  // 探测本身失败时不要把 null 写进缓存：那是「这次没问出来」，不是「没安装」，
+  // 否则 WSL 恢复后重试仍会拿到空结果，直到重新检测或重启应用。
+  let cacheable = true
   if (env.runtime === 'wsl') {
     try {
       const rows = await probeWsl(env, a.candidates)
       bin = a.candidates.map((c) => rows.get(c)).find((r) => r?.state === 'found')?.path ?? null
     } catch (error: unknown) {
+      cacheable = false
       console.error('启动前解析 WSL 内 CLI 失败', { cli: id, error: error instanceof Error ? error.message : String(error) })
       bin = null
     }
   } else {
     bin = await resolveBin(a, env)
   }
-  resolved.set(key, bin)
+  if (cacheable) resolved.set(key, bin)
   return bin
 }

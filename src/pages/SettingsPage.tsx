@@ -4,6 +4,7 @@ import {
   THEMES,
   CHILD_TIMEOUT_MAX_MINUTES,
   CHILD_TIMEOUT_MIN_MINUTES,
+  DOCK_EXPAND_MODES,
   PANE_COLUMNS_MIN,
   PANE_COLUMNS_MAX,
   POLL_INTERVAL_MIN_MINUTES,
@@ -23,12 +24,13 @@ import { installedClis, applyTheme, saveConfig, useSettings, waitForConfigSaves 
 import { CliManagement, WslNodeRow } from '../components/CliManagement'
 import { DataDirectorySettings } from '../components/DataDirectorySettings'
 import { LoadingOverlay } from '../components/LoadingOverlay'
-import { toast } from '../components/ToastHost'
+import { toastFail } from '../components/ToastHost'
 import { ConfirmDialog } from '../components/ConfirmDialog'
 import { UpdateCard } from '../components/UpdateCard'
 import { CliConfigListEditor, CliModelsEditor, Section, WorkDirsEditor } from '../components/SettingsSections'
 import { DirChangesPane } from '../components/DirChangesPane'
 import { CliTeamPage, FlowPage } from '../components/flow'
+import { SelectCombo } from '../components/SelectCombo'
 
 /** 记录上次选中的 CLI 页 tab，跨次进入保持 */
 let lastSelectedCliTab: 'cli' | 'flow' | 'team' = 'cli'
@@ -59,6 +61,56 @@ function saveErrorMessage(error: unknown): string {
   return message.replace(/^Error invoking remote method '[^']+':\s*(?:Error:\s*)?/i, '')
 }
 
+/** 推荐 WSL 的具体原因：默认收起，放在标题旁的问号里，不常驻挤占标题行 */
+const WSL_RECOMMEND_REASON =
+  'Antigravity CLI（agy）只在 WSL 里把会话与工具调用信息交给本应用，Windows 上拿不到，换到 PowerShell 就看不到任务状态、也没法自动同意。'
+
+/**
+ * 标题旁的「?」提示：悬停或点击展开说明，点外部收起。
+ * 悬停态与固定态分开记：移开鼠标只收回没被点击固定住的那次。
+ */
+function HintTip({ text }: { text: string }): JSX.Element {
+  const [open, setOpen] = useState(false)
+  const [pinned, setPinned] = useState(false)
+  const root = useRef<HTMLSpanElement | null>(null)
+
+  useEffect(() => {
+    if (!pinned) return
+    const onDown = (event: MouseEvent): void => {
+      // 点在按钮自己身上时先关再开就永远关不掉，这里必须排除触发图标
+      if (!root.current?.contains(event.target as Node)) {
+        setPinned(false)
+        setOpen(false)
+      }
+    }
+    window.addEventListener('mousedown', onDown)
+    return () => window.removeEventListener('mousedown', onDown)
+  }, [pinned])
+
+  return (
+    <span
+      className="hint-tip"
+      ref={root}
+      onMouseEnter={() => setOpen(true)}
+      onMouseLeave={() => { if (!pinned) setOpen(false) }}
+    >
+      <button
+        type="button"
+        className="hint-tip-btn"
+        aria-label="查看推荐用 WSL 的原因"
+        aria-expanded={open}
+        onClick={() => {
+          setPinned(!pinned)
+          setOpen(!pinned)
+        }}
+      >
+        ?
+      </button>
+      {open && <span className="hint-tip-pop" role="tooltip">{text}</span>}
+    </span>
+  )
+}
+
 export default function SettingsPage({ view, onNav, onOpenTerminal }: Props): JSX.Element {
   const { cfg, setCfg, clis, redetect, loadError } = useSettings()
   const [saveError, setSaveError] = useState('')
@@ -70,7 +122,8 @@ export default function SettingsPage({ view, onNav, onOpenTerminal }: Props): JS
   const [timeoutDraft, setTimeoutDraft] = useState<string | null>(null)
   const [pollDraft, setPollDraft] = useState<string | null>(null)
   const [wsl, setWsl] = useState<WslStatus>({ available: false, distros: [] })
-  const [wslChecking, setWslChecking] = useState(false)
+  /** 初值就是「检测中」：挂载后必然查一次，不能在此之前把默认的 available:false 当成结论渲染 */
+  const [wslChecking, setWslChecking] = useState(true)
   const saveRevision = useRef(0)
   const okTimer = useRef<number | undefined>(undefined)
   const pendingSave = useRef<number | undefined>(undefined)
@@ -86,7 +139,11 @@ export default function SettingsPage({ view, onNav, onOpenTerminal }: Props): JS
     setWslChecking(true)
     window.clichilds.wslStatus(false)
       .then((status) => { if (alive) setWsl(status) })
-      .catch(() => undefined)
+      .catch((error: unknown) => {
+        // 查询失败也要落「未知」态：静默吞掉会停在初值上，被误读成「本机没有发行版」
+        if (!alive) return
+        setWsl({ available: false, distros: [], error: saveErrorMessage(error) })
+      })
       .finally(() => { if (alive) setWslChecking(false) })
     return () => { alive = false }
   }, [])
@@ -119,7 +176,7 @@ export default function SettingsPage({ view, onNav, onOpenTerminal }: Props): JS
       setWsl(await window.clichilds.wslStatus(true))
       await redetect({ terminal, wslDistro, force })
     } catch (error: unknown) {
-      toast(saveErrorMessage(error))
+      toastFail(saveErrorMessage(error))
     } finally {
       setCliChecking(false)
     }
@@ -132,16 +189,37 @@ export default function SettingsPage({ view, onNav, onOpenTerminal }: Props): JS
         setWsl(status)
         if (cfg.terminal === 'wsl' && status.available) {
           void redetect({ terminal: 'wsl', wslDistro: cfg.wslDistro, force: true })
-            .catch((error: unknown) => toast(saveErrorMessage(error)))
+            .catch((error: unknown) => toastFail(saveErrorMessage(error)))
         }
       })
-      .catch((error: unknown) => toast(saveErrorMessage(error)))
+      .catch((error: unknown) => {
+        const message = saveErrorMessage(error)
+        setWsl({ available: false, distros: [], error: message })
+        toastFail(message)
+      })
       .finally(() => setWslChecking(false))
   }
   /** 首次进 CLI 页时 clis 还没回来（空列表 = 检测没跑完），这时也要给蒙层 */
   const cliLoading = cliChecking || clis.length === 0
   const envLabel = clis.find((item) => item.envLabel)?.envLabel
     ?? (cfg.terminal === 'wsl' ? `WSL · ${cfg.wslDistro || '未确定发行版'}` : 'Windows')
+  /**
+   * 终端选了 WSL 却用不了 CLI，现实分三种，文案不能混：
+   * 1. 探测本身失败（超时 / wsl.exe 异常）：只能说「状态未知」，查不到 ≠ 没有；
+   * 2. 探测成功但没有发行版：确定结论；
+   * 3. 发行版列出来了却进不去（未启动或冷启动）：CLI 探测整批返回 envUnavailable。
+   * 检测进行中一律不亮红字：wsl 初值就是「不可用」，不能把「还没查」说成「连不上」。
+   */
+  const wslFailedItem = clis.find((item) => item.envUnavailable)
+  const wslProbeError = cfg.terminal === 'wsl' && !wslChecking ? wsl.error : undefined
+  const wslMissing = cfg.terminal === 'wsl' && !wslChecking && !wsl.error && !wsl.available
+  const envUnreachable = cfg.terminal === 'wsl' && !wslChecking && clis.length > 0 && Boolean(wslFailedItem)
+  /** 红字点名的发行版：探测已知道真实名字时优先用它，别把原因安到用户刚选中的另一个发行版上 */
+  const failedEnvDistro = wslFailedItem?.envLabel?.replace(/^WSL · /, '')
+  const unreachableDistro =
+    (failedEnvDistro && failedEnvDistro !== '未确定发行版' ? failedEnvDistro : '')
+    || cfg.wslDistro
+    || '系统默认发行版'
 
   /** debounceMs>0 时只推迟写盘：UI 立即反映输入，避免连打触发整轮注入 */
   const patch = (p: Partial<AppConfig>, debounceMs = 0): void => {
@@ -197,6 +275,8 @@ export default function SettingsPage({ view, onNav, onOpenTerminal }: Props): JS
   const switchCliTab = (nextTab: 'cli' | 'flow' | 'team') => {
     lastSelectedCliTab = nextTab
     setCliTabState(nextTab)
+    setSaveOk(false)
+    window.clearTimeout(okTimer.current)
   }
 
   return (
@@ -234,18 +314,20 @@ export default function SettingsPage({ view, onNav, onOpenTerminal }: Props): JS
         />
       }
     >
-      {saveOk &&
+      {saveOk && !(view === 'run' && cliTab === 'team') &&
         createPortal(
-          <div className="settings-toast ok" role="status">
-            <span>已保存</span>
+          <div className="app-toast app-toast--ok settings-toast" role="status">
+            <span className="app-toast-icon" aria-hidden="true" />
+            <span className="app-toast-text">已保存</span>
           </div>,
           document.body
         )}
       {saveError &&
         createPortal(
-          <div className="settings-toast error" role="alert">
-            <span>即时保存失败：{saveError}</span>
-            <button type="button" onClick={() => setSaveError('')} aria-label="关闭提示">
+          <div className="app-toast app-toast--fail settings-toast" role="alert">
+            <span className="app-toast-icon" aria-hidden="true" />
+            <span className="app-toast-text">即时保存失败：{saveError}</span>
+            <button type="button" className="app-toast-close" onClick={() => setSaveError('')} aria-label="关闭提示">
               ✕
             </button>
           </div>,
@@ -341,7 +423,12 @@ export default function SettingsPage({ view, onNav, onOpenTerminal }: Props): JS
                 action={<button type="button" className="link cli-action" disabled={cliChecking} aria-busy={cliChecking}
                   aria-label={cliChecking ? '正在重新检测' : '重新检测'} onClick={() => {
                     setCliChecking(true)
-                    void redetect({ force: true }).catch((error: unknown) => toast(saveErrorMessage(error))).finally(() => setCliChecking(false))
+                    void redetect({ force: true })
+                      // 主进程 force 已重刷 WSL 缓存，这里读新结论：否则 WSL 恢复后红字仍挂在屏幕上，与卡片互相矛盾
+                      .then(() => window.clichilds.wslStatus(false))
+                      .then((status) => setWsl(status))
+                      .catch((error: unknown) => toastFail(saveErrorMessage(error)))
+                      .finally(() => setCliChecking(false))
                   }}>
                   {cliChecking ? <span className="cli-action-spinner" aria-hidden="true" /> : '重新检测'}
                 </button>}
@@ -363,7 +450,7 @@ export default function SettingsPage({ view, onNav, onOpenTerminal }: Props): JS
 
               <Section
                 title="终端"
-                hint="推荐用 WSL"
+                hint={<>推荐用 WSL<HintTip text={WSL_RECOMMEND_REASON} /></>}
                 action={
                   <button type="button" className="link cli-action" disabled={wslChecking} aria-busy={wslChecking}
                     onClick={refreshWsl} title="重新跑一次 wsl.exe，WSL 刚启动时用它刷新发行版列表">
@@ -373,45 +460,63 @@ export default function SettingsPage({ view, onNav, onOpenTerminal }: Props): JS
               >
                 <div className="row">
                   <label className="field">Shell</label>
-                  <select
+                  <SelectCombo
                     value={cfg.terminal}
-                    onChange={(e) => {
-                      const terminal = e.target.value as AppConfig['terminal']
+                    onChange={(val) => {
+                      const terminal = val as AppConfig['terminal']
                       patch({ terminal })
                       void detectNow(terminal, cfg.wslDistro)
                     }}
-                  >
-                    {TERMINALS.map((t) => (
-                      <option key={t.id} value={t.id}>
-                        {t.id !== 'wsl' ? t.label : wsl.available ? `${t.label}（推荐）` : `${t.label}（推荐，本机不可用）`}
-                      </option>
-                    ))}
-                  </select>
+                    options={TERMINALS.map((t) => ({
+                      value: t.id,
+                      label:
+                        t.id !== 'wsl'
+                          ? t.label
+                          : wsl.available
+                            ? `${t.label}（推荐）`
+                            : wslChecking
+                              ? `${t.label}（推荐，检测中…）`
+                              : wsl.error
+                                ? `${t.label}（推荐，状态未知）`
+                                : `${t.label}（推荐，本机不可用）`
+                    }))}
+                  />
                 </div>
-                <p className="hint">
-                  推荐用 WSL：Antigravity CLI（agy）只在 WSL 里把会话与工具调用信息交给本应用，Windows 上拿不到，
-                  换到 PowerShell 就看不到任务状态、也没法自动同意。
-                </p>
                 {cfg.terminal === 'wsl' && (
                   <div className="row">
                     <label className="field">WSL 发行版</label>
-                    <select
+                    <SelectCombo
                       value={cfg.wslDistro}
-                      onChange={(e) => {
-                        const wslDistro = e.target.value
+                      placeholder="系统默认"
+                      onChange={(val) => {
+                        const wslDistro = val
                         patch({ wslDistro })
                         void detectNow('wsl', wslDistro)
                       }}
-                    >
-                      <option value="">系统默认</option>
-                      {wsl.distros.map((distro) => (
-                        <option key={distro} value={distro}>{distro}</option>
-                      ))}
-                    </select>
+                      options={[
+                        { value: '', label: '系统默认' },
+                        ...wsl.distros.map((distro) => ({ value: distro, label: distro }))
+                      ]}
+                    />
                   </div>
                 )}
-                {cfg.terminal === 'wsl' && !wsl.available && (
-                  <p className="hint">本机没有检测到可用的 WSL 发行版，开终端时会报错。WSL 启动后点右上角「重新检测 WSL」刷新列表，不用重启应用。</p>
+                {wslProbeError && (
+                  <p className="error" role="alert">
+                    {`WSL 状态检测失败：${wslProbeError}。上面的 CLI 检测可能因此不准，点右上角「重新检测 WSL」重试。`}
+                  </p>
+                )}
+                {wslMissing && (
+                  <p className="error" role="alert">
+                    WSL 未连接：本机没有检测到可用的 WSL 发行版，上面的 CLI 检测不到就是这个原因。启用 WSL 后点右上角「重新检测 WSL」刷新。
+                  </p>
+                )}
+                {envUnreachable && !wslProbeError && !wslMissing && (
+                  <p className="error" role="alert">
+                    {`WSL 未连接：进不去 ${unreachableDistro}（可能尚未启动或正在冷启动），上面的 CLI 检测不到就是这个原因。启动 WSL 后点右上角「重新检测 WSL」刷新。`}
+                  </p>
+                )}
+                {cfg.terminal === 'wsl' && wslChecking && (
+                  <p className="hint" role="status">正在检测 WSL…</p>
                 )}
               </Section>
 
@@ -451,35 +556,31 @@ export default function SettingsPage({ view, onNav, onOpenTerminal }: Props): JS
           <Section title="皮肤" hint="立即生效，已打开的终端沿用打开时的配色">
             <div className="row">
               <label className="field" htmlFor="ui-theme">配色</label>
-              <select
+              <SelectCombo
                 id="ui-theme"
                 value={cfg.theme}
-                onChange={(e) => {
-                  const theme = e.target.value as ThemeKind
+                onChange={(val) => {
+                  const theme = val as ThemeKind
                   applyTheme(theme)
                   patch({ theme })
                 }}
-              >
-                {THEMES.map((t) => (
-                  <option key={t.id} value={t.id}>
-                    {t.label}
-                  </option>
-                ))}
-              </select>
+                options={THEMES.map((t) => ({ value: t.id, label: t.label }))}
+              />
             </div>
           </Section>
 
           <Section title="状态栏">
             <div className="row">
               <label className="field">显示方案</label>
-              <select
+              <SelectCombo
                 value={cfg.ui.statusBarMode}
-                onChange={(e) => patchUi({ statusBarMode: e.target.value as AppConfig['ui']['statusBarMode'] })}
-              >
-                <option value="hidden">不显示</option>
-                <option value="always">常驻显示（默认）</option>
-                <option value="hover">鼠标移上时浮窗显示，移除隐藏</option>
-              </select>
+                onChange={(val) => patchUi({ statusBarMode: val as AppConfig['ui']['statusBarMode'] })}
+                options={[
+                  { value: 'hidden', label: '不显示' },
+                  { value: 'always', label: '常驻显示（默认）' },
+                  { value: 'hover', label: '鼠标移上时浮窗显示，移除隐藏' }
+                ]}
+              />
             </div>
           </Section>
 
@@ -494,6 +595,29 @@ export default function SettingsPage({ view, onNav, onOpenTerminal }: Props): JS
                 {cfg.ui.autoOpenOutput !== false ? '已开启' : '已关闭'}
               </label>
               <span className="hint">产出文档、图片或视频时自动展开输出栏并定位到它</span>
+            </div>
+          </Section>
+
+          <Section title="终端侧边栏" hint="展开便签、变更、产出等停靠面板时的展示方式">
+            <div className="row">
+              <label className="field">展开方式</label>
+              <div className="seg">
+                {DOCK_EXPAND_MODES.map((item) => (
+                  <button
+                    key={item.id}
+                    className={(cfg.ui.dockExpandMode ?? 'inline') === item.id ? 'on' : ''}
+                    onClick={() => patchUi({ dockExpandMode: item.id })}
+                    title={item.hint}
+                  >
+                    {item.label}
+                  </button>
+                ))}
+              </div>
+              <span className="hint">
+                {(cfg.ui.dockExpandMode ?? 'inline') === 'drawer'
+                  ? '抽屉浮窗：展开时悬浮覆盖在右侧，不改变左侧主终端尺寸'
+                  : '内嵌入页面：展开时挤压左侧终端与工作区'}
+              </span>
             </div>
           </Section>
 
@@ -782,7 +906,7 @@ function CommandsTab(props: {
   const [selectingCliCmdId, setSelectingCliCmdId] = useState<string | null>(null)
 
   useEffect(() => {
-    void window.clichilds.bridgeInfo().then(setBridge).catch((error: unknown) => toast(saveErrorMessage(error)))
+    void window.clichilds.bridgeInfo().then(setBridge).catch((error: unknown) => toastFail(saveErrorMessage(error)))
   }, [])
 
   // 点击外部关闭添加 CLI 下拉面板

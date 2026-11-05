@@ -1,11 +1,13 @@
-import { useEffect, useRef, useState } from 'react'
+import { useEffect, useMemo, useRef, useState } from 'react'
 import type { ReactNode } from 'react'
 import { NOTE_STATUSES } from '@shared/types'
 import type { Note, NoteStatus } from '@shared/types'
-import { ipcErrorText, noteKindLabel, noteStamp, noteStatusLabel, noteTitle } from '../notes'
+import { ipcErrorText, markdownImagePath, noteKindLabel, noteStamp, noteStatusLabel, noteTitle } from '../notes'
 import { ConfirmDialog } from './ConfirmDialog'
+import { MarkdownView } from './MarkdownView'
 import { NoteMedia } from './NoteMedia'
-import { toast } from './ToastHost'
+import { toastOk, toastFail } from './ToastHost'
+import { SelectCombo } from './SelectCombo'
 
 /* 图标统一 1px 细线 / 13px 网格，与表头那组同风格 */
 function IconEdit(): JSX.Element {
@@ -187,6 +189,13 @@ export function NoteItem({ note, leading, trailing, onSave, onRemove, onExecute,
   // 文件/网址类便签的正文就是路径，改了等于换一个目标，只能删了重加；备注与文本一样是可编辑正文
   const editableBody = note.kind === 'text' || note.kind === 'remark'
 
+  // 正文里的本地图片统一走主进程读成 dataUrl；workDir 只在相对路径时参与补全
+  const resolveImage = useMemo(
+    () => (src: string) =>
+      window.clichilds.notesInlineImage({ src, workDir: note.workDir }).then((result) => result.dataUrl),
+    [note.workDir]
+  )
+
   // 点正文进编辑态时光标直接落到内容框；点编辑图标或新建仍从标题开始
   const titleRef = useRef<HTMLInputElement>(null)
   const bodyRef = useRef<HTMLTextAreaElement>(null)
@@ -223,9 +232,9 @@ export function NoteItem({ note, leading, trailing, onSave, onRemove, onExecute,
     try {
       await onSave({ title, content: editableBody ? content : note.content })
       setEditing(false)
-      toast('保存成功')
+      toastOk('保存成功')
     } catch (error) {
-      toast(ipcErrorText(error))
+      toastFail(ipcErrorText(error))
     } finally {
       saving.current = false
       setBusy(false)
@@ -246,9 +255,9 @@ export function NoteItem({ note, leading, trailing, onSave, onRemove, onExecute,
     setStatusBusy(true)
     try {
       await window.clichilds.notesUpdate({ id: note.id, status: next })
-      if (next === 'done') toast('已标记为已完成，默认隐藏；勾选「显示已完成」可查看')
+      if (next === 'done') toastOk('已标记为已完成，默认隐藏；勾选「显示已完成」可查看')
     } catch (error) {
-      toast(ipcErrorText(error))
+      toastFail(ipcErrorText(error))
     } finally {
       statusSaving.current = false
       setStatusBusy(false)
@@ -258,15 +267,15 @@ export function NoteItem({ note, leading, trailing, onSave, onRemove, onExecute,
   const copyContent = (): void => {
     void navigator.clipboard
       .writeText(note.content)
-      .then(() => toast('已复制这一条的内容'))
-      .catch(() => toast('复制失败'))
+      .then(() => toastOk('已复制这一条的内容'))
+      .catch(() => toastFail('复制失败'))
   }
 
   const copyFilePath = async (): Promise<void> => {
     try {
       if (note.kind === 'file' && note.content) {
         await navigator.clipboard.writeText(note.content)
-        toast('已复制文件地址')
+        toastOk('已复制文件地址')
         return
       }
       const { path } = await window.clichilds.notesExportTempFile({
@@ -274,15 +283,26 @@ export function NoteItem({ note, leading, trailing, onSave, onRemove, onExecute,
         content: note.content
       })
       await navigator.clipboard.writeText(path)
-      toast('已复制文件地址')
+      toastOk('已复制文件地址')
     } catch {
-      toast('复制文件地址失败')
+      toastFail('复制文件地址失败')
     }
   }
 
   return (
     <div
       className={`note-item ${editing ? 'editing' : ''} ${open || editing ? 'open' : ''} status-${note.status}`}
+      onKeyDown={
+        editing
+          ? (event) => {
+              if ((event.ctrlKey || event.metaKey) && !event.altKey && event.key.toLowerCase() === 's') {
+                event.preventDefault()
+                event.stopPropagation()
+                if (!event.nativeEvent.isComposing) void save()
+              }
+            }
+          : undefined
+      }
     >
       <div className="note-head">
         {leading}
@@ -323,6 +343,10 @@ export function NoteItem({ note, leading, trailing, onSave, onRemove, onExecute,
                   e.preventDefault()
                   e.stopPropagation()
                   cancel()
+                } else if ((e.ctrlKey || e.metaKey) && !e.altKey && e.key.toLowerCase() === 's') {
+                  e.preventDefault()
+                  e.stopPropagation()
+                  if (!e.nativeEvent.isComposing) void save()
                 }
               }}
             />
@@ -339,17 +363,20 @@ export function NoteItem({ note, leading, trailing, onSave, onRemove, onExecute,
           </button>
         )}
         <span className={`note-kind ${note.kind}`}>{noteKindLabel(note.kind)}</span>
-        <select
+        <SelectCombo
           className={`note-status ${note.status}`}
+          variant="bare"
           value={note.status}
           disabled={statusBusy}
-          aria-label="便签状态"
-          aria-busy={statusBusy}
-          onChange={(event) => void changeStatus(event.target.value as NoteStatus)}
+          ariaLabel="便签状态"
+          ariaBusy={statusBusy}
+          onChange={(val) => void changeStatus(val as NoteStatus)}
           title="选择便签状态"
-        >
-          {NOTE_STATUSES.map((status) => <option key={status} value={status}>{noteStatusLabel(status)}</option>)}
-        </select>
+          options={NOTE_STATUSES.map((status) => ({
+            value: status,
+            label: noteStatusLabel(status)
+          }))}
+        />
         {trailing}
         <span className="note-time" title={`添加于 ${noteStamp(note.createdAt)}`}>
           {noteStamp(note.createdAt)}
@@ -393,7 +420,7 @@ export function NoteItem({ note, leading, trailing, onSave, onRemove, onExecute,
                     title: note.title,
                     text: note.content,
                     workDir: note.workDir
-                  }).catch((error: unknown) => toast(ipcErrorText(error)))
+                  }).catch((error: unknown) => toastFail(ipcErrorText(error)))
                 }}
                 title="以独立窗口打开这条便签的内容"
               >
@@ -440,7 +467,7 @@ export function NoteItem({ note, leading, trailing, onSave, onRemove, onExecute,
                 const after = val.slice(end)
                 const leadSpace = before.length > 0 && !/[\s\n]$/.test(before) ? ' ' : ''
                 const trailSpace = after.length > 0 && !/^[\s\n]/.test(after) ? ' ' : ''
-                const insert = `${leadSpace}${imagePath}${trailSpace}`
+                const insert = `${leadSpace}${markdownImagePath(imagePath)}${trailSpace}`
                 setContent(before + insert + after)
                 const newPos = start + insert.length
                 requestAnimationFrame(() => {
@@ -448,12 +475,12 @@ export function NoteItem({ note, leading, trailing, onSave, onRemove, onExecute,
                   el.setSelectionRange(newPos, newPos)
                 })
               } else {
-                setContent((prev) => (prev.trim() ? `${prev}\n${imagePath}` : imagePath))
+                setContent((prev) => (prev.trim() ? `${prev}\n${markdownImagePath(imagePath)}` : markdownImagePath(imagePath)))
                 requestAnimationFrame(() => {
                   bodyRef.current?.focus()
                 })
               }
-              toast('已保存截图并粘贴路径')
+              toastOk('已保存截图并粘贴路径')
             }).catch(() => undefined)
           }}
           onKeyDown={(event) => {
@@ -482,7 +509,7 @@ export function NoteItem({ note, leading, trailing, onSave, onRemove, onExecute,
         </div>
       ) : open ? (
         note.kind === 'text' || note.kind === 'remark' ? (
-          <pre className="note-body" role="button" tabIndex={0} title="点击编辑正文"
+          <div className="note-body note-body-md" role="button" tabIndex={0} title="点击编辑正文"
             onClick={() => {
               if (!window.getSelection()?.isCollapsed) return
               focusBody.current = true
@@ -493,7 +520,13 @@ export function NoteItem({ note, leading, trailing, onSave, onRemove, onExecute,
               event.preventDefault()
               focusBody.current = true
               setEditing(true)
-            }}>{note.content || '点击编辑正文'}</pre>
+            }}>
+            {note.content ? (
+              <MarkdownView text={note.content} softBreaks inlineImages resolveImage={resolveImage} zoomable />
+            ) : (
+              '点击编辑正文'
+            )}
+          </div>
         ) : (
           <NoteMedia note={note} />
         )
@@ -528,12 +561,12 @@ function NoteRemarkLink({ note }: { note: Note }): JSX.Element | null {
   const isUrl = target.media === 'url' || /^https?:\/\//i.test(target.path)
   const open = (reveal: boolean): void => {
     if (isUrl) {
-      void window.clichilds.externalOpen(target.path).catch((error: unknown) => toast(ipcErrorText(error)))
+      void window.clichilds.externalOpen(target.path).catch((error: unknown) => toastFail(ipcErrorText(error)))
       return
     }
     void window.clichilds
       .notesOpenFile({ noteId: note.id, reveal })
-      .catch((error: unknown) => toast(ipcErrorText(error)))
+      .catch((error: unknown) => toastFail(ipcErrorText(error)))
   }
   return (
     <div className="note-remark-link">

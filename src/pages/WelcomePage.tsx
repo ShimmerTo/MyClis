@@ -2,6 +2,7 @@ import { useState } from 'react'
 import { TERMINALS, THEMES } from '@shared/types'
 import type { AppConfig, CliId, TerminalKind, ThemeKind } from '@shared/types'
 import { applyTheme, installedClis, saveConfig, useSettings } from '../store'
+import { SelectCombo } from '../components/SelectCombo'
 
 interface Props {
   /** 引导完成：进入启动页 */
@@ -134,24 +135,17 @@ export default function WelcomePage({ onDone, onSettings }: Props): JSX.Element 
           </div>
           <div className="row">
             <label className="field">终端</label>
-            <select value={pickShell} onChange={(e) => setShell(e.target.value as TerminalKind)}>
-              {TERMINALS.map((s) => (
-                <option key={s.id} value={s.id}>
-                  {s.label}
-                </option>
-              ))}
-            </select>
+            <SelectCombo
+              value={pickShell}
+              onChange={(val) => setShell(val as TerminalKind)}
+              options={TERMINALS.map((s) => ({ value: s.id, label: s.label }))}
+            />
             <label className="field">皮肤</label>
-            <select
+            <SelectCombo
               value={pickTheme}
-              onChange={(e) => changeTheme(e.target.value as ThemeKind)}
-            >
-              {THEMES.map((t) => (
-                <option key={t.id} value={t.id}>
-                  {t.label}
-                </option>
-              ))}
-            </select>
+              onChange={(val) => changeTheme(val as ThemeKind)}
+              options={THEMES.map((t) => ({ value: t.id, label: t.label }))}
+            />
           </div>
         </div>
 
