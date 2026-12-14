@@ -5,7 +5,7 @@ import { windowsHide } from '../util'
 import type { CliStatus } from '../../shared/types'
 import { adapters } from './registry'
 import type { CliAdapter } from './types'
-import { installHintOf, versionNumber } from './management'
+import { canManageCli, installHintOf, versionNumber } from './management'
 import { decodeWslText } from '../pty/shells'
 import { envKey, envLabelOf, wrapForWsl } from './env'
 import type { CliEnv } from './env'
@@ -85,7 +85,7 @@ async function detectWindows(env: CliEnv): Promise<CliStatus[]> {
       const bin = await resolveBin(a, env)
       resolved.set(cacheKey(env, a.id), bin)
       // 能力只看适配器声明：装没装都要如实告诉渲染层，未安装时按钮另有禁用逻辑
-      const capabilities = { canTestModel: Boolean(a.testArgs) }
+      const capabilities = { canTestModel: Boolean(a.testArgs), canManage: canManageCli(a.id) }
       if (!bin) {
         return { id: a.id, label: a.label, envLabel, installed: false, permissionOptions: a.permissionOptions, ...capabilities }
       }
@@ -213,7 +213,8 @@ async function detectWsl(env: CliEnv): Promise<CliStatus[]> {
     label: a.label,
     envLabel,
     permissionOptions: a.permissionOptions,
-    canTestModel: Boolean(a.testArgs)
+    canTestModel: Boolean(a.testArgs),
+    canManage: canManageCli(a.id)
   })
   if (!env.home) {
     const note = env.resolveError ?? '未解析出发行版家目录'
@@ -274,7 +275,8 @@ async function detectWsl(env: CliEnv): Promise<CliStatus[]> {
       health: knownVersion ? 'ok' : 'warning',
       diagnostics: diagnostics.length > 0 ? diagnostics : undefined,
       nodeState,
-      canTestModel: Boolean(a.testArgs)
+      canTestModel: Boolean(a.testArgs),
+      canManage: canManageCli(a.id)
     }
   })
 }

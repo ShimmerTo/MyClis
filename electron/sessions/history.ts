@@ -87,6 +87,8 @@ export class HistoryStore {
       permissionMode?: string
       resumedFrom?: string
       isMemorySummary?: boolean
+      /** 本次会话是否纳入长期记忆待总结清单；false = 不登记 */
+      memoryEnabled?: boolean
       flowId?: string
       /** 编排会话的任务名：主 CLI 不接收正文，历史列表靠它显示本次下发内容 */
       flowTask?: string
@@ -121,6 +123,7 @@ export class HistoryStore {
         flowTask: extra.flowTask ?? prior.flowTask,
         teamId: extra.teamId ?? prior.teamId,
         isMemorySummary: extra.isMemorySummary ?? prior.isMemorySummary,
+        memoryEnabled: extra.memoryEnabled ?? prior.memoryEnabled,
         // 起点仍是最初那次，终点清空表示这条对话又在跑
         endedAt: undefined
       })
@@ -144,6 +147,7 @@ export class HistoryStore {
         flowTask: extra.flowTask,
         teamId: extra.teamId,
         isMemorySummary: extra.isMemorySummary,
+        memoryEnabled: extra.memoryEnabled,
         children: []
       })
     }

@@ -1,8 +1,11 @@
-import { useEffect, useMemo, useRef, useState } from 'react'
+import { Fragment, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react'
 import { createPortal } from 'react-dom'
 import type { ChatEntry, CliId, TerminalKind, TranscriptPage } from '@shared/types'
 import { stripInjected } from '../display'
+import { ipcErrorText } from '../notes'
+import { MarkdownView } from './MarkdownView'
 import { useNoteMenu } from './NoteContextMenu'
+import { toastFail } from './ToastHost'
 
 /** 一个可看正文的会话页签：主 CLI 一条，每个子 CLI 一条 */
 export interface TranscriptTab {
@@ -29,23 +32,72 @@ interface Props {
   onContinueOther?: (tab: TranscriptTab) => void
   /** 移除这条历史记录（不动 CLI 自己的会话文件） */
   onRemove?: () => void
+  /** 任务所属目录（<工作目录>/.clichilds/<会话 id>）；没有落盘目录的历史会话传 undefined 时不显示入口 */
+  taskDir?: string
   /** 内嵌在主区里展示（不弹蒙层）：左侧导轨点历史任务时用 */
   inline?: boolean
-}
-
-const KIND_LABEL: Record<ChatEntry['kind'], string> = {
-  user: '用户',
-  assistant: '助手',
-  reasoning: '思考',
-  tool: '工具',
-  system: '系统'
 }
 
 const clock = (ts?: number): string =>
   ts ? new Date(ts).toLocaleTimeString('zh-CN', { hour12: false }) : ''
 
-/** 思考默认只露出这一截，点条目才展开完整思考文本 */
-const FOLD_CHARS = 160
+/** 折叠头左侧的小三角：展开时转 90 度 */
+const FoldCaret = ({ open }: { open: boolean }): JSX.Element => (
+  <svg
+    className={`chat-fold-caret${open ? ' open' : ''}`}
+    width="10"
+    height="10"
+    viewBox="0 0 16 16"
+    fill="none"
+    stroke="currentColor"
+    strokeWidth="2"
+    strokeLinecap="round"
+    strokeLinejoin="round"
+    aria-hidden="true"
+  >
+    <path d="M6 3l5 5-5 5" />
+  </svg>
+)
+
+/** 提问行左侧的小图标 */
+const ASK_ICON = (
+  <svg
+    className="chat-ask-icon"
+    width="16"
+    height="16"
+    viewBox="0 0 16 16"
+    fill="none"
+    stroke="currentColor"
+    strokeWidth="1.5"
+    strokeLinecap="round"
+    strokeLinejoin="round"
+    aria-hidden="true"
+  >
+    <path d="M2.5 4.5h11v7.5h-6l-3 2.5v-2.5H2.5z" />
+  </svg>
+)
+
+/** 一条正文块：单条消息，或连续的工具/系统记录并成的一组 */
+interface ChatBlock {
+  key: string
+  kind: 'user' | 'assistant' | 'reasoning' | 'tools'
+  items: { entry: ChatEntry; i: number; text: string }[]
+}
+
+/** 把过滤后的条目按顺序排成块：连续的工具与系统记录并成一组，折叠头只露一行 */
+function toBlocks(kept: { entry: ChatEntry; i: number; text: string }[]): ChatBlock[] {
+  const blocks: ChatBlock[] = []
+  for (const item of kept) {
+    const kind = item.entry.kind === 'tool' || item.entry.kind === 'system' ? 'tools' : item.entry.kind
+    const last = blocks[blocks.length - 1]
+    if (kind === 'tools' && last?.kind === 'tools') {
+      last.items.push(item)
+      continue
+    }
+    blocks.push({ key: `${kind}-${item.i}`, kind, items: [item] })
+  }
+  return blocks
+}
 
 const sizeText = (bytes: number): string =>
   bytes > 1024 * 1024 ? `${(bytes / 1024 / 1024).toFixed(1)} MB` : `${Math.round(bytes / 1024)} KB`
@@ -185,13 +237,19 @@ export function TranscriptModal(props: Props): JSX.Element {
   const [active, setActive] = useState(props.tabs[0]?.key ?? '')
   const [page, setPage] = useState<TranscriptPage | null>(null)
   const [loading, setLoading] = useState(false)
-  /** 默认只留用户问题 / 思考结果 / AI 回复：工具调用与思考明细藏起来，要看再打开 */
-  const [showTools, setShowTools] = useState(false)
+  /** 思考与工具默认都显示折叠头：正文默认只留提问与 AI 回复，要看明细再点开 */
+  const [showTools, setShowTools] = useState(true)
   const [showReasoning, setShowReasoning] = useState(true)
-  /** 已展开的思考条目（按原始下标记） */
+  /** 已展开的思考条目（按原始下标记）；默认空集 = 全部收起 */
   const [openReasoning, setOpenReasoning] = useState<ReadonlySet<number>>(new Set())
+  /** 已展开的工具组（按块 key 记） */
+  const [openTools, setOpenTools] = useState<ReadonlySet<string>>(new Set())
   const panel = useRef<HTMLDivElement>(null)
+  /** 正文滚动区：打开会话先贴到最底部，让最新一条回复直接可见 */
+  const bodyRef = useRef<HTMLDivElement>(null)
+  const stickBottom = useRef(true)
   const tab = props.tabs.find((item) => item.key === active) ?? props.tabs[0]
+  const taskDir = props.taskDir
   // 正文选区右键：便签归属这条会话自己的工作目录（拿不到 cwd 时只保留复制，不给加入便签）
   const noteMenu = useNoteMenu({ workDir: tab?.cwd, selectionCopyLabel: '复制选中' })
 
@@ -220,8 +278,9 @@ export function TranscriptModal(props: Props): JSX.Element {
     }
     setLoading(true)
     setPage(null)
-    // 换会话就回到折叠态：展开的下标是旧会话的
+    // 换会话就回到初始态：收起/展开记录是旧会话的
     setOpenReasoning(new Set())
+    setOpenTools(new Set())
     window.clichilds
       .transcriptRead({
         cli: tab.cli,
@@ -240,6 +299,29 @@ export function TranscriptModal(props: Props): JSX.Element {
     }
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [tab?.cli, tab?.nativeSessionId, tab?.cwd, tab?.shell, tab?.wslDistro])
+
+  // 布局阶段就贴底，避免正文先出现在顶部再跳下来
+  useLayoutEffect(() => {
+    const el = bodyRef.current
+    if (!el || !page) return
+    // 引用正文与图片是异步补进来的：短暂时间内持续贴近底部，用户一滚动就停
+    stickBottom.current = true
+    const deadline = performance.now() + 1000
+    let raf = 0
+    const tick = (): void => {
+      if (!stickBottom.current) return
+      el.scrollTop = el.scrollHeight
+      if (performance.now() < deadline) raf = requestAnimationFrame(tick)
+    }
+    tick()
+    return () => cancelAnimationFrame(raf)
+  }, [page])
+
+  const onBodyScroll = (): void => {
+    const el = bodyRef.current
+    if (!el) return
+    stickBottom.current = el.scrollHeight - el.scrollTop - el.clientHeight <= 8
+  }
 
   const body = (): JSX.Element => {
     if (!tab?.nativeSessionId) return <div className="chat-empty">未记录该 CLI 的 session id，读不到正文</div>
@@ -279,44 +361,91 @@ export function TranscriptModal(props: Props): JSX.Element {
         </div>
       )
     }
+    const toggleReasoning = (i: number): void =>
+      setOpenReasoning((old) => {
+        const next = new Set(old)
+        if (next.has(i)) next.delete(i)
+        else next.add(i)
+        return next
+      })
+    const toggleTools = (key: string): void =>
+      setOpenTools((old) => {
+        const next = new Set(old)
+        if (next.has(key)) next.delete(key)
+        else next.add(key)
+        return next
+      })
     return (
       <>
-        {kept.map(({ entry, i, text }) => {
-          const isUser = entry.kind === 'user'
-          const folded = entry.kind === 'reasoning' && !openReasoning.has(i)
-          const toggle = (): void =>
-            setOpenReasoning((old) => {
-              const next = new Set(old)
-              if (next.has(i)) next.delete(i)
-              else next.add(i)
-              return next
-            })
-          return (
-            <div
-              key={i}
-              className={`chat-line ${entry.kind} ${isUser ? 'is-user' : 'is-ai'}${folded ? ' folded' : ''}`}
-            >
-              <div className="chat-meta">
-                <span className="chat-role">{KIND_LABEL[entry.kind]}</span>
-                <span className="chat-time dim">{clock(entry.ts)}</span>
-              </div>
-              <div
-                className="chat-bubble"
-                onClick={entry.kind === 'reasoning' ? toggle : undefined}
-                title={entry.kind === 'reasoning' ? (folded ? '点击展开完整思考' : '点击收起') : undefined}
-              >
-                <div className="chat-text">
-                  {folded && text.length > FOLD_CHARS ? `${text.slice(0, FOLD_CHARS)}…` : text}
+        {toBlocks(kept).map((block) => {
+          if (block.kind === 'user') {
+            const { entry, text } = block.items[0]
+            return (
+              <Fragment key={block.key}>
+                <div className="chat-ask" title={clock(entry.ts) || undefined}>
+                  {ASK_ICON}
+                  <div className="chat-ask-text">{text}</div>
                 </div>
-                {entry.kind === 'reasoning' && (
-                  <div className="chat-reasoning-toggle">
-                    {folded ? '展开思考全文 ▼' : '收起思考 ▲'}
-                  </div>
-                )}
+                <ChatRefs text={text} cwd={tab?.cwd} />
+              </Fragment>
+            )
+          }
+          if (block.kind === 'reasoning') {
+            const { i, text } = block.items[0]
+            const open = openReasoning.has(i)
+            return (
+              <div key={block.key} className="chat-think">
+                <button
+                  type="button"
+                  className="chat-fold"
+                  onClick={() => toggleReasoning(i)}
+                  aria-expanded={open}
+                  title={open ? '点击收起' : '点击展开完整思考'}
+                >
+                  <FoldCaret open={open} />
+                  思考
+                </button>
+                {open ? <div className="chat-think-body">{text}</div> : null}
               </div>
-              {isUser ? <ChatRefs text={text} cwd={tab?.cwd} /> : null}
-            </div>
-          )
+            )
+          }
+          if (block.kind === 'tools') {
+            const open = openTools.has(block.key)
+            const toolCount = block.items.filter((item) => item.entry.kind === 'tool').length
+            const label = toolCount > 0 ? `执行工具 ${toolCount} 次` : `系统提示 ${block.items.length} 条`
+            return (
+              <div key={block.key} className="chat-tools">
+                <button
+                  type="button"
+                  className="chat-fold"
+                  onClick={() => toggleTools(block.key)}
+                  aria-expanded={open}
+                  title={open ? '点击收起' : '点击展开明细'}
+                >
+                  <FoldCaret open={open} />
+                  {label}
+                </button>
+                {open ? (
+                  <div className="chat-tool-list">
+                    {block.items.map(({ entry, i, text }) => (
+                      <div key={i} className="chat-tool-row" title={text}>
+                        <span className="chat-tool-ok" aria-hidden="true">
+                          <svg width="12" height="12" viewBox="0 0 16 16" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round">
+                            <path d="M3.5 8.5l3 3 6-6.5" />
+                          </svg>
+                        </span>
+                        <span className="chat-tool-name">
+                          {entry.kind === 'system' ? '系统提示' : entry.name ?? '工具'}
+                        </span>
+                        <span className="chat-tool-text">{text}</span>
+                      </div>
+                    ))}
+                  </div>
+                ) : null}
+              </div>
+            )
+          }
+          return <MarkdownView key={block.key} text={block.items[0].text} className="chat-md" />
         })}
         {page.truncated ? <div className="chat-empty dim">只展示了最近的部分正文</div> : null}
       </>
@@ -335,6 +464,25 @@ export function TranscriptModal(props: Props): JSX.Element {
       <div className="picker-head">
         <h2>{props.title}</h2>
         <span className="hint">{props.subtitle}</span>
+        <span className="spacer" />
+        <button
+          type="button"
+          className={`chat-toggle ${showReasoning ? 'on' : ''}`}
+          onClick={() => setShowReasoning(!showReasoning)}
+          aria-pressed={showReasoning}
+          title="思考：默认收起，点条目展开"
+        >
+          思考
+        </button>
+        <button
+          type="button"
+          className={`chat-toggle ${showTools ? 'on' : ''}`}
+          onClick={() => setShowTools(!showTools)}
+          aria-pressed={showTools}
+          title="工具调用与系统提示：默认只露折叠头，点开看明细"
+        >
+          工具
+        </button>
       </div>
       <div className="chat-tabs">
         {props.tabs.map((item) => (
@@ -349,24 +497,8 @@ export function TranscriptModal(props: Props): JSX.Element {
             {item.done ? <span className="tag">完成</span> : null}
           </button>
         ))}
-        <button
-          type="button"
-          className={`chat-toggle ${showReasoning ? 'on' : ''}`}
-          onClick={() => setShowReasoning(!showReasoning)}
-          title="思考结果：默认只露一截，点条目展开完整思考"
-        >
-          思考
-        </button>
-        <button
-          type="button"
-          className={`chat-toggle ${showTools ? 'on' : ''}`}
-          onClick={() => setShowTools(!showTools)}
-          title="工具调用明细：默认隐藏"
-        >
-          工具
-        </button>
       </div>
-      <div className="chat-body" onContextMenu={noteMenu.onContextMenu}>
+      <div className="chat-body" ref={bodyRef} onScroll={onBodyScroll} onContextMenu={noteMenu.onContextMenu}>
         {body()}
       </div>
       {noteMenu.menu}
@@ -383,6 +515,28 @@ export function TranscriptModal(props: Props): JSX.Element {
           )}
         </span>
         <span className="spacer" />
+        {taskDir ? (
+          <button
+            type="button"
+            title={`在资源管理器中打开任务所属目录：${taskDir}`}
+            onClick={() => {
+              void window.clichilds
+                .dirOpen(taskDir)
+                .catch((e: unknown) => toastFail(`打开任务目录失败：${ipcErrorText(e)}`))
+            }}
+          >
+            打开任务目录
+          </button>
+        ) : null}
+        {tab?.nativeSessionId ? (
+          <button
+            type="button"
+            title="复制该 CLI 的原生 session id"
+            onClick={() => void navigator.clipboard.writeText(tab.nativeSessionId ?? '')}
+          >
+            复制 id
+          </button>
+        ) : null}
         {props.onContinueOther && tab?.nativeSessionId ? (
           <button
             type="button"
@@ -390,16 +544,6 @@ export function TranscriptModal(props: Props): JSX.Element {
             onClick={() => props.onContinueOther?.(tab)}
           >
             使用其他 CLI 继续
-          </button>
-        ) : null}
-        {props.onResume || props.resumeDisabledReason ? (
-          <button
-            type="button"
-            disabled={!props.onResume || !!props.resumeDisabledReason}
-            title={props.resumeDisabledReason || '用该 CLI 的原生 resume 继续此会话'}
-            onClick={props.onResume}
-          >
-            继续此会话
           </button>
         ) : null}
         {props.onRemove ? (
@@ -412,12 +556,15 @@ export function TranscriptModal(props: Props): JSX.Element {
             移除记录
           </button>
         ) : null}
-        {tab?.nativeSessionId ? (
+        {props.onResume || props.resumeDisabledReason ? (
           <button
             type="button"
-            onClick={() => void navigator.clipboard.writeText(tab.nativeSessionId ?? '')}
+            className="primary"
+            disabled={!props.onResume || !!props.resumeDisabledReason}
+            title={props.resumeDisabledReason || '用该 CLI 的原生 resume 继续此会话'}
+            onClick={props.onResume}
           >
-            复制 id
+            继续此会话
           </button>
         ) : null}
       </div>

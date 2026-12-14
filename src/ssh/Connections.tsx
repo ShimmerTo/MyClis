@@ -7,6 +7,33 @@ import { pushSshToast, refreshSsh, saveSshAction, setSshUi, sshApi, useSshAction
 import { ConnectionPermissionsEditor } from './Grants'
 import { ActionFeedback, authKindLabel, Field, runtimeLabel, sshTarget } from './ui'
 
+/** SSH 页内联图标形状：24×24 细线，逐字取自 Octop 原型 assets/mock.js，颜色随 currentColor 联动。 */
+const SSH_ICON_PATHS = {
+  server: <><rect x="2" y="3" width="20" height="7" rx="2" /><rect x="2" y="14" width="20" height="7" rx="2" /><path d="M6 6.5h.01M6 17.5h.01" /></>,
+  shield: <><path d="M12 2 4 5v6c0 5 3.5 8.5 8 11 4.5-2.5 8-6 8-11V5z" /><path d="m9 12 2 2 4-4" /></>,
+  link: <><path d="M10 13a5 5 0 0 0 7.5.5l3-3a5 5 0 0 0-7-7l-1.7 1.7" /><path d="M14 11a5 5 0 0 0-7.5-.5l-3 3a5 5 0 0 0 7 7l1.7-1.7" /></>,
+  edit: <><path d="M11 4H4a2 2 0 0 0-2 2v14a2 2 0 0 0 2 2h14a2 2 0 0 0 2-2v-7" /><path d="M18.5 2.5a2.1 2.1 0 0 1 3 3L12 15l-4 1 1-4Z" /></>,
+  copy: <><rect x="9" y="9" width="12" height="12" rx="2" /><path d="M5 15H4a2 2 0 0 1-2-2V4a2 2 0 0 1 2-2h9a2 2 0 0 1 2 2v1" /></>,
+  trash: <><path d="M3 6h18M8 6V4a1 1 0 0 1 1-1h6a1 1 0 0 1 1 1v2M19 6l-1 14a2 2 0 0 1-2 2H8a2 2 0 0 1-2-2L5 6" /></>,
+  terminal: <><rect x="3" y="4" width="18" height="16" rx="2" /><path d="m7 9 3 3-3 3M13 15h4" /></>,
+  play: <><path d="m6 4 14 8-14 8V4z" /></>,
+  key: <><circle cx="8" cy="15" r="4" /><path d="m10.8 12.2 8-8 2 2-2 2 1.5 1.5-2.5 2.5-1.5-1.5-2 2" /></>
+}
+
+/** 渲染一个 SSH 内联图标；size 默认 14，图标盒/按钮可按需放大。 */
+function SshIcon({ name, size = 14 }: { name: keyof typeof SSH_ICON_PATHS; size?: number }): JSX.Element {
+  return <svg viewBox="0 0 24 24" width={size} height={size} fill="none" stroke="currentColor" strokeWidth="1.7" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true" focusable="false">{SSH_ICON_PATHS[name]}</svg>
+}
+
+/** 卡头状态标签：以卡片上全部运行时（含项目发起的连接）为准，按优先级给出语义色与文案。 */
+function sshCardStatus(runtimes: SshConnectionInfo[]): { tone: 'ok' | 'warn' | 'err' | 'idle'; text: string } {
+  if (runtimes.some((runtime) => runtime.state === 'connected')) return { tone: 'ok', text: '在线' }
+  if (runtimes.some((runtime) => runtime.state === 'failed')) return { tone: 'err', text: '连接失败' }
+  if (runtimes.some((runtime) => runtime.state === 'auth_required' || runtime.state === 'host_key_required')) return { tone: 'warn', text: '等待认证' }
+  if (runtimes.some((runtime) => runtime.state === 'connecting')) return { tone: 'warn', text: '连接中' }
+  return { tone: 'idle', text: '未测试' }
+}
+
 /** 新建 / 编辑 / 复制一台服务器的连接信息；保存只是写下来，不会去连，也不会给 AI 任何权限。 */
 export function SshConnectionEditor({ profile, duplicate, revision, onClose }: { profile?: SshProfile; duplicate?: SshProfile; revision: number; onClose: () => void }): JSX.Element {
   const source = profile ?? duplicate
@@ -146,10 +173,16 @@ function RuntimeRow({ runtime, snapshot, scopeName }: { runtime: SshConnectionIn
   </div>
 }
 
-/** 关联即授权：直接在卡片里勾选哪些项目的 AI 能用这台服务器，与 Database 一致；权限规则改到连接级一处设置。 */
-function ProjectLinks({ profile, snapshot, dirs, scopes }: { profile: SshProfile; snapshot: SshSnapshot; dirs: string[]; scopes: Map<string, SshScopeInfo | null> }): JSX.Element {
+/**
+ * 关联即授权：本组件只负责三个弹窗（关联项目勾选 / 权限设置 / 解除关联二次确认），
+ * 显隐由卡片传入；卡体「关联项目」kv 行与卡脚图标是打开入口，功能与文案逐字保留。
+ */
+function ProjectLinksDialogs({ profile, snapshot, dirs, scopes, linksOpen, onLinksOpenChange, grantOpen, onGrantOpenChange }: {
+  profile: SshProfile; snapshot: SshSnapshot; dirs: string[]; scopes: Map<string, SshScopeInfo | null>
+  linksOpen: boolean; onLinksOpenChange: (open: boolean) => void
+  grantOpen: boolean; onGrantOpenChange: (open: boolean) => void
+}): JSX.Element {
   const action = useSshAction()
-  const [setting, setSetting] = useState(false)
   const [unlinking, setUnlinking] = useState<{ scopeId: string; name: string } | null>(null)
   const scopeOfDir = (dir: string): SshScopeInfo | null | undefined => scopes.get(dir)
   const accessOf = (scope: SshScopeInfo | null | undefined) => scope ? snapshot.config.scopes.find((item) => item.scopeId === scope.scopeId) : undefined
@@ -164,33 +197,53 @@ function ProjectLinks({ profile, snapshot, dirs, scopes }: { profile: SshProfile
       setUnlinking(null)
     }, '已取消关联并收回使用权。')
   }
-  const linked = snapshot.config.scopes.filter((scope) => scope.connectionIds.includes(profile.id)).length
-  return <div className="ssh-projects">
-    <div className="ssh-project-line">
-      <strong>关联项目</strong>
-      <span className="ssh-muted">{linked ? `${linked} 个` : '还没关联；哪个项目的 AI 要用它，勾上即可'}</span>
-      <button type="button" onClick={() => setSetting(true)}>权限设置</button>
-    </div>
-    {!dirs.length && <p className="ssh-muted">还没有可选项目：在启动页添加工作目录后再来勾选。</p>}
-    <div className="ssh-project-checks">
-      {dirs.map((dir) => {
-        const scope = scopeOfDir(dir)
-        const access = accessOf(scope)
-        const checked = !!access?.connectionIds.includes(profile.id)
-        return <label key={dir} className="ssh-check" title={dir}>
-          <input type="checkbox" checked={checked} disabled={action.busy || !scope} onChange={(event) => {
-            if (!scope) return
-            if (event.target.checked) link(scope, scope.label)
-            else setUnlinking({ scopeId: scope.scopeId, name: dirBase(dir) })
-          }} />
-          <span>{dirBase(dir)}</span>
-          {checked && <span className={profile.commandPolicy === 'allow' ? 'ssh-tag ssh-warning' : 'ssh-tag'}>{profile.commandPolicy === 'allow' ? '不再询问（高风险）' : '每条都问'}{access?.defaultConnectionId === profile.id ? ' · 默认' : ''}</span>}
-          {!scope && <span className="ssh-muted">{scope === null ? '认不出这个目录，请确认项目还在' : '识别中…'}</span>}
-        </label>
-      })}
-    </div>
-    <ActionFeedback {...action} />
-    {setting && <ModalFrame title={`权限设置 · ${profile.name}`} className="ssh-grant-modal" backdropClose onClose={() => setSetting(false)}>
+  const linkedScopes = snapshot.config.scopes.filter((scope) => scope.connectionIds.includes(profile.id))
+  const linked = linkedScopes.length
+  return <>
+    {linksOpen && <ModalFrame title={`关联项目 · ${profile.name}`} className="dir-access-modal" backdropClose onClose={() => onLinksOpenChange(false)}>
+      <div className="ssh-ui dir-access-dialog">
+        <p className="dir-access-hint">勾选允许使用这台服务器的项目。关联后这些项目的 AI 才能在授权范围内执行命令，权限规则按服务器统一设置。</p>
+        {!dirs.length && <p className="ssh-muted">还没有可选项目：在「工作目录」页添加目录后再来勾选。</p>}
+        {dirs.length > 0 && <div className="dir-access-list" role="group" aria-label="项目列表">
+          {dirs.map((dir) => {
+            const scope = scopeOfDir(dir)
+            const access = accessOf(scope)
+            const checked = !!access?.connectionIds.includes(profile.id)
+            return <label key={dir} className={`dir-access-item${checked ? ' checked' : ''}`} title={dir}>
+              <input type="checkbox" checked={checked} disabled={action.busy || !scope} onChange={(event) => {
+                if (!scope) return
+                if (event.target.checked) link(scope, scope.label)
+                else setUnlinking({ scopeId: scope.scopeId, name: dirBase(dir) })
+              }} />
+              <div className="dir-access-info">
+                <div className="dir-access-name">
+                  <strong>{dirBase(dir)}</strong>
+                  <span className="dir-access-target">{dir}</span>
+                </div>
+                <div className="dir-access-meta">
+                  {checked ? (
+                    <span className={profile.commandPolicy === 'allow' ? 'ssh-tag ssh-warning' : 'ssh-tag'}>
+                      {profile.commandPolicy === 'allow' ? '不再询问（高风险）' : '每条都问'}
+                      {access?.defaultConnectionId === profile.id ? ' · 默认' : ''}
+                    </span>
+                  ) : !scope ? (
+                    <span className="ssh-muted">{scope === null ? '认不出这个目录，请确认项目还在' : '识别中…'}</span>
+                  ) : null}
+                </div>
+              </div>
+            </label>
+          })}
+        </div>}
+        <ActionFeedback {...action} />
+        <div className="dir-access-footer">
+          <span className="hint">已关联 {linked} / {dirs.length} 个项目</span>
+          <span className="spacer" />
+          <button type="button" className="secondary" onClick={() => onGrantOpenChange(true)}>命令权限设置</button>
+          <button type="button" onClick={() => onLinksOpenChange(false)}>完成</button>
+        </div>
+      </div>
+    </ModalFrame>}
+    {grantOpen && <ModalFrame title={`权限设置 · ${profile.name}`} className="ssh-grant-modal" backdropClose onClose={() => onGrantOpenChange(false)}>
       <div className="ssh-ui"><ConnectionPermissionsEditor key={`${profile.id}:${profile.grantRevision}:${profile.commandPolicy}`} snapshot={snapshot} profile={profile} /></div>
     </ModalFrame>}
     {unlinking && <ModalFrame title="确认解除关联" onClose={() => setUnlinking(null)}>
@@ -202,7 +255,7 @@ function ProjectLinks({ profile, snapshot, dirs, scopes }: { profile: SshProfile
         <div className="ssh-actions"><button type="button" onClick={() => setUnlinking(null)}>先不解除</button><button className="danger" type="button" disabled={action.busy} onClick={() => unlink(unlinking.scopeId)}>确认解除</button></div>
       </div>
     </ModalFrame>}
-  </div>
+  </>
 }
 
 function ConnectionCard({ profile, snapshot, dirs, scopes, onEdit, onCopy }: {
@@ -211,6 +264,8 @@ function ConnectionCard({ profile, snapshot, dirs, scopes, onEdit, onCopy }: {
   const action = useSshAction()
   const [deleting, setDeleting] = useState(false)
   const [testing, setTesting] = useState(false)
+  const [linksOpen, setLinksOpen] = useState(false)
+  const [grantOpen, setGrantOpen] = useState(false)
   const runtimes = snapshot.connections.filter((runtime) => runtime.connectionId === profile.id)
   const humanRuntimes = runtimes.filter((runtime) => !runtime.scopeId)
   const connected = humanRuntimes.find((runtime) => runtime.state === 'connected')
@@ -248,15 +303,38 @@ function ConnectionCard({ profile, snapshot, dirs, scopes, onEdit, onCopy }: {
     }
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [humanSig, profile.name])
+  const linkedNames = scopesWithGrant.map((scope) => dirBase(scope.label)).filter(Boolean)
+  const status = sshCardStatus(runtimes)
   return <article className="unit-card ssh-connection-card">
-    <div className="unit-card-head"><b>{profile.name}</b><span className="ssh-tag">{profile.environment || '无备注'}</span></div>
-    <p className="ssh-identity">{profile.username}@{profile.host}:{profile.port} · {authKindLabel(profile.auth)}</p>
-    <ProjectLinks profile={profile} snapshot={snapshot} dirs={dirs} scopes={scopes} />
-    {runtimes.map((runtime) => <RuntimeRow key={runtime.id} runtime={runtime} snapshot={snapshot} scopeName={scopeName(runtime)} />)}
-    <div className="ssh-actions">
-      <button type="button" onClick={onEdit}>编辑</button>
-      <button type="button" onClick={onCopy}>复制</button>
-      <button className="primary" type="button" disabled={action.busy || testing} onClick={() => {
+    <div className="ssh-card-head">
+      <span className="ssh-icon-box"><SshIcon name="server" size={16} /></span>
+      <div className="ssh-card-title">
+        <b title={profile.name}>{profile.name}</b>
+        <span className="ssh-card-sub" title={`${profile.username}@${profile.host}:${profile.port}`}>{profile.username}@{profile.host}:{profile.port}</span>
+      </div>
+      <span className="spacer" />
+      <span className={`tag ssh-state-tag ssh-state-${status.tone}`}>{status.text}</span>
+    </div>
+    <div className="ssh-card-body">
+      <table className="kv ssh-kv"><tbody>
+        <tr><th>主机</th><td className="ssh-mono">{profile.username}@{profile.host}:{profile.port}</td></tr>
+        <tr><th>认证</th><td>{authKindLabel(profile.auth)}{profile.environment ? ` · ${profile.environment}` : ''}</td></tr>
+        <tr><th>关联项目</th><td>
+          <button type="button" className="ssh-link-cell" onClick={() => setLinksOpen(true)} title="查看或修改允许使用这台服务器的项目" aria-label={`关联项目：${linkedNames.length ? linkedNames.join('、') : '未关联'}，点击设置`}>
+            {linkedNames.length
+              ? <>{linkedNames.slice(0, 2).map((name, index) => <span className="chip ssh-chip" key={`${name}-${index}`} title={name}>{name}</span>)}{linkedNames.length > 2 && <span className="chip ssh-chip">等 {linkedNames.length} 个</span>}</>
+              : <span className="ssh-muted">未关联</span>}
+          </button>
+        </td></tr>
+      </tbody></table>
+      {(pending.length > 0 || active.length > 0) && <p className="ssh-pending-line">
+        {pending.length > 0 && <span className="tag ssh-state-tag ssh-state-warn">待批准 {pending.length} 条</span>}
+        {active.length > 0 && <span className="tag ssh-state-tag ssh-state-warn">正在执行 {active.length} 条</span>}
+      </p>}
+      {runtimes.map((runtime) => <RuntimeRow key={runtime.id} runtime={runtime} snapshot={snapshot} scopeName={scopeName(runtime)} />)}
+    </div>
+    <div className="ssh-card-foot">
+      <button type="button" className="ssh-foot-btn ssh-foot-btn-soft" disabled={action.busy || testing} onClick={() => {
         setTesting(true)
         void action.run(async () => {
           try {
@@ -272,8 +350,8 @@ function ConnectionCard({ profile, snapshot, dirs, scopes, onEdit, onCopy }: {
             await refreshSsh()
           } catch (cause: unknown) { setTesting(false); throw cause }
         })
-      }}>{testing ? <><span className="ssh-spinner" aria-hidden="true" />连接中…</> : '测试连接'}</button>
-      <button type="button" disabled={action.busy} onClick={() => {
+      }}>{testing ? <><span className="ssh-spinner" aria-hidden="true" />连接中…</> : <><SshIcon name="play" size={12} />测试连接</>}</button>
+      <button type="button" className="ssh-foot-btn" disabled={action.busy} onClick={() => {
         if (connected) { openTerminal(connected.id); return }
         // 还没连上：先补一次连接，等它连上后由上面的跟踪逻辑自动开终端（要密码/指纹时先在卡片里补齐）。
         wantTerminal.current = true
@@ -284,10 +362,16 @@ function ConnectionCard({ profile, snapshot, dirs, scopes, onEdit, onCopy }: {
           else { seenState.current.set(info.id, info.state); watching.current.add(info.id); pushSshToast('info', '请先在卡片里完成登录或确认服务器指纹，连上后会自动打开终端。') }
           await refreshSsh()
         })
-      }}>打开终端</button>
-      <button type="button" disabled={action.busy} onClick={() => setDeleting(true)}>删除</button>
+      }}><SshIcon name="terminal" size={12} />打开终端</button>
+      <span className="spacer" />
+      <button type="button" className="ssh-icon-btn" title="关联项目" aria-label="关联项目" onClick={() => setLinksOpen(true)}><SshIcon name="link" /></button>
+      <button type="button" className="ssh-icon-btn" title="权限设置" aria-label="权限设置" onClick={() => setGrantOpen(true)}><SshIcon name="shield" /></button>
+      <button type="button" className="ssh-icon-btn" title="编辑" aria-label="编辑" onClick={onEdit}><SshIcon name="edit" /></button>
+      <button type="button" className="ssh-icon-btn" title="复制" aria-label="复制" onClick={onCopy}><SshIcon name="copy" /></button>
+      <button type="button" className="ssh-icon-btn ssh-icon-danger" title="删除" aria-label="删除" onClick={() => setDeleting(true)}><SshIcon name="trash" /></button>
     </div>
     <ActionFeedback {...action} />
+    <ProjectLinksDialogs profile={profile} snapshot={snapshot} dirs={dirs} scopes={scopes} linksOpen={linksOpen} onLinksOpenChange={setLinksOpen} grantOpen={grantOpen} onGrantOpenChange={setGrantOpen} />
     {deleting && <ModalFrame title="确认删除这条连接" onClose={() => setDeleting(false)}><div className="ssh-ui">
       <p>{sshTarget(profile)}</p>
       <p className="ssh-warning">删掉之后：所有项目对它的访问授权会一起撤销，还没执行的申请作废，正在用的连接断开。已经发到服务器上执行的命令收不回来。</p>
@@ -301,11 +385,71 @@ function ConnectionCard({ profile, snapshot, dirs, scopes, onEdit, onCopy }: {
   </article>
 }
 
-/** 连接管理与人工终端入口：一台服务器一张卡片，各自成块；「项目的 AI 能不能用」在卡片的项目勾选里。 */
+/**
+ * 项目授权表：数据全部从 snapshot.config.scopes 推导，不新增后端字段。
+ * 主机列过滤掉指向已删除连接的幽灵 id；默认权限点开的是既有 ConnectionPermissionsEditor。
+ */
+function SshGrantsTable({ snapshot, onOpenGrant }: { snapshot: SshSnapshot; onOpenGrant: (profile: SshProfile) => void }): JSX.Element {
+  const connections = snapshot.config.connections
+  const rows = snapshot.config.scopes.map((scope) => {
+    const hosts = scope.connectionIds
+      .map((id) => connections.find((item) => item.id === id))
+      .filter((item): item is SshProfile => !!item)
+    const defaultProfile = hosts.find((item) => item.id === scope.defaultConnectionId)
+    const policy = defaultProfile ? (defaultProfile.commandPolicy === 'allow' ? '免审批（高风险）' : '需人工批准') : '未指定'
+    const tone = !defaultProfile ? 'idle' : defaultProfile.commandPolicy === 'allow' ? 'err' : 'warn'
+    // 没有默认连接时仍可点开权限设置：退到该 scope 第一台允许访问的主机，但不改变「未指定」文案
+    const grantTarget = defaultProfile ?? hosts[0]
+    return { key: scope.scopeId, project: dirBase(scope.label) || scope.label, fullPath: scope.label, hosts, grantTarget, policy, tone }
+  })
+  return <section className="unit-card ssh-grants-card">
+    <div className="ssh-card-head ssh-grants-head">
+      <span className="ssh-icon-box"><SshIcon name="shield" size={16} /></span>
+      <div className="ssh-card-title">
+        <h3>项目授权</h3>
+        <span className="ssh-card-sub">哪个项目的 AI 可以用哪台服务器；非只读或受限操作申请人工批准</span>
+      </div>
+    </div>
+    {!rows.length
+      ? <div className="empty ssh-grants-empty">还没有项目授权记录。先到「工作目录」页添加项目，再回到这里关联服务器。</div>
+      : <div className="ssh-grants-body">
+          <table className="ssh-grant-table">
+            <thead><tr><th>项目</th><th>允许访问的主机</th><th>默认权限</th><th aria-label="操作" /></tr></thead>
+            <tbody>
+              {rows.map((row) => <tr key={row.key}>
+                <td className="ssh-grant-project" title={row.fullPath}>{row.project}</td>
+                <td>
+                  {row.hosts.length
+                    ? <span className="ssh-host-tags">{row.hosts.map((host) => <span className="tag ssh-state-tag ssh-host-tag" key={host.id} title={`${host.username}@${host.host}:${host.port}`}>{host.name}</span>)}</span>
+                    : <span className="ssh-muted">未关联</span>}
+                </td>
+                <td>
+                  <button type="button" className="ssh-grant-policy" disabled={!row.grantTarget} onClick={() => row.grantTarget && onOpenGrant(row.grantTarget)} title={row.grantTarget ? `打开 ${row.grantTarget.name} 的权限设置` : '没有可设置的连接'}>
+                    <span className={`tag ssh-state-tag ssh-state-${row.tone}`}>{row.policy}</span>
+                  </button>
+                </td>
+                <td className="ssh-grant-actions">
+                  <button type="button" className="ssh-icon-btn" disabled={!row.grantTarget} title="权限设置" aria-label={`打开 ${row.grantTarget?.name ?? ''} 的权限设置`} onClick={() => row.grantTarget && onOpenGrant(row.grantTarget)}><SshIcon name="key" /></button>
+                </td>
+              </tr>)}
+              <tr className="ssh-grant-unassigned">
+                <td className="ssh-grant-project">未分配项目</td>
+                <td><span className="ssh-muted">—</span></td>
+                <td><span className="tag ssh-state-tag ssh-state-warn">需人工批准</span></td>
+                <td />
+              </tr>
+            </tbody>
+          </table>
+        </div>}
+  </section>
+}
+
+/** 连接管理与人工终端入口：三列服务器卡 + 底部项目授权表；「项目的 AI 能不能用」在卡片的项目弹窗与授权表里。 */
 export function SshConnections({ snapshot, dirs, scopes }: { snapshot: SshSnapshot; dirs: string[]; scopes: Map<string, SshScopeInfo | null> }): JSX.Element {
   const { ui } = useSshStore()
   const [editing, setEditing] = useState<{ id?: string; copy?: boolean }>()
   const [editorRevision, setEditorRevision] = useState(0)
+  const [grantProfile, setGrantProfile] = useState<SshProfile | null>(null)
   const target = snapshot.config.connections.find((item) => item.id === editing?.id)
   function openEditor(id?: string, copy?: boolean): void {
     setEditorRevision(snapshot.config.revision)
@@ -320,8 +464,12 @@ export function SshConnections({ snapshot, dirs, scopes }: { snapshot: SshSnapsh
   }, [ui.newConnection])
   // 新建入口只在整页的标题栏上：状态栏弹窗里不放，连接都在整页里建
   return <>
-    {!snapshot.config.connections.length && <p>还没有连接。新建一条只是记下来，不会去连服务器，也不会让 AI 能用。</p>}
+    {!snapshot.config.connections.length && <div className="empty ssh-connections-empty">还没有连接。新建一条只是记下来，不会去连服务器，也不会让 AI 能用。</div>}
     <div className="ssh-connections">{snapshot.config.connections.map((item) => <ConnectionCard key={item.id} profile={item} snapshot={snapshot} dirs={dirs} scopes={scopes} onEdit={() => openEditor(item.id)} onCopy={() => openEditor(item.id, true)} />)}</div>
+    <SshGrantsTable snapshot={snapshot} onOpenGrant={setGrantProfile} />
     {editing && (!editing.id || target) && <SshConnectionEditor key={`${editing.id ?? 'new'}:${!!editing.copy}:${editorRevision}`} profile={editing.copy ? undefined : target} duplicate={editing.copy ? target : undefined} revision={editorRevision} onClose={() => setEditing(undefined)} />}
+    {grantProfile && <ModalFrame title={`权限设置 · ${grantProfile.name}`} className="ssh-grant-modal" backdropClose onClose={() => setGrantProfile(null)}>
+      <div className="ssh-ui"><ConnectionPermissionsEditor key={`${grantProfile.id}:${grantProfile.grantRevision}:${grantProfile.commandPolicy}`} snapshot={snapshot} profile={grantProfile} /></div>
+    </ModalFrame>}
   </>
 }

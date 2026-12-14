@@ -1,14 +1,12 @@
 import { useCallback, useEffect, useState } from 'react'
 import type { MouseEvent as ReactMouseEvent } from 'react'
 import { createPortal } from 'react-dom'
-import type { NoteKind } from '@shared/types'
 import { toastOk, toastFail } from './ToastHost'
 
 /** 固定条目（变更文件行 / 产出产物行）：不依赖选区，右键就作用于这一条 */
 export interface NoteMenuTarget {
   /** 展示名，只用于提示文案 */
   label: string
-  kind: NoteKind
   /** 直接可用的内容（绝对路径或网址） */
   content?: string
   /** 需要主进程解析的仓库根相对路径（git 变更清单里的 path 就是这种） */

@@ -25,7 +25,7 @@ import { taskName } from '../../shared/sessionTitle'
 import { writeFileAtomic } from './atomic'
 import { addCandidate, findCandidate, listCandidates, updateCandidate, USER_PROFILE_CATEGORIES } from './candidates'
 import { searchMemoryFts } from './index'
-import { RULE_SOFT_MAX, SNAPSHOT_MAX_CHARS, USER_SOFT_MAX, WARN_GLOBAL_CHARS, WARN_PROJECT_CHARS } from './limits'
+import { RULE_SOFT_MAX, SNAPSHOT_MAX_CHARS, USER_SOFT_MAX, WARN_PROJECT_CHARS } from './limits'
 import { buildMemorySnapshot } from './snapshot'
 import {
   ensureMemoryFiles,
@@ -83,24 +83,21 @@ function writeRegistry(sessionsDir: string, reg: SessionRegistryFile): void {
 
 /** 记忆文件占用统计：只用于页面展示与告警，不参与写入是否成功的判断 */
 function usageOf(
-  globalText: string,
   projectText: string,
   userText: string,
   snapshotChars: number,
-  snapshotGlobalChars: number,
+  snapshotUserChars: number,
   snapshotTruncated: boolean
 ) {
   return {
-    globalChars: Array.from(globalText).length,
     projectChars: Array.from(projectText).length,
     userChars: Array.from(userText).length,
     warnUser: USER_SOFT_MAX,
     ruleSoftMax: RULE_SOFT_MAX,
-    warnGlobal: WARN_GLOBAL_CHARS,
     warnProject: WARN_PROJECT_CHARS,
     snapshotMax: SNAPSHOT_MAX_CHARS,
     snapshotChars,
-    snapshotGlobalChars,
+    snapshotGlobalChars: snapshotUserChars,
     snapshotTruncated
   }
 }
@@ -350,15 +347,14 @@ export async function getMemoryOverview(
   const storeReady = ensureMemoryStore(globalDir, projectDir || undefined, workDir || undefined)
   const entries = (storeReady ? listMemoryEntries(globalDir, workDir) : undefined)
     ?? legacyEntriesFromFiles(globalDir, projectDir, workDir)
-  const globalEntries = entries.filter((entry) => entry.scope === 'global' && entry.kind === 'pitfall')
   const projectEntries = entries.filter((entry) => entry.scope === 'project' && entry.kind === 'pitfall')
   const userEntries = entries.filter((entry) => entry.scope === 'global' && entry.kind === 'user')
   const tasksIndex = projectDir ? readSafe(join(projectDir, 'tasks', 'INDEX.md')) : ''
   const taskCount = projectDir ? listTaskArchiveFiles(projectDir).length : 0
   // 复用本次已读到的条目构造快照，避免为了统计再查一遍库
   const snapshot = workDir ? buildMemorySnapshot(cfg, workDir, 'full', entries) : { chars: 0, truncated: false }
-  // agy 的 rules 文件只承载全局层，页面需要分别给出两个口径，否则用户看到的数字和实际注入对不上
-  const globalSnapshot = workDir ? buildMemorySnapshot(cfg, workDir, 'global', entries) : { chars: 0 }
+  // agy 的 rules 文件只承载画像，页面需要分别给出两个口径，否则用户看到的数字和实际注入对不上
+  const userSnapshot = workDir ? buildMemorySnapshot(cfg, workDir, 'user', entries) : { chars: 0 }
 
   // 收集当前项目的未总结会话（status === 'pending'）、已总结会话（status === 'summarized'）和已跳过会话（status === 'skipped'），并按会话主标识做唯一性去重
   const pendingSessions: SessionMemoryRecord[] = []
@@ -437,18 +433,16 @@ export async function getMemoryOverview(
     globalDir,
     projectRootDir,
     currentProjectMemoryDir: projectDir,
-    globalEntries,
     projectEntries,
     userEntries,
     tasksIndex,
     taskCount,
     candidates: getMemoryCandidates(cfg, workDir),
     usage: usageOf(
-      flatText(globalEntries),
       flatText(projectEntries),
       flatText(userEntries),
       snapshot.chars,
-      globalSnapshot.chars,
+      userSnapshot.chars,
       snapshot.truncated
     ),
     pendingSessions,
@@ -551,11 +545,10 @@ export function getGlobalPendingMemoryCount(
 }
 
 
-/** 获取提供给 Agent 的热记忆上下文（全局+项目防错铁律以及近期任务索引） */
+/** 获取提供给 Agent 的热记忆上下文（用户画像、项目防错铁律以及近期任务索引） */
 export function getMemoryContext(cfg: AppConfig, workDir: string): {
   ok: boolean
   userProfile: string
-  globalPitfalls: string
   projectPitfalls: string
   tasksIndex: string
   /** 结构化条目：AI 可按 id 引用、编辑或删除 */
@@ -569,7 +562,6 @@ export function getMemoryContext(cfg: AppConfig, workDir: string): {
   const ready = ensureMemoryStore(globalDir, projectDir, workDir)
   const entries = (ready ? listMemoryEntries(globalDir, workDir) : undefined)
     ?? legacyEntriesFromFiles(globalDir, projectDir, workDir)
-  const globalEntries = entries.filter((entry) => entry.scope === 'global' && entry.kind === 'pitfall')
   const projectEntries = entries.filter((entry) => entry.scope === 'project' && entry.kind === 'pitfall')
   const userEntries = entries.filter((entry) => entry.scope === 'global' && entry.kind === 'user')
 
@@ -577,7 +569,6 @@ export function getMemoryContext(cfg: AppConfig, workDir: string): {
     ok: true,
     // 快照被截断时，画像只能通过这个端点补看，不能漏
     userProfile: renderEntriesMarkdown(userEntries, 'user'),
-    globalPitfalls: renderEntriesMarkdown(globalEntries, 'pitfall'),
     projectPitfalls: renderEntriesMarkdown(projectEntries, 'pitfall'),
     tasksIndex: readSafe(join(projectDir, 'tasks', 'INDEX.md')),
     entries,
@@ -674,10 +665,8 @@ export function searchMemory(cfg: AppConfig, workDir: string, query: string): Me
     if (results.length >= SEARCH_LIMIT) break
     const hay = `${entry.category} ${entry.content}`.toLowerCase()
     if (!hay.includes(q)) continue
-    const kindLabel = entry.kind === 'user' ? '用户画像' : entry.scope === 'project' ? '防错规则（项目）' : '防错规则（全局）'
-    const file = entry.scope === 'project'
-      ? join(projectDir, 'PITFALLS.md')
-      : entry.kind === 'user' ? join(globalDir, 'USER.md') : join(globalDir, 'PITFALLS.md')
+    const kindLabel = entry.kind === 'user' ? '用户画像' : '防错规则（项目）'
+    const file = entry.kind === 'user' ? join(globalDir, 'USER.md') : join(projectDir, 'PITFALLS.md')
     results.push({
       source: `${kindLabel}: ${entry.category}`,
       file,
@@ -757,6 +746,10 @@ export function saveMemoryEntry(
   }
   if (entry.kind === 'user' && entry.scope !== 'global') {
     return { ok: false, code: 'BAD_REQUEST', message: '用户画像只能存在全局层' }
+  }
+  // 全局规则层已移除：防错规则只能挂在项目下
+  if (entry.kind === 'pitfall' && entry.scope === 'global') {
+    return { ok: false, code: 'BAD_REQUEST', message: '防错规则只能存在项目层' }
   }
   if (typeof entry.content !== 'string' || !entry.content.trim()) {
     return { ok: false, code: 'BAD_REQUEST', message: '条目正文不能为空' }
@@ -844,6 +837,10 @@ export function replaceAllMemoryEntries(
       code: 'BAD_REQUEST',
       message: '用户画像不支持整组替换：请在记忆页逐条维护，或提交候选由用户确认'
     }
+  }
+  // 全局规则层已移除：整组替换只对项目防错规则开放
+  if (params.kind === 'pitfall' && params.scope === 'global') {
+    return { ok: false, count: 0, code: 'BAD_REQUEST', message: '防错规则只能存在项目层' }
   }
   if (params.scope === 'project' && !(params.workDir || '').trim()) {
     return { ok: false, count: 0, code: 'NO_WORKDIR', message: '项目条目缺少 workDir' }
@@ -964,7 +961,8 @@ export function resolveMemoryCandidate(
         workDir: params.workDir,
         category: candidate.category || '其他经验',
         rule: candidate.content,
-        scope: candidate.scope
+        // 旧候选池里可能残留 scope=global 的规则候选：规则层已移除，统一落到当前项目
+        scope: 'project'
       })
       if (!result.ok) return { ok: false, code: result.code || 'WRITE_FAILED', message: '规则没有写入' }
     } else {
@@ -1184,9 +1182,12 @@ ${summary.decisionsAndTodos}
   if (!indexContent.includes('| 日期 | 标签 | 任务摘要 | 详情文件 |')) {
     indexContent = `# 任务归档索引表 (Task Index)\n\n| 日期 | 标签 | 任务摘要 | 详情文件 |\n| :--- | :--- | :--- | :--- |\n`
   }
-  const tagList = summary.tags.map((t) => `\`${t}\``).join(', ')
-  const indexLine = `| ${today} | ${tagList} | ${summary.oneLineSummary.replace(/\|/g, '/')} | \`tasks/${fileName}\` |\n`
-  writeFileAtomic(indexPath, indexContent.trimEnd() + '\n' + indexLine)
+  const tagList = summary.tags.map((t) => `\`${singleLineCell(t)}\``).join(', ')
+  const indexLine = `| ${today} | ${tagList} | ${singleLineCell(summary.oneLineSummary)} | \`tasks/${fileName}\` |\n`
+  // 同一会话多轮归档会命中同一个详情文件：先删掉旧索引行再追加，避免 INDEX 出现重复行
+  const detailRef = `\`tasks/${fileName}\``
+  const keptLines = indexContent.split('\n').filter((line) => !line.includes(detailRef)).join('\n')
+  writeFileAtomic(indexPath, keptLines.trimEnd() + '\n' + indexLine)
 
   // 3. 若有对应 sessionId，自动将其标记为 summarized。
   // 归档文件已经落盘时，状态登记失败不能把整单报成写入失败 —— 否则 bridge 与编排基线会得出相反的结论。
@@ -1224,6 +1225,14 @@ function listTaskArchiveFiles(projectDir: string): string[] {
   } catch {
     return []
   }
+}
+
+/**
+ * 索引表格单元格：AI 生成的摘要可能带回车或竖线，直接拼进表格会把整张表打断。
+ */
+function singleLineCell(value: string): string {
+  const text = value.replace(/\r?\n+/g, ' ').replace(/\|/g, '/').replace(/\s+/g, ' ').trim()
+  return text || '-'
 }
 
 /** 解析归档的日期、摘要与标签：frontmatter 优先，其次文件名前缀与首个标题 */
@@ -1289,8 +1298,8 @@ function rebuildTaskIndex(tasksDir: string, files: Map<string, string>): void {
   const header = `# 任务归档索引表 (Task Index)\n\n| 日期 | 标签 | 任务摘要 | 详情文件 |\n| :--- | :--- | :--- | :--- |\n`
   const body = rows
     .map((row) => {
-      const tags = row.tags.map((tag) => `\`${tag}\``).join(', ')
-      return `| ${row.date} | ${tags} | ${row.summary.replace(/\|/g, '/')} | \`tasks/${row.name}\` |`
+      const tags = row.tags.map((tag) => `\`${singleLineCell(tag)}\``).join(', ')
+      return `| ${row.date} | ${tags} | ${singleLineCell(row.summary)} | \`tasks/${row.name}\` |`
     })
     .join('\n')
   writeFileAtomic(join(tasksDir, 'INDEX.md'), `${header}${body ? `${body}\n` : ''}`)
@@ -1485,6 +1494,7 @@ function dirKeyOf(dir: string): string {
 
 /**
  * 保存一次 AI 自主评价：只累计条目使用次数，不再生成或保存评价记录。
+ * 自主总结开启且来源为 self 时，会话仍是 pending 才顺带兜底标记为已总结，避免 AI 漏调状态接口。
  *
  * 使用次数统一按工作区会话 id（resume 后不变）归属：调用方传终端 id 或原生 id 时，
  * 这里用历史记录归一，并把同一会话的其它 id 作为别名一起回收，避免同一段对话被记两份。
@@ -1556,6 +1566,28 @@ export function addMemoryFeedback(
     matchedCount = usage.matched.length
     unmatchedCount = usage.unmatched.length
     usageRetained = usage.retained
+  }
+
+  // AI 自主总结兜底：只有会话仍是 pending 时才标记为已总结，避免覆盖 AI 主动判定的 skipped。
+  // AI 漏调 /memory/session-status 时用它把会话移出待总结列表；自主总结开关关闭时不生效。
+  if (source === 'self' && cfg.memory?.enabled === true && cfg.memory?.feedback?.autoSummary !== false) {
+    try {
+      const reg = readRegistry(join(projectDir, 'sessions'))
+      const inTerminalState = Object.entries(reg.sessions).some(
+        ([key, item]) =>
+          item &&
+          (sessionAliases.includes(key) ||
+            sessionAliases.includes(item.id) ||
+            (typeof item.nativeSessionId === 'string' && sessionAliases.includes(item.nativeSessionId))) &&
+          (item.status === 'summarized' || item.status === 'skipped')
+      )
+      if (!inTerminalState) {
+        // 注册表按终端会话 id 登记，用历史记录反查出的终端 id 才能命中
+        setSessionStatus(cfg, { workDir, sessionId: hist?.sessionId || workspaceSessionId, status: 'summarized' }, historyRecords)
+      }
+    } catch {
+      // 兜底失败不影响使用次数上报结果
+    }
   }
 
   return { ok: true, matchedCount, unmatchedCount, usageRetained }

@@ -1,14 +1,19 @@
 import { join } from 'path'
 import type { CliDetectedModel } from '../../shared/types'
 import { reserveFreePort } from './portpool'
-import { MODEL_TEST_PROMPT } from './types'
-import type { CliAdapter, DeliveryProfile } from './types'
+import { effortOptions, MODEL_TEST_PROMPT } from './types'
+import type { CliAdapter, CliTuning, DeliveryProfile } from './types'
 import { asRecord, contentText, num, scanHead, stamp, str, toolLine } from './transcript'
 
 const REASONING_KINDS = new Set(['reasoning_text'])
 
-function codebuddyFlags(model: string, permissionMode?: string): string[] {
-  const flags = model ? ['--model', model] : []
+/** codebuddy 的思考强度是 --effort；上下文窗口没有启动参数，不声明该项 */
+function codebuddyTuning(tuning?: CliTuning): string[] {
+  return tuning?.reasoningEffort ? ['--effort', tuning.reasoningEffort] : []
+}
+
+function codebuddyFlags(model: string, permissionMode?: string, tuning?: CliTuning): string[] {
+  const flags = [...(model ? ['--model', model] : []), ...codebuddyTuning(tuning)]
   const allowed = new Set(['plan', 'acceptEdits', 'auto', 'dontAsk', 'bypassPermissions'])
   const mode = str(permissionMode)
   return allowed.has(mode) ? [...flags, '--permission-mode', mode] : flags
@@ -63,13 +68,19 @@ export const codebuddyAdapter: CliAdapter = {
     { id: 'dontAsk', label: '不询问', description: '不弹出权限询问' },
     { id: 'bypassPermissions', label: '完全权限', description: '绕过权限检查', dangerous: true }
   ],
-  launchArgs: (bin, model, permissionMode, extraPrompt) => [bin, ...codebuddyFlags(model, permissionMode), ...codebuddyPrompt(extraPrompt)],
+  // 取值来自 codebuddy --help 的 --effort 说明
+  effortOptions: effortOptions(['minimal', 'low', 'medium', 'high', 'xhigh', 'max']),
+  launchArgs: (bin, model, permissionMode, extraPrompt, tuning) => [
+    bin,
+    ...codebuddyFlags(model, permissionMode, tuning),
+    ...codebuddyPrompt(extraPrompt)
+  ],
   sessionIdArgs: (sessionId) => ['--session-id', sessionId],
-  resumeArgs: (bin, model, permissionMode, sessionId, extraPrompt) => [
+  resumeArgs: (bin, model, permissionMode, sessionId, extraPrompt, tuning) => [
     bin,
     '--resume',
     sessionId,
-    ...codebuddyFlags(model, permissionMode),
+    ...codebuddyFlags(model, permissionMode, tuning),
     ...codebuddyPrompt(extraPrompt)
   ],
   skillTargets: (home) => [{ kind: 'skills', dir: join(home, '.codebuddy', 'skills') }],
@@ -101,13 +112,20 @@ export const codebuddyAdapter: CliAdapter = {
    * 「Currently supported: (...)」，那就是官方给出的可用清单。
    */
   modelCatalog: { args: (bin) => [bin, '--help'], parse: parseCodebuddyModels },
-  testArgs: (bin, model) => [bin, '-p', ...(model ? ['--model', model] : []), MODEL_TEST_PROMPT],
+  testArgs: (bin, model, tuning) => [
+    bin,
+    '-p',
+    ...(model ? ['--model', model] : []),
+    ...codebuddyTuning(tuning),
+    MODEL_TEST_PROMPT
+  ],
   // 一次性格式优化：headless 下工具调用必须预授权（-y），否则任务文件读不到任何内容
-  oneShotArgs: (bin, model, ref) => [
+  oneShotArgs: (bin, model, ref, tuning) => [
     bin,
     '-p',
     '--no-session-persistence',
     ...(model ? ['--model', model] : []),
+    ...codebuddyTuning(tuning),
     '-y',
     `${ref.lead} @${ref.file}`
   ],

@@ -50,9 +50,8 @@ export interface NotePathContext {
   distro?: string
 }
 
-/** 一条便签里「实际指向的文件」：file 类正文是路径，remark 类取关联产出 */
+/** 一条便签里「实际指向的文件」：只有产出备注带关联文档，普通文本便签不需要解析路径 */
 export function noteFilePathOf(note: Note): string | null {
-  if (note.kind === 'file') return note.content
   if (note.kind === 'remark') return note.remark?.path ?? null
   return null
 }

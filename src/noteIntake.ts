@@ -1,5 +1,6 @@
 import { useCallback, useState } from 'react'
 import type { ClipboardEvent as ReactClipboardEvent, DragEvent as ReactDragEvent } from 'react'
+import { markdownImagePath } from './notes'
 import { toast, toastOk, toastFail } from './components/ToastHost'
 
 function errorText(error: unknown): string {
@@ -8,6 +9,9 @@ function errorText(error: unknown): string {
     ''
   )
 }
+
+/** 图片扩展名：拖入/粘贴的图片写成 Markdown 图片内嵌，其余文件写成路径行 */
+const IMAGE_EXT = /\.(?:png|jpe?g|gif|webp|bmp|avif|svg)$/i
 
 export interface NoteIntake {
   /** 有文件悬停在目标上，用于高亮 */
@@ -32,25 +36,35 @@ export function useNoteIntake(workDir: string): NoteIntake {
   const [dragging, setDragging] = useState(false)
   const [busy, setBusy] = useState(false)
 
+  /**
+   * 文件与图片不再单列便签类型：统一落成一条文本便签，
+   * 图片写成 Markdown 图片语法直接内嵌预览，其它文件写成路径行。
+   */
   const addPaths = useCallback(
     async (paths: string[]): Promise<void> => {
       if (!workDir) {
         toastFail('没有可归属的工作目录')
         return
       }
-      let ok = 0
-      let firstError = ''
-      for (const path of paths) {
-        try {
-          await window.clichilds.notesAdd({ workDir, kind: 'file', content: path })
-          ok += 1
-        } catch (error) {
-          // 目录、不存在的路径都在这里被主进程挡下
-          if (!firstError) firstError = errorText(error)
-        }
+      const list: string[] = []
+      const seen = new Set<string>()
+      for (const raw of paths) {
+        const path = raw.trim()
+        if (!path || seen.has(path)) continue
+        seen.add(path)
+        list.push(path)
       }
-      if (ok > 0) toastOk(`已加入 ${ok} 条便签`)
-      if (firstError) toastFail(firstError)
+      if (list.length === 0) return
+      const content = list.map((path) => (IMAGE_EXT.test(path) ? markdownImagePath(path) : path)).join('\n')
+      const title = list.length === 1
+        ? (list[0].replace(/[\\/]+$/, '').split(/[\\/]/).pop() || '粘贴的文件')
+        : `粘贴的文件 ${list.length} 个`
+      try {
+        await window.clichilds.notesAdd({ workDir, kind: 'text', content, title })
+        toastOk(`已加入便签：${title}`)
+      } catch (error) {
+        toastFail(errorText(error))
+      }
     },
     [workDir]
   )

@@ -4,7 +4,6 @@ import './approval.css'
 /** 纯 UI 审批模型，不包含执行凭据、业务 API 或后端类型。 */
 export interface ApprovalViewModel {
   id: string
-  contextKey: string
   title: string
   sourceLabel: string
   contextItems: { label: string; value: string }[]

@@ -83,9 +83,9 @@ export function useTextFind(
     let overflowed = false
     const walker = document.createTreeWalker(container, NodeFilter.SHOW_TEXT, {
       acceptNode(node) {
-        // 行号不参与匹配，否则搜「1」会把所有行号算进来
+        // 行号与代码块复制按钮不参与匹配，避免误算命中数或跳到不可见按钮
         const parent = node.parentElement
-        return parent && !parent.closest('.explorer-line-num')
+        return parent && !parent.closest('.explorer-line-num') && !parent.closest('.md-code-copy-btn')
           ? NodeFilter.FILTER_ACCEPT
           : NodeFilter.FILTER_REJECT
       }

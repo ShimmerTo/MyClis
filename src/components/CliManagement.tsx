@@ -56,7 +56,7 @@ export function CliManagement({ status }: { status: CliStatus }): JSX.Element {
   return <div className="cli-management">
     <span>{status.envUnavailable ? '环境不可达（WSL 未就绪）' : status.version ? `当前 ${status.version}` : status.installed ? '当前版本未知' : '未安装'}</span>
     {status.latestVersion && !status.envUnavailable && <span className="hint">最新 {status.latestVersion}</span>}
-    {!status.envUnavailable && (!status.installed || status.updateAvailable || busy) && <button type="button" className={status.installed ? 'link cli-action' : undefined}
+    {status.canManage !== false && !status.envUnavailable && (!status.installed || status.updateAvailable || busy) && <button type="button" className={status.installed ? 'link cli-action' : undefined}
       disabled={busy || checking} aria-busy={busy} aria-label={busy ? '正在安装或升级' : status.installed ? '升级' : withNode ? '安装 Node.js 并安装' : '安装'}
       onClick={manage} title={withNode ? `先在 ${distroName} 内装好 Linux 版 Node.js，再安装本 CLI` : '点击后安装或升级此类 CLI，现有会话不关闭'}>
       {busy ? <span className="cli-action-spinner" aria-hidden="true" /> : status.installed ? '升级' : withNode ? '安装 Node.js 并安装' : '安装'}

@@ -1,12 +1,20 @@
 import { join } from 'path'
 import type { CliDetectedModel } from '../../shared/types'
-import { MODEL_TEST_PROMPT } from './types'
-import type { CliAdapter, DeliveryProfile } from './types'
+import { effortOptions, MODEL_TEST_PROMPT } from './types'
+import type { CliAdapter, CliTuning, DeliveryProfile } from './types'
 import { asRecord, num, stamp, str, toolLine, tryParse } from './transcript'
 
+/** 思考强度与上下文长度都走 codex 的 -c 配置覆盖（0.159.2 实测的配置键） */
+function codexTuning(tuning?: CliTuning): string[] {
+  const flags: string[] = []
+  if (tuning?.reasoningEffort) flags.push('-c', `model_reasoning_effort=${tuning.reasoningEffort}`)
+  if (tuning?.contextWindow) flags.push('-c', `model_context_window=${tuning.contextWindow}`)
+  return flags
+}
+
 /** 权限与模型的全局参数；codex 要求它们出现在 `resume` 子命令之前。 */
-function codexFlags(model: string, permissionMode = 'default'): string[] {
-  const flags = model ? ['--model', model] : []
+function codexFlags(model: string, permissionMode = 'default', tuning?: CliTuning): string[] {
+  const flags = [...(model ? ['--model', model] : []), ...codexTuning(tuning)]
   if (permissionMode === 'read-only') return [...flags, '--sandbox', 'read-only', '--ask-for-approval', 'on-request']
   if (permissionMode === 'approval') {
     return [...flags, '--sandbox', 'workspace-write', '--ask-for-approval', 'on-request']
@@ -79,15 +87,21 @@ export const codexAdapter: CliAdapter = {
     { id: 'workspace-full', label: '工作区完全', description: '可写工作区且不询问' },
     { id: 'full', label: '完全权限', description: '绕过批准与沙箱', dangerous: true }
   ],
-  launchArgs: (bin, model, permissionMode, extraPrompt) => [
+  // 可用档位来自 `codex debug models` 的 supported_reasoning_levels（按模型不同）
+  effortOptions: effortOptions(['low', 'medium', 'high', 'xhigh', 'max', 'ultra']),
+  contextWindow: {
+    placeholder: '如 272000',
+    hint: '覆盖模型的上下文窗口（tokens），留空 = 模型默认；只挡明显非法的值'
+  },
+  launchArgs: (bin, model, permissionMode, extraPrompt, tuning) => [
     bin,
-    ...codexFlags(model, permissionMode),
+    ...codexFlags(model, permissionMode, tuning),
     ...codexPrompt(extraPrompt)
   ],
   // codex 没有预分配 session id 的 flag（--session-id 只存在于 MCP 头里），只能事后观测
-  resumeArgs: (bin, model, permissionMode, sessionId, extraPrompt) => [
+  resumeArgs: (bin, model, permissionMode, sessionId, extraPrompt, tuning) => [
     bin,
-    ...codexFlags(model, permissionMode),
+    ...codexFlags(model, permissionMode, tuning),
     ...codexPrompt(extraPrompt),
     'resume',
     sessionId
@@ -118,15 +132,16 @@ export const codexAdapter: CliAdapter = {
   // 官方列模型：`codex debug models`（帮助里写的是 Render the raw model catalog as JSON）
   modelCatalog: { args: (bin) => [bin, 'debug', 'models'], parse: parseCodexModels },
   // exec 是非交互入口；工作目录可能在非 git 仓库下（测试跑在临时目录），要跳过仓库检查
-  testArgs: (bin, model) => [
+  testArgs: (bin, model, tuning) => [
     bin,
     'exec',
     '--skip-git-repo-check',
     ...(model ? ['--model', model] : []),
+    ...codexTuning(tuning),
     MODEL_TEST_PROMPT
   ],
   // 一次性格式优化：不依赖 @ 展开，read-only 沙箱允许模型自己用 shell 读任务文件
-  oneShotArgs: (bin, model, ref) => [
+  oneShotArgs: (bin, model, ref, tuning) => [
     bin,
     'exec',
     '--ephemeral',
@@ -134,6 +149,7 @@ export const codexAdapter: CliAdapter = {
     'read-only',
     '--skip-git-repo-check',
     ...(model ? ['--model', model] : []),
+    ...codexTuning(tuning),
     `${ref.lead} Use your shell tool to read ${ref.file}.`
   ],
   // 目录信任/继续提示一律回车取默认项；TERM=dumb 的 "Continue anyway? [y/N]" 要先答 y

@@ -1,13 +1,18 @@
 import { join } from 'path'
 import type { CliDetectedModel } from '../../shared/types'
-import { MODEL_TEST_PROMPT } from './types'
-import type { CliAdapter, DeliveryProfile } from './types'
+import { effortOptions, MODEL_TEST_PROMPT } from './types'
+import type { CliAdapter, CliTuning, DeliveryProfile } from './types'
 import { asRecord, contentText, num, scanHead, stamp, str, toolLine } from './transcript'
 
 const THINKING = new Set(['thinking'])
 
-function piFlags(model: string, permissionMode?: string): string[] {
-  const flags = model ? ['--model', model] : []
+/** pi 的思考强度是 --thinking（也可写成 --model provider/id:level）；上下文窗口只能由模型元数据决定 */
+function piTuning(tuning?: CliTuning): string[] {
+  return tuning?.reasoningEffort ? ['--thinking', tuning.reasoningEffort] : []
+}
+
+function piFlags(model: string, permissionMode?: string, tuning?: CliTuning): string[] {
+  const flags = [...(model ? ['--model', model] : []), ...piTuning(tuning)]
   if (permissionMode === 'approve') return [...flags, '-a']
   if (permissionMode === 'no_approve') return [...flags, '-na']
   if (permissionMode === 'readonly') return [...flags, '--tools', 'read,grep,find,ls']
@@ -66,15 +71,21 @@ export const piAdapter: CliAdapter = {
     { id: 'no_approve', label: '不信任目录', description: '本次运行忽略项目本地文件（-na）' },
     { id: 'readonly', label: '只读', description: '仅加载 read/grep/find/ls 工具，不改文件' }
   ],
+  // 取值来自 pi --help 的 --thinking
+  effortOptions: effortOptions(['off', 'minimal', 'low', 'medium', 'high', 'xhigh']),
   // --model 支持 provider/id 形式（如 openai/gpt-4o）
-  launchArgs: (bin, model, permissionMode, extraPrompt) => [bin, ...piFlags(model, permissionMode), ...piPrompt(extraPrompt)],
+  launchArgs: (bin, model, permissionMode, extraPrompt, tuning) => [
+    bin,
+    ...piFlags(model, permissionMode, tuning),
+    ...piPrompt(extraPrompt)
+  ],
   sessionIdArgs: (sessionId) => ['--session-id', sessionId],
   // Pi 用 --session 指定要接着写的会话，不新建
-  resumeArgs: (bin, model, permissionMode, sessionId, extraPrompt) => [
+  resumeArgs: (bin, model, permissionMode, sessionId, extraPrompt, tuning) => [
     bin,
     '--session',
     sessionId,
-    ...piFlags(model, permissionMode),
+    ...piFlags(model, permissionMode, tuning),
     ...piPrompt(extraPrompt)
   ],
   skillTargets: (home) => [{ kind: 'skills', dir: join(home, '.pi', 'agent', 'skills') }],
@@ -83,21 +94,23 @@ export const piAdapter: CliAdapter = {
   // 扩展的 tool_call 处理器只能 block，没有 allow 语义：上报归上报，裁决靠屏幕识别
   hookSupportsDecision: false,
   // -p 是非交互入口；测试不写会话，免得在会话目录里留下一堆 ping
-  testArgs: (bin, model) => [
+  testArgs: (bin, model, tuning) => [
     bin,
     '-p',
     '--no-session',
     ...(model ? ['--model', model] : []),
+    ...piTuning(tuning),
     MODEL_TEST_PROMPT
   ],
   // 一次性格式优化：@file 交给 CLI 原生内联，lead 必须是独立 argv，不能拼进同一参数
-  oneShotArgs: (bin, model, ref) => [
+  oneShotArgs: (bin, model, ref, tuning) => [
     bin,
     '-p',
     '--no-session',
     '--tools',
     'read,grep,find,ls',
     ...(model ? ['--model', model] : []),
+    ...piTuning(tuning),
     `@${ref.file}`,
     ref.lead
   ],

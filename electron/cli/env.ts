@@ -8,7 +8,8 @@
  * 已实测：主进程 fs 能直接读写 `\\wsl.localhost\<distro>\home\<user>`，
  * 所以 transcript / hooks.json 这些都不必绕道 wsl.exe。
  */
-import { execFile } from 'child_process'
+import { exec, execFile } from 'child_process'
+import { TextDecoder } from 'util'
 import { homedir } from 'os'
 import { join } from 'path'
 import type { TerminalKind } from '../../shared/types'
@@ -330,10 +331,32 @@ export function pickFailureLine(...outputs: string[]): string | undefined {
 }
 
 /**
+ * Windows 侧 cmd.exe 输出解码：CLI 自己多为 UTF-8，而 cmd 的报错（如「不是内部或外部命令」）
+ * 用系统 OEM 代码页，中文 Windows 是 GBK。
+ * 先复用 WSL 侧的 decodeWslText（BOM / UTF-16 / UTF-8 有损解码，绝不抛），
+ * 只有它解出大量替换符时才说明整段是 GBK 中文，改用 GBK —— 实测 GBK 中文报错替换符
+ * 占比 0.71、UTF-8 中文混入一两个脏字节只有 0.2~0.33，用 0.5 分界两者都能正确保留。
+ * 这样既不会把中文报错显示成乱码，也不会因为一处脏字节毁掉整份模型列表。
+ */
+function decodeWindowsText(buf: Buffer): string {
+  const text = decodeWslText(buf)
+  if (text.length === 0) return text
+  const bad = (text.match(/\uFFFD/g) ?? []).length
+  if (bad / text.length <= 0.5) return text
+  // 该构建万一不认 gbk 也不能抛异常，否则 execInEnv 的 Promise 会一直挂着
+  try {
+    return new TextDecoder('gbk').decode(buf)
+  } catch {
+    return buf.toString('latin1')
+  }
+}
+
+/**
  * 在指定环境里跑一行 shell：Windows 走 cmd.exe，WSL 走发行版 bash。
  * 进发行版时会先套上一段环境引导（见 wslenv.ts），把 nvm 这类只在交互 shell 里才加载的
  * 工具链拉起来 —— 不做这一步，用户在自己终端里装好的 node 在这里一律探测不到。
- * 输出按 UTF-8/UTF-16 自适应解码（wsl.exe 自己的报错是 UTF-16，bash 的输出是 UTF-8）。
+ * WSL 输出按 UTF-8/UTF-16 自适应解码（wsl.exe 自己的报错是 UTF-16，bash 的输出是 UTF-8）；
+ * Windows 输出由 decodeWindowsText 兼容 cmd 的 GBK 报错。
  * 不抛异常，退出码与 stderr 都原样交回，由调用方决定怎么如实报告。
  */
 export function execInEnv(
@@ -343,21 +366,29 @@ export function execInEnv(
 ): Promise<{ code: number | null; stdout: string; stderr: string; timedOut: boolean }> {
   return new Promise((resolve) => {
     const wsl = env.runtime === 'wsl'
-    const cmd = wsl ? 'wsl.exe' : 'cmd.exe'
-    const args = wsl
-      ? [...(env.distro ? ['-d', env.distro] : []), '-e', 'bash', '-lc', wrapForWsl(line)]
-      : ['/d', '/s', '/c', line]
-    execFile(cmd, args, { windowsHide, timeout: timeoutMs, encoding: 'buffer', maxBuffer: 4 << 20 }, (err, stdout, stderr) => {
-      const wrap = (value: unknown): string =>
-        decodeWslText(Buffer.isBuffer(value) ? value : Buffer.from(String(value ?? '')))
+    const opts = { windowsHide, timeout: timeoutMs, encoding: 'buffer' as const, maxBuffer: 4 << 20 }
+    const done = (err: unknown, stdout: unknown, stderr: unknown): void => {
+      const wrap = (value: unknown): string => {
+        const buf = Buffer.isBuffer(value) ? value : Buffer.from(String(value ?? ''))
+        return wsl ? decodeWslText(buf) : decodeWindowsText(buf)
+      }
       const failure = err as (NodeJS.ErrnoException & { killed?: boolean }) | null
       resolve({
         code: typeof failure?.code === 'number' ? failure.code : err ? 1 : 0,
         stdout: wrap(stdout),
         stderr: wrap(stderr),
-        timedOut: Boolean(err?.killed)
+        timedOut: Boolean(failure?.killed)
       })
-    })
+    }
+    if (wsl) {
+      // WSL 分支保持原样：wsl.exe -e bash -lc <环境引导 + 业务行>
+      execFile('wsl.exe', [...(env.distro ? ['-d', env.distro] : []), '-e', 'bash', '-lc', wrapForWsl(line)], opts, done)
+    } else {
+      // Windows 走 shell:true：execFile('cmd.exe', ['/d','/s','/c', line]) 会让 Node 再给 line 包一层引号，
+      // cmd 的 /s 二次剥离后命令名变成 '\"<bin>\"'，实测连 CLI 都起不来（agy models 报 GBK 乱码）。
+      // 与 cli/oneshot.ts 的 Windows 分支同口径，line 由 quoteArg 按 cmd 规则包好即可。
+      exec(line, opts, done)
+    }
   })
 }
 

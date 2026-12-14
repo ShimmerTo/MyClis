@@ -1,40 +1,12 @@
 import { useEffect, useState } from 'react'
-import type { DbHistoryRecord, DbProfile, DbSnapshot } from '@shared/database'
+import type { DbHistoryRecord, DbProfile } from '@shared/database'
 import { ShellRail, type View } from '../components/AppShell'
 import { useSettings } from '../store'
 import { formatLocalDate, ModalFrame } from '../components/approval'
-import { setSshUi, useSshStore } from '../ssh/store'
-import { ConnectionEditor, kindLabels } from './ConnectionEditor'
-import DatabaseManager from './DatabaseManager'
-import { refreshDatabase, requestKey, saveDatabase, stateLabels, useDatabase, useDatabaseAction } from './store'
+import { ConnectionEditor } from './ConnectionEditor'
+import DatabaseWorkspace from './DatabaseWorkspace'
+import { refreshDatabase, requestKey, stateLabels, useDatabase, useDatabaseAction } from './store'
 import './database.css'
-
-function ConnectionCard({ profile, snapshot, projects, projectsHint, onEdit, onCopy, onManage }: { profile: DbProfile; snapshot: DbSnapshot; projects: { scopeId: string; label: string }[]; projectsHint: string; onEdit: () => void; onCopy: () => void; onManage: () => void }): JSX.Element {
-  const action = useDatabaseAction(), ssh = useSshStore()
-  const [deleting, setDeleting] = useState(false), [testing, setTesting] = useState(false)
-  const test = snapshot.tests.find(test => test.connectionId === profile.id)
-  const sshProfile = ssh.snapshot?.config.connections.find(item => item.id === profile.sshConnectionId)
-  const challenges = ssh.snapshot?.challenges.filter(item => item.connectionId === profile.sshConnectionId) ?? []
-  return <article className="unit-card db-card">
-    <div className="unit-card-head"><b>{profile.name}</b><span className="hint">{kindLabels[profile.kind]}</span>{profile.tls && <span className="hint">TLS</span>}</div>
-    <p className="path">{profile.kind === 'sqlite' ? profile.filename : `${profile.username}@${profile.host}:${profile.port} / ${profile.database}`}</p>
-    <p className="hint">{profile.sshConnectionId ? `SSH · ${sshProfile?.name ?? '连接已删除，请重新配置'}` : profile.kind === 'sqlite' ? '本机文件' : '直接连接'}</p>
-    <p className="hint">{profile.approvalTables.length ? `查询需批准：${profile.approvalTables.join('、')}` : 'SELECT 默认允许'} · 其他操作逐次批准</p>
-    <div className="db-projects" aria-label={`${profile.name} 关联项目`}>
-      {!projects.length && projectsHint && <span className="hint">{projectsHint}</span>}
-      {projects.map(project => <label key={project.scopeId} className="db-check" title={project.label}>
-        <input type="checkbox" disabled={action.busy} checked={snapshot.config.scopes.find(scope => scope.scopeId === project.scopeId)?.connectionIds.includes(profile.id) ?? false}
-          onChange={event => { const enabled = event.target.checked; void action.run(() => saveDatabase({ type: 'setAccess', connectionId: profile.id, scopeId: project.scopeId, scopeLabel: project.label, enabled }, snapshot.config.revision)) }} />
-        {project.label.replace(/[\\/]+$/, '').split(/[\\/]/).pop()}
-      </label>)}
-    </div>
-    {test && <p role="status" className={test.ok ? 'db-success' : 'error'}>{test.ok ? `连接成功 · ${test.durationMs} ms` : test.error?.message ?? '连接失败'}</p>}
-    {challenges.map(challenge => <button key={challenge.id} type="button" onClick={() => setSshUi({ challengeId: challenge.id })}>{challenge.kind === 'host_key' ? '确认 SSH 指纹' : '输入 SSH 密码或口令'}</button>)}
-    {action.error && <p role="alert" className="error">{action.error}</p>}
-    <div className="db-actions"><button className="primary" disabled={action.busy} onClick={onManage}>管理面板</button><button disabled={action.busy} onClick={() => { setTesting(true); void action.run(async () => { await window.clichilds.database.testConnection(profile.id); await refreshDatabase() }).finally(() => setTesting(false)) }}>{testing && <span className="db-spinner" />}{action.busy ? '处理中…' : '测试连接'}</button><button disabled={action.busy} onClick={onEdit}>编辑</button><button disabled={action.busy} onClick={onCopy}>复制</button><button disabled={action.busy} onClick={() => setDeleting(true)}>删除</button></div>
-    {deleting && <ModalFrame title="删除 Database 连接" onClose={() => setDeleting(false)}><p>删除「{profile.name}」及其项目关联？未执行的申请将作废，不会删除数据库本身。</p>{action.error && <p className="error">{action.error}</p>}<div className="db-actions"><button onClick={() => setDeleting(false)}>取消</button><button className="danger" disabled={action.busy} onClick={() => { void action.run(async () => { await saveDatabase({ type: 'deleteConnection', connectionId: profile.id }, snapshot.config.revision); setDeleting(false) }) }}>确认删除连接</button></div></ModalFrame>}
-  </article>
-}
 
 /** 审批记录入口：数字是已留档的记录条数，有待批准时另标一笔。 */
 function HistoryTrigger({ history, pending }: { history: DbHistoryRecord[]; pending: number }): JSX.Element {
@@ -85,7 +57,7 @@ function HistoryList({ history }: { history: DbHistoryRecord[] }): JSX.Element {
 
 /**
  * Database 的内容部分：导航页与终端界面的状态栏弹窗共用，
- * 弹窗里也要能增删改连接、勾项目、开管理面板、查审批记录（与 SSH 一个口径）。
+ * 弹窗里也要能增删改连接、勾项目、写 SQL、查审批记录（与 SSH 一个口径）。
  * standalone：作为整页出现，带自己的标题栏；弹窗里只给内容区 + 一行操作，
  * 不再把整页的标题和说明塞进去（弹窗标题由 ModalFrame 给）。
  * 新建入口只在整页标题栏上，弹窗里不放（与 SSH 一个口径）。
@@ -93,7 +65,6 @@ function HistoryList({ history }: { history: DbHistoryRecord[] }): JSX.Element {
 export function DatabasePageContent({ workDir, standalone }: { workDir?: string; standalone?: boolean }): JSX.Element {
   const { cfg, setCfg, loadError } = useSettings(), { snapshot, error } = useDatabase()
   const [editor, setEditor] = useState<{ mode: 'new' } | { mode: 'edit'; profile: DbProfile } | { mode: 'copy'; profile: DbProfile } | null>(null)
-  const [managerId, setManagerId] = useState<string>()
   const [projects, setProjects] = useState<{ scopeId: string; label: string }[]>([])
   // 解析失败的工作目录：只在没有任何可用项目时用次级文案说明，不恢复页面级错误
   const [scopeFailures, setScopeFailures] = useState<string[]>([])
@@ -123,7 +94,8 @@ export function DatabasePageContent({ workDir, standalone }: { workDir?: string;
   }, [dirs])
   if (!cfg) return <div className="boot">{loadError || '加载中…'}</div>
   const pending = snapshot?.requests.filter(request => request.state === 'pending_approval').length ?? 0
-  const manager = snapshot?.config.connections.find(profile => profile.id === managerId)
+  // 「可用」只认最近一次测试成功的连接：没有测试数据就不显示这个胶囊，避免编数字
+  const healthy = snapshot ? new Set(snapshot.tests.filter(test => test.ok).map(test => test.connectionId)).size : 0
   const actions = <>
     {snapshot && <HistoryTrigger history={snapshot.history} pending={pending} />}
     {standalone && <button className="primary" disabled={!snapshot || !!snapshot.error} onClick={() => setEditor({ mode: 'new' })}>新建连接</button>}
@@ -141,17 +113,23 @@ export function DatabasePageContent({ workDir, standalone }: { workDir?: string;
         <div className="shell-header-title">
           <h1>Database</h1>
         </div>
-        <p className="sub">管理数据库连接，勾选允许主 CLI 使用的项目</p>
+        <p className="sub">管理数据库连接、编写并执行 SQL、浏览查询结果</p>
       </div>
       <span className="spacer" />
+      {healthy > 0 && <span className="chip ok"><span className="db-dot ok" />{healthy} 个连接可用</span>}
       {actions}
     </header>}
     <div className="shell-pane">
       {/* 弹窗里只给这一行操作：审批记录不能丢，但不带整页的标题与说明 */}
       {!standalone && <div className="db-tools">{actions}</div>}
       {(error || snapshot?.error || action.error) && <p className="error" role="alert">{error || snapshot?.error?.message || action.error} <button onClick={() => { void refreshDatabase() }}>刷新</button></p>}
-      {manager ? <DatabaseManager key={`${manager.id}:${manager.revision}`} profile={manager} onBack={() => setManagerId(undefined)} /> : !snapshot ? <div className="empty">正在读取数据库配置…</div> :
-        <div className="db-grid">{snapshot.config.connections.map(profile => <ConnectionCard key={profile.id} profile={profile} snapshot={snapshot} projects={projects} projectsHint={projectsHint} onEdit={() => setEditor({ mode: 'edit', profile })} onCopy={() => setEditor({ mode: 'copy', profile })} onManage={() => setManagerId(profile.id)} />)}</div>}
+      {!snapshot ? <div className="empty">正在读取数据库配置…</div> : <DatabaseWorkspace
+        snapshot={snapshot}
+        projects={projects}
+        projectsHint={projectsHint}
+        onEdit={profile => setEditor({ mode: 'edit', profile })}
+        onCopy={profile => setEditor({ mode: 'copy', profile })}
+      />}
     </div>
     {editor && snapshot && <ConnectionEditor key={`${editor.mode}:${editor.mode !== 'new' ? editor.profile.id : ''}:${snapshot.config.revision}`} profile={editor.mode === 'edit' ? editor.profile : undefined} duplicate={editor.mode === 'copy' ? editor.profile : undefined} revision={snapshot.config.revision} onClose={() => setEditor(null)} />}
   </div>

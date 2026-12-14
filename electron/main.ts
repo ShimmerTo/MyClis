@@ -2,17 +2,15 @@ import { app, BrowserWindow, dialog, Menu, nativeImage, Tray } from 'electron'
 import { join } from 'path'
 import { expandCodebuddyPortPool } from './cli/portpool'
 import { getTerminalManager, getUpdateManager, registerIpc } from './ipc'
-import { registerNotesScheme } from './notes/assets'
 import { registerOutputsScheme } from './outputs/protocol'
 import { registerExplorerScheme } from './explorer'
 import { loadConfig } from './config/store'
 import { dataDirectoryErrorMessage, initializeDataDirectory } from './config/dataDirectory'
 import { shutdownPromptOptimizer } from './prompts/optimize'
+import { applyUiZoom } from './uiZoom'
 import { CH, type ThemeKind } from '../shared/types'
 
 Menu.setApplicationMenu(null)
-// 自定义协议必须赶在 app ready 之前登记为特权 scheme（bypassCSP / stream 等）
-registerNotesScheme()
 // 产出视频的播放地址（clichilds-output://）同样是特权 scheme
 registerOutputsScheme()
 // 资源管理器媒体预览协议（clichilds-preview://）登记为特权 scheme
@@ -54,12 +52,12 @@ function createWindow(): void {
       nodeIntegration: false,
       sandbox: false,
       // Chromium 内置 PDF 查看器是个插件：不开这个，iframe 里的 pdf 会空白或直接下载。
-      // 便签的文件预览靠它（另一条前提是 CSP 放行 clichilds-note:）。
       plugins: true,
       // 最小化/被遮挡时也要继续刷新终端与计时，否则 rAF 与 setInterval 一起被冻住
       backgroundThrottling: false
     }
   })
+  applyUiZoom(win)
 
   win.on('maximize', () => {
     win?.webContents.send(CH.windowMaximizedChange, true)
@@ -80,12 +78,11 @@ function createWindow(): void {
     win.loadFile(join(__dirname, '../renderer/index.html'))
   }
 
-  // 兜底：只允许停在渲染层自己的地址与便签的自定义协议上。拖放或链接一旦触发导航，
+  // 兜底：只允许停在渲染层自己的地址与产物播放协议上。拖放或链接一旦触发导航，
   // 整个界面会被目标文件顶掉，而本应用没有地址栏与菜单可以退回来。
   win.webContents.on('will-navigate', (event, url) => {
     const devUrl = process.env['ELECTRON_RENDERER_URL']
     if (devUrl && url.startsWith(devUrl)) return
-    if (url.startsWith('clichilds-note:')) return
     // 视频产物的播放地址：<video> 的资源加载不算导航，但拖拽/链接落到它上面时不能顶掉界面
     if (url.startsWith('clichilds-output:')) return
     event.preventDefault()

@@ -20,10 +20,8 @@ import type {
 import { USER_PROFILE_CATEGORIES } from './candidates'
 import { writeFileAtomic } from './atomic'
 import {
-  DEFAULT_GLOBAL_PITFALLS_HEADER,
   DEFAULT_PROJECT_PITFALLS_HEADER,
   DEFAULT_USER_PROFILE,
-  LEGACY_GLOBAL_PITFALLS_TEMPLATE,
   getLegacyHashProjectFolderSlug,
   getLegacyProjectFolderSlug,
   getProjectFolderSlug,
@@ -283,6 +281,31 @@ function metaDel(db: SqliteDb, key: string): void {
   db.prepare('DELETE FROM memory_meta WHERE key = ?').run(key)
 }
 
+/**
+ * 全局规则层已废弃：一次性删除库里残留的全局防错规则条目及其使用记录。
+ * 用 meta 标记保证只跑一次；项目规则与用户画像（kind = user）都不受影响。
+ */
+function purgeGlobalPitfallEntries(db: SqliteDb): void {
+  const key = 'purge:global-pitfall'
+  if (metaGet(db, key) === '1') return
+  try {
+    const run = db.transaction(() => {
+      db.prepare(
+        "DELETE FROM memory_usage WHERE entry_id IN (SELECT id FROM memory_entries WHERE scope = 'global' AND kind = 'pitfall')"
+      ).run()
+      db.prepare("DELETE FROM memory_entries WHERE scope = 'global' AND kind = 'pitfall'").run()
+      // 该组已不存在，镜像相关的元数据一并清掉，避免继续参与同步判定
+      for (const prefix of ['imported', 'mirror-ok', 'mirror-block', 'mirror-conflict', 'ever-mirrored', 'mirror-hash']) {
+        db.prepare('DELETE FROM memory_meta WHERE key = ?').run(`${prefix}:global::pitfall`)
+      }
+      metaSet(db, key, '1')
+    })
+    run()
+  } catch (error) {
+    console.error('清理全局规则条目失败', error)
+  }
+}
+
 function countEntries(db: SqliteDb, scope: MemoryScope, projectKey: string, kind: MemoryEntryKind): number {
   const row = db
     .prepare('SELECT COUNT(*) AS n FROM memory_entries WHERE scope = ? AND project_key = ? AND kind = ?')
@@ -377,12 +400,9 @@ function hasSubstantiveText(text: string): boolean {
 /** 程序自带模板只有说明与空分组，不属于用户数据：允许直接标记完成 */
 function isBuiltinTemplate(text: string): boolean {
   const normalized = text.replace(/\r\n?/g, '\n').trim()
-  return [
-    DEFAULT_GLOBAL_PITFALLS_HEADER,
-    LEGACY_GLOBAL_PITFALLS_TEMPLATE,
-    DEFAULT_PROJECT_PITFALLS_HEADER,
-    DEFAULT_USER_PROFILE
-  ].some((template) => template.replace(/\r\n?/g, '\n').trim() === normalized)
+  return [DEFAULT_PROJECT_PITFALLS_HEADER, DEFAULT_USER_PROFILE].some(
+    (template) => template.replace(/\r\n?/g, '\n').trim() === normalized
+  )
 }
 
 /** 旧版「目录名键 → 实际项目」的归属登记：同名目录第二次认领时标为歧义，不能再猜 */
@@ -810,6 +830,8 @@ export function ensureMemoryStore(globalDir: string, projectDir?: string, workDi
   const db = openDb(globalDir)
   if (!db) return false
   try {
+    // 全局规则层已移除：先清掉旧库里的全局规则条目，后续同步只剩画像与项目规则两组
+    purgeGlobalPitfallEntries(db)
     // 目录与 project_key 的旧版迁移必须先于同步：否则同步会把旧数据当成「另一个项目」而看不见
     if (projectDir && workDir) {
       // ensureMemoryFiles 通常先于本函数执行，旧目录此时已被收编：认领事实由标记文件带过来
@@ -821,15 +843,13 @@ export function ensureMemoryStore(globalDir: string, projectDir?: string, workDi
     }
     if (projectDir) migrateLegacyProjectDir(projectDir, workDir)
     if (projectDir && workDir) migrateProjectKeys(db, workDir)
-    const globalPitfall = syncGroup(db, 'global', '', 'pitfall', join(globalDir, 'PITFALLS.md'))
     const globalUser = syncGroup(db, 'global', '', 'user', join(globalDir, 'USER.md'))
     const projectKey = projectDir && workDir ? projectKeyOf(workDir) : ''
     const projectPitfall = projectDir && workDir
       ? syncGroup(db, 'project', projectKey, 'pitfall', join(projectDir, 'PITFALLS.md'))
       : { state: 'skipped' as const, mirrorOk: false, changed: false }
-    if (globalPitfall.changed || globalUser.changed || projectPitfall.changed) {
+    if (globalUser.changed || projectPitfall.changed) {
       exportMemoryMirror(globalDir, projectDir, workDir, {
-        globalPitfall: globalPitfall.mirrorOk,
         globalUser: globalUser.mirrorOk,
         projectPitfall: projectPitfall.mirrorOk
       })
@@ -865,8 +885,8 @@ export function listMemoryEntries(
         clauses.push("e.project_key = ''")
       }
     } else {
-      // 不限定 scope 时只回「全局 + 当前项目」，绝不把别的项目规则带出来
-      clauses.push("((e.scope = 'global' AND e.project_key = '') OR (e.scope = 'project' AND e.project_key = ?))")
+      // 不限定 scope 时只回「用户画像 + 当前项目规则」，绝不把别的项目规则带出来
+      clauses.push("((e.scope = 'global' AND e.project_key = '' AND e.kind = 'user') OR (e.scope = 'project' AND e.project_key = ?))")
       params.push(projectKeyOf(workDir))
     }
     if (filter?.kind) {
@@ -944,7 +964,7 @@ function findByContent(
  *
  * 编辑默认只改 category / content / updated_at，保留条目原归属：
  * 调用方传错 workDir 时条目不会“搬家”成另一个项目看不见的孤儿。
- * 需要跨层移动（如把误放进项目层的通用规则挪到 global）必须显式 moveScope。
+ * 只有显式 moveScope 时才采用请求里的 scope / kind。
  */
 export function upsertMemoryEntry(
   globalDir: string,
@@ -976,6 +996,10 @@ export function upsertMemoryEntry(
       if (kind === 'user' && scope !== 'global') {
         return { ok: false, code: 'BAD_REQUEST', message: '用户画像只能存在全局层' }
       }
+      // 全局规则层已移除：防错规则只能挂在项目下
+      if (kind === 'pitfall' && scope === 'global') {
+        return { ok: false, code: 'BAD_REQUEST', message: '防错规则只能存在项目层' }
+      }
       if (scope === 'project' && !projectKey) {
         return { ok: false, code: 'BAD_REQUEST', message: '项目条目缺少 workDir' }
       }
@@ -989,6 +1013,9 @@ export function upsertMemoryEntry(
     }
     if (input.kind === 'user' && input.scope !== 'global') {
       return { ok: false, code: 'BAD_REQUEST', message: '用户画像只能存在全局层' }
+    }
+    if (input.kind === 'pitfall' && input.scope === 'global') {
+      return { ok: false, code: 'BAD_REQUEST', message: '防错规则只能存在项目层' }
     }
     const scope = input.scope
     const kind = input.kind
@@ -1058,6 +1085,10 @@ export function replaceMemoryEntries(
   if (!db) return { ok: false, count: 0, code: 'MEMORY_WRITE_FAILED', message: '长期记忆库不可用' }
   if (kind === 'user' && scope !== 'global') {
     return { ok: false, count: 0, code: 'BAD_REQUEST', message: '用户画像只能存在全局层' }
+  }
+  // 全局规则层已移除：整组替换只对项目防错规则开放
+  if (kind === 'pitfall' && scope === 'global') {
+    return { ok: false, count: 0, code: 'BAD_REQUEST', message: '防错规则只能存在项目层' }
   }
   if (inputs.length > REPLACE_MAX_ENTRIES) {
     return { ok: false, count: 0, code: 'BAD_REQUEST', message: `单次最多提交 ${REPLACE_MAX_ENTRIES} 条条目` }
@@ -1199,7 +1230,7 @@ export interface MemoryUsageOptions {
   overwrite?: boolean
 }
 
-/** 回查候选顺序：显式 id → 提示的 scope/kind → 项目规则 → 全局规则 → 全局画像 */
+/** 回查候选顺序：显式 id → 提示的 scope/kind → 项目规则 → 全局画像 */
 function findUsageTarget(
   db: SqliteDb,
   workDir: string,
@@ -1221,7 +1252,6 @@ function findUsageTarget(
   }
   return (
     findByContent(db, 'project', projectKey, 'pitfall', content) ||
-    findByContent(db, 'global', '', 'pitfall', content) ||
     findByContent(db, 'global', '', 'user', content)
   )
 }
@@ -1318,7 +1348,6 @@ export function renderEntriesMarkdown(entries: MemoryEntry[], kind: MemoryEntryK
 
 /** 镜像导出范围：只导出指定组，避免把未完成迁移的组用空内容覆盖 */
 export interface MemoryMirrorGroups {
-  globalPitfall: boolean
   globalUser: boolean
   projectPitfall: boolean
 }
@@ -1341,7 +1370,6 @@ export function exportMemoryMirror(
   if (!db) return
   const projectKey = projectDir && workDir ? projectKeyOf(workDir) : ''
   const ready: MemoryMirrorGroups = groups ?? {
-    globalPitfall: mirrorReady(db, 'global', '', 'pitfall'),
     globalUser: mirrorReady(db, 'global', '', 'user'),
     projectPitfall: !!projectKey && mirrorReady(db, 'project', projectKey, 'pitfall')
   }
@@ -1358,24 +1386,14 @@ export function exportMemoryMirror(
     }
   }
   try {
-    const globalEntries = listMemoryEntries(globalDir, workDir || '')
-    if (globalEntries) {
-      const globalPitfalls = globalEntries.filter((entry) => entry.scope === 'global' && entry.kind === 'pitfall')
-      const userEntries = globalEntries.filter((entry) => entry.scope === 'global' && entry.kind === 'user')
+    const allEntries = listMemoryEntries(globalDir, workDir || '')
+    if (allEntries) {
+      const userEntries = allEntries.filter((entry) => entry.scope === 'global' && entry.kind === 'user')
       const projectEntries = projectDir && workDir
-        ? globalEntries.filter((entry) => entry.scope === 'project' && entry.kind === 'pitfall')
+        ? allEntries.filter((entry) => entry.scope === 'project' && entry.kind === 'pitfall')
         : []
       const note = '> 本文件由 MyClis 长期记忆库自动导出，仅作备份与检索；修改请走记忆页或 Bridge 条目接口。\n\n'
       const mirrorText = (text: string): string => text.replace('# ', `${note}# `)
-      if (ready.globalPitfall) {
-        const text = mirrorText(renderEntriesMarkdown(globalPitfalls, 'pitfall'))
-        writeMirror(
-          join(globalDir, 'PITFALLS.md'),
-          text,
-          mirrorHashKeyOf('global', '', 'pitfall'),
-          everMirroredKeyOf('global', '', 'pitfall')
-        )
-      }
       if (ready.globalUser) {
         const text = mirrorText(renderEntriesMarkdown(userEntries, 'user'))
         writeMirror(
@@ -1423,7 +1441,6 @@ export function legacyEntriesFromFiles(
       updatedAt: now
     }))
   const entries = [
-    ...make('global', 'pitfall', join(globalDir, 'PITFALLS.md')),
     ...make('global', 'user', join(globalDir, 'USER.md')),
     ...(projectDir && workDir ? make('project', 'pitfall', join(projectDir, 'PITFALLS.md')) : [])
   ]

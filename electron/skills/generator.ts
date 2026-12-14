@@ -40,7 +40,9 @@ export function generateSkillFiles(
     assignments: {
       design: assigned(cfg.launch.designCliIds),
       write: assigned(cfg.launch.codeWriterCliIds),
-      review: assigned(cfg.launch.codeReviewCliIds)
+      review: assigned(cfg.launch.codeReviewCliIds),
+      // 知识库命令只读写本机知识文档，不调度子 CLI
+      knowledge: []
     },
     customAssignments: Object.fromEntries(cfg.commands
       .filter((command) => command.enabled && !command.builtinKind && command.allowChildClis === true)

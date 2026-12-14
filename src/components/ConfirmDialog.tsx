@@ -8,6 +8,10 @@ interface Props {
   children: ReactNode
   /** 确认按钮文案（动词开头，如「删除」「确认清除」） */
   confirmText: string
+  /** 取消按钮文案；不传沿用「取消」，需要区分「保存 / 不保存」这类选择时再传 */
+  cancelText?: string
+  /** 确认按钮样式：不可逆操作默认红色；「保存空正文」这类非破坏性确认传 primary */
+  confirmVariant?: 'danger' | 'primary'
   onConfirm: () => void
   onCancel: () => void
 }
@@ -18,7 +22,7 @@ interface Props {
  * 点击还会穿透到浮窗上。Esc / 点遮罩 = 取消，不额外绑回车（焦点在「取消」上，回车也是取消）。
  * Esc 走捕获阶段：便签浮窗自己也监听 Esc（收起浮窗），不拦住它就会连浮窗一起关掉。
  */
-export function ConfirmDialog({ title, children, confirmText, onConfirm, onCancel }: Props): JSX.Element {
+export function ConfirmDialog({ title, children, confirmText, cancelText = '取消', confirmVariant = 'danger', onConfirm, onCancel }: Props): JSX.Element {
   useEffect(() => {
     const onKey = (event: KeyboardEvent): void => {
       if (event.key !== 'Escape') return
@@ -42,9 +46,9 @@ export function ConfirmDialog({ title, children, confirmText, onConfirm, onCance
         <div className="confirm-foot">
           <span className="spacer" />
           <button autoFocus onClick={onCancel}>
-            取消
+            {cancelText}
           </button>
-          <button className="danger" onClick={onConfirm}>
+          <button className={confirmVariant === 'primary' ? 'primary' : 'danger'} onClick={onConfirm}>
             {confirmText}
           </button>
         </div>

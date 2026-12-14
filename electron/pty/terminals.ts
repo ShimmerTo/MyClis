@@ -21,7 +21,6 @@ import { watchNativeSession } from '../sessions/nativeid'
 import type { NativeIdWatch } from '../sessions/nativeid'
 import { getAdapter } from '../cli/registry'
 import type { DeliveryProfile } from '../cli/types'
-import { removePromptFile } from '../prompts/promptFile'
 import { UsageWatcher } from '../metrics/watcher'
 import type { HookEventPayload } from '../hooks/report'
 import {
@@ -233,6 +232,11 @@ function utf8Prelude(shell: TerminalInfo['shell']): string | null {
  * 而 codebuddy 拿不到 SERVER__PORT 就会退回自己的 web-ui 端口池，多个实例同时启动时撞端口，
  * 结果是 unhandledRejection 把启动链路打断 —— 进程活着、终端没有任何输出、永远不接收任务。
  */
+/**
+ * 把变量名登记进 WSLENV（/u：只向 Linux 传、不做路径转换）。
+ * 主 CLI 的 bridge 地址与 SSH/DB 凭据体积小、不含路径，不能靠命令行 export（会落进启动脚本），
+ * 统一走 WSLENV 让 wsl.exe 把它们原样带进发行版。
+ */
 function launchEnvPrefix(shell: TerminalInfo['shell'], env?: Record<string, string>): string {
   if (shell !== 'wsl' || !env) return ''
   const parts: string[] = []
@@ -241,6 +245,19 @@ function launchEnvPrefix(shell: TerminalInfo['shell'], env?: Record<string, stri
     parts.push(`export ${key}='${String(value).replace(/'/g, `'\\''`)}'`)
   }
   return parts.length > 0 ? `${parts.join('; ')}; ` : ''
+}
+
+/** 把变量名登记进 WSLENV，wsl.exe 才会把 spawn 环境原样带进发行版。 */
+function applyWslEnv(env: Record<string, string>, keys: string[]): void {
+  const name = Object.keys(env).find((key) => key.toUpperCase() === 'WSLENV') ?? 'WSLENV'
+  const entries = String(env[name] ?? '').split(':').filter(Boolean)
+  const known = new Set(entries.map((entry) => entry.split('/')[0].toUpperCase()))
+  for (const key of keys) {
+    if (!/^[A-Za-z_][A-Za-z0-9_]*$/.test(key) || known.has(key.toUpperCase())) continue
+    entries.push(key + '/u')
+    known.add(key.toUpperCase())
+  }
+  env[name] = entries.join(':')
 }
 
 interface Managed {
@@ -315,6 +332,8 @@ interface Managed {
   revivedFromEnd?: boolean
   /** 投递确认回来之前 CLI 已经结束了一轮（Stop / idle）：确认回调不得再把界面拉回转圈 */
   finishedBeforeConfirm?: boolean
+  /** 主 CLI 本轮任务开始的时刻（hook UserPromptSubmit），Stop 时算耗时并通知 */
+  taskStartedAt?: number
 }
 
 /** 终端中断/取消回显的特征模式（匹配 agy 交互中断提示、通用 Ctrl+C 回显等） */
@@ -333,6 +352,15 @@ const IDLE_CHECK_INTERVAL_MS = 5_000
 const NUDGE_QUIET_MS = 45_000
 /** 补提醒的回显确认窗口 */
 const NUDGE_ECHO_MS = 1_500
+/**
+ * 手机端对话输入：正文粘贴进输入框后，隔多久按回车。
+ * 正文与 \r 必须分两次写 —— codebuddy 在 Windows 上把长度 >1 的 stdin 整批当成一段文本
+ * （不含 \x1b 时走快速路径），其中的回车被 formatInput 换成换行，输入框收下文字却不提交。
+ * 有回显尽量早按，长文被折成 [Pasted text #N] 时用上限兜底。
+ */
+const CHAT_ECHO_MIN_MS = 200
+const CHAT_ECHO_MAX_MS = 1_200
+const CHAT_ECHO_POLL_MS = 120
 /** 屏幕尾部保留长度（nudge 的探针只需要一小段） */
 const NUDGE_TAIL = 4096
 /**
@@ -370,6 +398,8 @@ export class TerminalManager {
   private sessionHeadListeners = new Set<(termId: string, head: { title?: string; initialQuery?: string }) => void>()
   private idleListeners = new Set<(info: TerminalInfo, silentMs: number) => void>()
   private interruptListeners = new Set<(termId: string) => void>()
+  private taskStartListeners = new Set<(info: TerminalInfo, prompt: string) => void>()
+  private taskEndListeners = new Set<(info: TerminalInfo, prompt: string, durationMs?: number) => void>()
   private idleTimer: NodeJS.Timeout
   private notifiedAt = 0
 
@@ -392,6 +422,18 @@ export class TerminalManager {
   onUserInterrupt(cb: (termId: string) => void): () => void {
     this.interruptListeners.add(cb)
     return () => this.interruptListeners.delete(cb)
+  }
+
+  /** 主 CLI 收到用户新一轮提问（hook UserPromptSubmit）时回调，通知推送用它判「任务开始」 */
+  onTaskStart(cb: (info: TerminalInfo, prompt: string) => void): () => void {
+    this.taskStartListeners.add(cb)
+    return () => this.taskStartListeners.delete(cb)
+  }
+
+  /** 主 CLI 一轮响应结束（hook Stop）时回调；应用重启后接续的会话拿不到开始时间，durationMs 为空 */
+  onTaskEnd(cb: (info: TerminalInfo, prompt: string, durationMs?: number) => void): () => void {
+    this.taskEndListeners.add(cb)
+    return () => this.taskEndListeners.delete(cb)
   }
 
   private checkIdle(): void {
@@ -673,6 +715,8 @@ export class TerminalManager {
       // 重复的 SessionEnd 不刷新时间戳：红点已经点亮过，就不能因重复事件再次弹出
       next.sessionEndedAt = m.runtime.phase === 'ended' ? m.runtime.sessionEndedAt ?? now : now
       m.stopStartup?.()
+      // 会话结束不会再收到这一轮的 Stop：清掉开始时刻，避免下一轮耗时跨会话累加
+      m.taskStartedAt = undefined
       if (!m.done && next.phase !== 'error') {
         next.phase = 'ended'
         next.message = guessedEnd ? 'CLI 会话可能已结束（按目录推断）' : 'CLI 会话已结束'
@@ -690,6 +734,18 @@ export class TerminalManager {
     }
     m.runtime = next
     this.emitSessions()
+    // 任务开始/结束通知只认主 CLI：子 CLI 与编排子任务是主会话的一部分，单独推会刷屏
+    if (m.info.role === 'main') {
+      if (event.name === 'UserPromptSubmit') {
+        m.taskStartedAt = now
+        for (const cb of this.taskStartListeners) cb(m.info, next.hookPrompt ?? '')
+      } else if (event.name === 'Stop') {
+        const startedAt = m.taskStartedAt
+        m.taskStartedAt = undefined
+        const durationMs = startedAt ? now - startedAt : undefined
+        for (const cb of this.taskEndListeners) cb(m.info, next.hookPrompt ?? '', durationMs)
+      }
+    }
     // 认领到的 CLI 交回调用方：裁决能不能回话由各家自己的能力决定
     return { cli: m.info.cli, byId: isMatchedById }
   }
@@ -995,6 +1051,11 @@ export class TerminalManager {
     if (given) {
       const managed = this.map.get(given)
       if (managed?.info.role === 'main') return managed
+      // 恢复历史会话后 pty id 换新，模型却可能沿用旧会话 id：workspaceSessionId 恢复后不变，按它再认一次
+      const byWorkspace = [...this.map.values()].find(
+        (m) => m.info.role === 'main' && m.info.workspaceSessionId?.trim() === given
+      )
+      if (byWorkspace) return byWorkspace
       if (strictSession) {
         throw new Error(`会话标识无效或该会话已结束：${given}；省略该字段可回退到该工作目录最近启动的主会话`)
       }
@@ -1234,7 +1295,8 @@ export class TerminalManager {
           if (hit) {
             stop()
             // 终端存活期间始终保留任务文件，供用户查阅与模型复读，不设定时器提前删除；
-            // 文件由终端关闭（remove）或 24 小时过期兜底清理，防止运行中文件凭空消失。
+            // 终端退出后同样保留（见 remove）：启动行回显的路径在历史正文、结果文档里仍可点击，
+            // 删掉会让资源管理器定位必然失败。残骸由 writePromptFile 的 sweepStale 兜底。
             managed.promptSubmitted = true
             setRuntime('running', '任务已投递（transcript 确认）')
             return
@@ -1312,7 +1374,12 @@ export class TerminalManager {
     for (const key of Object.keys(env)) {
       if (['MYCLIS_SSH_TOKEN', 'MYCLIS_SSH_SESSION', 'MYCLIS_DB_TOKEN', 'MYCLIS_DB_SESSION', 'MYCLIS_BRIDGE_URL'].includes(key.toUpperCase())) delete env[key]
     }
-    if (mainEnv) Object.assign(env, mainEnv)
+    if (mainEnv) {
+      Object.assign(env, mainEnv)
+      // wsl.exe 只把 WSLENV 白名单里的变量带进发行版：主 CLI 的 SSH/DB 凭据必须显式登记，
+      // 否则 Linux 侧读不到 MYCLIS_SSH_TOKEN，AI 会直接判定「启动时没有挂载变量」。
+      if (opts.shell === 'wsl') applyWslEnv(env, Object.keys(mainEnv))
+    }
     // CLI 自己声明要带的启动环境（codebuddy 的 SERVER__PORT 之类）：通用层不认具体 CLI。
     // 没有声明的 CLI 一次都不 await，启动时序与原来完全一致。
     const hook = opts.cli === 'shell' ? undefined : getAdapter(opts.cli)?.launchEnv
@@ -1746,6 +1813,40 @@ export class TerminalManager {
   }
 
   /**
+   * 手机端对话输入：把一段正文粘进当前输入框，再单独按一次回车提交。
+   * 正文和回车必须分两次写：拼在同一批数据里，TUI 会把整批当成一次粘贴，
+   * 其中的 \r 变成长文本里的换行，输入框收下文字却不提交 —— 手机上看就是「消息进了输入框，没发出去」。
+   * 与启动投递（deliver / pasteWithConfirm）同一口径：bracketed paste 包住正文，回车另发。
+   * 会话不存在、已结束或正文为空时返回 false，由调用方回错误。
+   */
+  sendChatMessage(id: string, text: string): boolean {
+    const managed = this.map.get(id)
+    if (!managed || managed.done) return false
+    // 控制字符会被终端误判成按键（\r 更是直接提交），只保留换行，其余一律换成空格
+    const body = text.replace(/[\u0000-\u0009\u000b-\u001f\u007f]/g, ' ').trim()
+    if (!body) return false
+    managed.approvalScreen?.invalidate()
+    managed.proc.write(`\x1b[200~${body}\x1b[201~`)
+    // 等正文确实进了输入框再回车：短消息看回显，长文会被折成 [Pasted text #N] 看不到正文，到上限就按
+    const probe = plainKey(body.slice(0, 24))
+    const startedAt = Date.now()
+    const submit = (): void => {
+      if (this.map.get(id) !== managed) return
+      const waited = Date.now() - startedAt
+      const echoed = Boolean(probe) && plainKey(managed.plainTail).includes(probe)
+      if (waited < CHAT_ECHO_MAX_MS && !(echoed && waited >= CHAT_ECHO_MIN_MS)) {
+        const timer = setTimeout(submit, CHAT_ECHO_POLL_MS)
+        timer.unref?.()
+        return
+      }
+      managed.proc.write('\r')
+    }
+    const first = setTimeout(submit, CHAT_ECHO_MIN_MS)
+    first.unref?.()
+    return true
+  }
+
+  /**
    * 从进程内给终端发 Ctrl+C（编排中断用）。
    * 终端不存在、已结束或已完成时返回 false；子终端归各自 CLI 管，调用方只应传主终端。
    */
@@ -1776,8 +1877,9 @@ export class TerminalManager {
     managed.approvalScreen?.dispose()
     managed.nativeWatch?.stop()
     managed.usageWatch?.stop()
-    // 层1 写下的临时文件不能留在用户仓库里
-    removePromptFile(managed.promptFile)
+    // 投递正文不随终端退出删除：启动行与结果文档里的路径会在会话结束后继续被点击，
+    // 删掉之后资源管理器只能报「未找到文件」。.clichilds/ 已被 gitignore，
+    // 残骸由 writePromptFile 的 sweepStale 在同目录下次写入时按 24h 清理。
     managed.promptFile = undefined
     if (managed.queryTimer) clearTimeout(managed.queryTimer)
     if (managed.toolFlashTimer) clearTimeout(managed.toolFlashTimer)

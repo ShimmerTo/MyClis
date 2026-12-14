@@ -1,4 +1,11 @@
-import type { ChatEntry, CliDetectedModel, CliId, CliPermissionOption } from '../../shared/types'
+import type {
+  ChatEntry,
+  CliContextWindowSpec,
+  CliDetectedModel,
+  CliEffortOption,
+  CliId,
+  CliPermissionOption
+} from '../../shared/types'
 
 export interface UsageSample {
   /** 同一模型请求的稳定 id，用于避免同一 usage 在多条记录中重复累计 */
@@ -15,6 +22,31 @@ export interface UsageSample {
   exact: boolean
   /** CLI 已提供会话累计值，直接覆盖而不是累加 */
   cumulative?: boolean
+}
+
+/** 思考强度与上下文长度的统一入参；各适配器只取自己支持的字段 */
+export interface CliTuning {
+  /** 思考强度档位 id；留空 = CLI 默认 */
+  reasoningEffort?: string
+  /** 上下文长度（tokens）；留空 = 模型/CLI 默认 */
+  contextWindow?: number
+}
+
+/** 思考强度的中文展示名：各 CLI 只需要挑选自己支持的档位 */
+const EFFORT_LABELS: Record<string, string> = {
+  off: '关闭',
+  minimal: '最小',
+  low: '低',
+  medium: '中',
+  high: '高',
+  xhigh: '极高',
+  max: '最大',
+  ultra: '超强'
+}
+
+/** 按给定顺序生成思考强度选项，标签统一由 EFFORT_LABELS 提供 */
+export function effortOptions(ids: string[]): CliEffortOption[] {
+  return ids.map((id) => ({ id, label: EFFORT_LABELS[id] ?? id }))
 }
 
 /** skills / 自定义命令的注入目标 */
@@ -144,11 +176,16 @@ export interface CliAdapter {
   knownExes: (home: string) => string[]
   /** 此 CLI 实际支持的权限模式，供设置页动态展示 */
   permissionOptions: CliPermissionOption[]
+  /** 思考强度档位；省略 = 该 CLI 没有可用的强度参数（设置页隐藏） */
+  effortOptions?: CliEffortOption[]
+  /** 上下文长度输入说明；省略 = 该 CLI 没有上下文参数（设置页隐藏） */
+  contextWindow?: CliContextWindowSpec
   /**
    * 生成启动命令（模型为空则省略模型参数，权限为空/无效则使用 default）。
    * extraPrompt 是应用要追加给 CLI 的系统提示（启动注入），各 CLI 自己挑参数与位置。
+   * tuning 是思考强度与上下文长度，各 CLI 只拼自己支持的参数。
    */
-  launchArgs: (bin: string, model: string, permissionMode?: string, extraPrompt?: string) => string[]
+  launchArgs: (bin: string, model: string, permissionMode?: string, extraPrompt?: string, tuning?: CliTuning) => string[]
   /** 本 CLI 用户级配置下，skills/自定义命令可写入的目录（相对目标环境家目录，结构两边一致） */
   skillTargets: (home: string) => SkillTarget[]
   /**
@@ -219,12 +256,12 @@ export interface CliAdapter {
    * 模型为空表示测 CLI 自己的默认模型；原则上不带权限参数，
    * 但 headless 下会因工具权限被自动拒绝而拿不到任何输出的 CLI（实测 agy / WSL 就是如此）可以带。
    */
-  testArgs?: (bin: string, model: string) => string[]
+  testArgs?: (bin: string, model: string, tuning?: CliTuning) => string[]
   /**
    * 一次性非交互执行参数：file 为相对工作目录的投递文件名（固定 'task.md'），lead 为 ASCII 引导语。
    * 只接收 bin / model / ref，不接收档案权限 —— 权限必须由适配器按最小能力固定写死。
    */
-  oneShotArgs?: (bin: string, model: string, ref: PromptFileRef) => string[]
+  oneShotArgs?: (bin: string, model: string, ref: PromptFileRef, tuning?: CliTuning) => string[]
   /**
    * 官方模型目录（自动列出该 CLI 可用模型）。省略 = 该 CLI 不支持自动获取。
    * 命令行与输出解析都由适配器声明，通用层只问「支持不支持」并统一处理超时/退出码/空结果。
@@ -250,7 +287,8 @@ export interface CliAdapter {
     model: string,
     permissionMode: string | undefined,
     sessionId: string,
-    extraPrompt?: string
+    extraPrompt?: string,
+    tuning?: CliTuning
   ) => string[]
   /**
    * 该 CLI 存放会话 transcript 的根目录。返回的永远是主进程 fs 能直接用的形态

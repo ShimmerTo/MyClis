@@ -8,9 +8,6 @@ import { RULE_ADVICE_MAX, RULE_HARD_MAX, RULE_SOFT_MAX, USER_SOFT_MAX } from '..
 export { RULE_ADVICE_MAX, RULE_HARD_MAX, RULE_SOFT_MAX, USER_SOFT_MAX }
 
 
-/** 全局规则文件超过该字数时页面提示整理（当前真实体量约 2717 字符） */
-export const WARN_GLOBAL_CHARS = 4000
-
 /** 项目规则文件超过该字数时页面提示整理（当前真实体量约 5896 字符） */
 export const WARN_PROJECT_CHARS = 8000
 

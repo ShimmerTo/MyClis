@@ -51,3 +51,24 @@ function expandTerms(text: string): string[][] {
     return variants
   })
 }
+
+/** 知识库检索结果的摘要：截取最早命中的词附近的一段，未命中就取开头 */
+export function knowledgeSnippet(content: string, query: string, max = 160): string {
+  const flat = String(content ?? '').replace(/\s+/g, ' ').trim()
+  if (!flat) return ''
+  // 检索是多词 AND，摘要取所有词里最靠前的命中，避免只围绕第一个词
+  const terms = String(query ?? '')
+    .trim()
+    .toLowerCase()
+    .split(/\s+/)
+    .filter(Boolean)
+  const lower = flat.toLowerCase()
+  let index = -1
+  for (const term of terms) {
+    const hit = lower.indexOf(term)
+    if (hit >= 0 && (index < 0 || hit < index)) index = hit
+  }
+  const start = index < 0 ? 0 : Math.max(0, index - 60)
+  const text = flat.slice(start, start + max)
+  return `${start > 0 ? '…' : ''}${text}${start + max < flat.length ? '…' : ''}`
+}

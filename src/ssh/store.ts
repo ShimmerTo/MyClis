@@ -11,15 +11,29 @@ interface SshUiState {
   newConnection?: boolean
 }
 export interface SshToast { id: number; kind: 'success' | 'error' | 'info'; message: string }
+/** 本次运行周期内的审批记录：只留在内存，应用重启即清空，绝不写磁盘或 localStorage。 */
+export interface SshApprovalHistoryEntry {
+  /** 请求唯一键（sessionId + requestId）：同一申请只保留一条 */
+  key: string
+  command: string
+  sessionLabel: string
+  sessionId: string
+  target: string
+  decision: 'approve' | 'reject'
+  decidedAt: number
+}
+/** 内存历史上限：只用于回看刚做过的决定，不追求完整审计 */
+const APPROVAL_HISTORY_LIMIT = 50
 interface StoreState {
   snapshot: SshSnapshot | null
   loading: boolean
   loadError: string
   notices: { id: number; message: string }[]
   toasts: SshToast[]
+  approvalHistory: SshApprovalHistoryEntry[]
   ui: SshUiState
 }
-let state: StoreState = { snapshot: null, loading: true, loadError: '', notices: [], toasts: [], ui: {} }
+let state: StoreState = { snapshot: null, loading: true, loadError: '', notices: [], toasts: [], approvalHistory: [], ui: {} }
 const listeners = new Set<() => void>()
 let unsubscribe: (() => void) | undefined
 let generation = 0
@@ -131,6 +145,12 @@ export async function saveSshAction(action: SshConfigAction, expectedRevision: n
 export function setSshUi(patch: Partial<SshUiState>): void {
   const opening = patch.approvalId || patch.challengeId || patch.terminalId
   publish({ ui: opening ? { ...patch } : { ...state.ui, ...patch } })
+}
+
+/** 记录一次已经提交成功的 SSH 审批决定；仅内存，最多保留最近 50 条。 */
+export function recordSshApprovalDecision(entry: SshApprovalHistoryEntry): void {
+  const rest = state.approvalHistory.filter((item) => item.key !== entry.key)
+  publish({ approvalHistory: [entry, ...rest].slice(0, APPROVAL_HISTORY_LIMIT) })
 }
 
 /** 后台终端错误保留在全局入口，不打印远端正文或密码。 */

@@ -8,6 +8,7 @@ import type {
   FlowNode,
   FlowNodeKind
 } from './types'
+import { CONTEXT_WINDOW_MAX, CONTEXT_WINDOW_MIN } from './types'
 
 /** start / end 在一个编排里只能各有一个，且不可删除 */
 const KIND_LABEL: Record<FlowNodeKind, string> = {
@@ -318,6 +319,12 @@ export function validateFlow(flow: FlowConfig, opts?: { cliIds?: string[] }): st
         else if (seenTarget.has(target.profileId)) errors.push('节点「' + node.title + '」重复选择了同一个 CLI（现有分发逻辑不允许）')
         seenTarget.add(target.profileId)
         if (opts?.cliIds && target.profileId && !opts.cliIds.includes(target.profileId)) errors.push('节点「' + node.title + '」引用的 CLI 档案已不存在：' + target.profileId)
+        if (target.contextWindow !== undefined &&
+          (!Number.isSafeInteger(target.contextWindow) ||
+            target.contextWindow < CONTEXT_WINDOW_MIN ||
+            target.contextWindow > CONTEXT_WINDOW_MAX)) {
+          errors.push('节点「' + node.title + '」的上下文长度必须是 ' + CONTEXT_WINDOW_MIN + '~' + CONTEXT_WINDOW_MAX + ' 之间的整数')
+        }
         // 正文与引用至少有一项：允许只引用知识、正文留空，执行时由引擎内联全文
         if (!target.prompt?.trim() && !target.promptRefs?.length) {
           errors.push('节点「' + node.title + '」有目标没写步骤提示词，也没有引用知识')

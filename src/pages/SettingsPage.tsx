@@ -7,6 +7,7 @@ import {
   DOCK_EXPAND_MODES,
   PANE_COLUMNS_MIN,
   PANE_COLUMNS_MAX,
+  DEFAULT_POLL_INTERVAL_MINUTES,
   POLL_INTERVAL_MIN_MINUTES,
   POLL_INTERVAL_MAX_MINUTES,
   REVIEWER_HEIGHT_MIN,
@@ -14,27 +15,28 @@ import {
   REVIEWER_LAYOUTS,
   REVIEWER_WIDTH_MIN,
   REVIEWER_WIDTH_MAX,
-  TERMINALS
+  TERMINALS,
+  UI_ZOOM_MIN,
+  UI_ZOOM_MAX,
+  UI_ZOOM_DEFAULT
 } from '@shared/types'
-import type { AppConfig, BridgeInfo, BuiltinCommandKind, CliConfig, CliId, CliStatus, CommandConfig, InjectionConfig, LaunchConfig, TerminalKind, ThemeKind, WslStatus } from '@shared/types'
-import { dialectForShell } from '@shared/types'
-import { buildPresentInjection, buildRenameInjection, buildTaskNameInjection, COMMAND_DESCRIPTIONS, DEFAULT_PROMPTS, PLACEHOLDER_HINT } from '@shared/skillPrompts'
-import { profileLabels } from '@shared/profile'
-import { installedClis, applyTheme, saveConfig, useSettings, waitForConfigSaves } from '../store'
+import type { AppConfig, CommandConfig, GitTab, TerminalKind, ThemeKind, WslStatus } from '@shared/types'
+import { applyTheme, saveConfig, useSettings, waitForConfigSaves } from '../store'
 import { CliManagement, WslNodeRow } from '../components/CliManagement'
 import { DataDirectorySettings } from '../components/DataDirectorySettings'
 import { LoadingOverlay } from '../components/LoadingOverlay'
 import { toastFail } from '../components/ToastHost'
-import { ConfirmDialog } from '../components/ConfirmDialog'
 import { UpdateCard } from '../components/UpdateCard'
-import { CliConfigListEditor, CliModelsEditor, Section, WorkDirsEditor } from '../components/SettingsSections'
+import { CliConfigListEditor, CliModelsEditor, PalettePicker, Section, WorkDirsEditor } from '../components/SettingsSections'
+import type { WorkDirsEditorHandle } from '../components/SettingsSections'
+import { CommandsPanel } from '../components/CommandsPanel'
 import { DirChangesPane } from '../components/DirChangesPane'
 import { CliTeamPage, FlowPage } from '../components/flow'
 import { SelectCombo } from '../components/SelectCombo'
 
 /** 记录上次选中的 CLI 页 tab，跨次进入保持 */
 let lastSelectedCliTab: 'cli' | 'flow' | 'team' = 'cli'
-import { AppShell, Chips } from '../components/AppShell'
+import { AppShell } from '../components/AppShell'
 import type { View } from '../components/AppShell'
 
 interface Props {
@@ -43,11 +45,25 @@ interface Props {
   onOpenTerminal?: (dir: string) => void
 }
 
-const COMMAND_LABEL: Record<BuiltinCommandKind, string> = {
-  design: '方案设计与校验',
-  write: '代码编写',
-  review: '代码检查'
-}
+/** 界面设置左分区导航：id 与右栏分区锚点一一对应，只做定位，不参与任何配置读写 */
+const UI_SECTIONS: { id: string; label: string }[] = [
+  { id: 'ui-theme', label: '皮肤' },
+  { id: 'ui-zoom', label: '界面缩放' },
+  { id: 'ui-palette', label: '主题色' },
+  { id: 'ui-statusbar', label: '状态栏' },
+  { id: 'ui-output', label: '输出栏' },
+  { id: 'ui-terminal', label: '终端' },
+  { id: 'ui-dock', label: '终端侧边栏' },
+  { id: 'ui-reviewer', label: '子任务窗口布局' },
+  { id: 'ui-poll', label: '主 CLI 轮询' },
+  { id: 'ui-timeout', label: '子任务超时' },
+  { id: 'ui-power', label: '电源' },
+  { id: 'ui-hooks', label: '任务上报' },
+  { id: 'ui-window', label: '窗口' },
+  { id: 'ui-notes', label: '便签' },
+  { id: 'ui-datadir', label: '数据目录' },
+  { id: 'ui-update', label: '版本更新' }
+]
 
 /** 尺寸输入框：边打边夹到合法区间，中间态（空、超范围）不会触发保存失败 */
 function clampNum(value: string, fallback: number, min: number, max: number): number {
@@ -61,66 +77,19 @@ function saveErrorMessage(error: unknown): string {
   return message.replace(/^Error invoking remote method '[^']+':\s*(?:Error:\s*)?/i, '')
 }
 
-/** 推荐 WSL 的具体原因：默认收起，放在标题旁的问号里，不常驻挤占标题行 */
-const WSL_RECOMMEND_REASON =
-  'Antigravity CLI（agy）只在 WSL 里把会话与工具调用信息交给本应用，Windows 上拿不到，换到 PowerShell 就看不到任务状态、也没法自动同意。'
-
-/**
- * 标题旁的「?」提示：悬停或点击展开说明，点外部收起。
- * 悬停态与固定态分开记：移开鼠标只收回没被点击固定住的那次。
- */
-function HintTip({ text }: { text: string }): JSX.Element {
-  const [open, setOpen] = useState(false)
-  const [pinned, setPinned] = useState(false)
-  const root = useRef<HTMLSpanElement | null>(null)
-
-  useEffect(() => {
-    if (!pinned) return
-    const onDown = (event: MouseEvent): void => {
-      // 点在按钮自己身上时先关再开就永远关不掉，这里必须排除触发图标
-      if (!root.current?.contains(event.target as Node)) {
-        setPinned(false)
-        setOpen(false)
-      }
-    }
-    window.addEventListener('mousedown', onDown)
-    return () => window.removeEventListener('mousedown', onDown)
-  }, [pinned])
-
-  return (
-    <span
-      className="hint-tip"
-      ref={root}
-      onMouseEnter={() => setOpen(true)}
-      onMouseLeave={() => { if (!pinned) setOpen(false) }}
-    >
-      <button
-        type="button"
-        className="hint-tip-btn"
-        aria-label="查看推荐用 WSL 的原因"
-        aria-expanded={open}
-        onClick={() => {
-          setPinned(!pinned)
-          setOpen(!pinned)
-        }}
-      >
-        ?
-      </button>
-      {open && <span className="hint-tip-pop" role="tooltip">{text}</span>}
-    </span>
-  )
-}
-
 export default function SettingsPage({ view, onNav, onOpenTerminal }: Props): JSX.Element {
   const { cfg, setCfg, clis, redetect, loadError } = useSettings()
   const [saveError, setSaveError] = useState('')
   const [saveOk, setSaveOk] = useState(false)
   const [cliChecking, setCliChecking] = useState(false)
-  /** 目录卡片点 Git 图标进的变更页：非空时「目录」页改铺这个目录的 git 变更 */
-  const [changesDir, setChangesDir] = useState<string | null>(null)
+  /** 目录卡片点 Git 图标进的变更页：非空时「目录」页改铺这个目录的 git 变更；tab 为入口直达页卡 */
+  const [changesTarget, setChangesTarget] = useState<{ dir: string; tab?: GitTab } | null>(null)
+  const changesDir = changesTarget?.dir ?? null
   /** 超时输入框的草稿：输入过程中先不动配置，失焦/回车时才夹到合法区间落盘 */
   const [timeoutDraft, setTimeoutDraft] = useState<string | null>(null)
   const [pollDraft, setPollDraft] = useState<string | null>(null)
+  /** 缩放输入框草稿：逐字提交会在输入中间态（例如刚敲「1」）把整窗缩放瞬间改成 50%，失焦/回车才落盘 */
+  const [zoomDraft, setZoomDraft] = useState<string | null>(null)
   const [wsl, setWsl] = useState<WslStatus>({ available: false, distros: [] })
   /** 初值就是「检测中」：挂载后必然查一次，不能在此之前把默认的 available:false 当成结论渲染 */
   const [wslChecking, setWslChecking] = useState(true)
@@ -148,9 +117,28 @@ export default function SettingsPage({ view, onNav, onOpenTerminal }: Props): JS
     return () => { alive = false }
   }, [])
 
+  /** 界面设置分区导航当前项：只记高亮，不参与配置；滚动时由被动监听同步 */
+  const [uiSection, setUiSection] = useState(UI_SECTIONS[0].id)
+  useEffect(() => {
+    if (view !== 'ui') return
+    const pane = document.querySelector<HTMLElement>('.shell-pane')
+    if (!pane) return
+    const onScroll = (): void => {
+      const line = pane.getBoundingClientRect().top + 24
+      let current = UI_SECTIONS[0].id
+      for (const item of UI_SECTIONS) {
+        const el = document.getElementById(item.id)
+        if (el && el.getBoundingClientRect().top <= line) current = item.id
+      }
+      setUiSection(current)
+    }
+    pane.addEventListener('scroll', onScroll, { passive: true })
+    return () => pane.removeEventListener('scroll', onScroll)
+  }, [view])
+
   // 换导航页就收起变更页：它是「目录」页的子页，不该跟着切到别的设置页去
   useEffect(() => {
-    setChangesDir(null)
+    setChangesTarget(null)
   }, [view])
 
   // 离开设置页时把还在 debounce 里的最后一次输入立刻落盘，不能丢
@@ -164,7 +152,6 @@ export default function SettingsPage({ view, onNav, onOpenTerminal }: Props): JS
   if (loadError) return <div className="shell"><p className="error">加载失败：{loadError}</p></div>
   if (!cfg) return <div className="shell"><p className="hint">加载中…</p></div>
 
-  const installed = installedClis(clis)
   /**
    * 换 Shell / 发行版时立刻按「未保存的新选择」探一次：CLI 面板说的是这个环境里装了什么，
    * 等保存再检会让用户对着上一个环境的结果挑发行版。探测失败也不回退成 Windows 结果。
@@ -257,9 +244,11 @@ export default function SettingsPage({ view, onNav, onOpenTerminal }: Props): JS
   const patchUi = (p: Partial<AppConfig['ui']>): void => patch({ ui: { ...cfg.ui, ...p } })
   const patchCommands = (commands: CommandConfig[], debounceMs = 0): void => patch({ commands }, debounceMs)
 
-  const dirCount = cfg.workDirs.filter((d) => d.trim()).length
-  const enabledCommands = cfg.commands.filter((command) => command.enabled).length
-  const customCommands = cfg.commands.filter((command) => !command.builtinKind).length
+  /** 左分区导航：滚到对应分区；滚动容器是 .shell-pane，scrollIntoView 只动它，不影响窗口 */
+  const gotoUiSection = (id: string): void => {
+    setUiSection(id)
+    document.getElementById(id)?.scrollIntoView({ behavior: 'smooth', block: 'start' })
+  }
 
   /** 数据目录迁移会重启应用：先冲刷还在 debounce 里的输入，不能让最后一轮输入丢掉 */
   const flushPendingSaves = async (): Promise<void> => {
@@ -279,14 +268,40 @@ export default function SettingsPage({ view, onNav, onOpenTerminal }: Props): JS
     window.clearTimeout(okTimer.current)
   }
 
+  // 目录页页头按钮（刷新 / 新建分组 / 添加目录）调用内容组件暴露的命令；
+  // 刷新运行态由内容组件镜像上来，用来禁用按钮并切换「刷新中…」文案。
+  const dirsEditorRef = useRef<WorkDirsEditorHandle>(null)
+  const [dirInitRunning, setDirInitRunning] = useState(false)
+  const dirsEmpty = cfg.workDirs.every((dir) => !dir.trim())
+
+  /** 命令页页头入口：命名沿用自增规则，正文给一份可直接改的起手模板 */
+  const addCustomCommand = (): void => {
+    const used = new Set(cfg.commands.map((command) => command.name))
+    let nextIndex = cfg.commands.filter((item) => !item.builtinKind).length + 1
+    while (used.has(`my-command-${nextIndex}`)) nextIndex += 1
+    patch({
+      commands: [
+        ...cfg.commands,
+        {
+          id: crypto.randomUUID(),
+          name: `my-command-${nextIndex}`,
+          enabled: true,
+          allowChildClis: false,
+          childCliIds: [],
+          prompt: '请处理以下需求：\n{query}'
+        }
+      ]
+    })
+  }
+
   return (
     <AppShell
       view={view}
       onNav={onNav}
       title={
-        view === 'dirs' ? (changesDir ? '目录 · 变更' : '目录')
+        view === 'dirs' ? (changesDir ? '目录 · 变更' : '工作目录')
           : view === 'run' ? 'CLI 编排'
-            : view === 'ui' ? '设置' : '命令'
+            : view === 'ui' ? '设置' : '命令管理'
       }
       desc={
         view === 'dirs'
@@ -296,22 +311,34 @@ export default function SettingsPage({ view, onNav, onOpenTerminal }: Props): JS
                 ? '编排多 CLI 协作的自动化流程图；修改立即生效'
                 : cliTab === 'team'
                   ? '给主 CLI 配置可自主调度的子 CLI 团队；修改立即生效'
-                  : '本机 CLI 检测、终端与 CLI 配置；修改立即生效')
+                  : '本机 CLI 检测、可用模型与 CLI 配置；修改立即生效')
             : view === 'ui'
-              ? '子任务 CLI 窗口的展示形式、便签与系统通知；全局数据目录迁移需重启'
-              : '管理内置命令、自定义命令及其注入开关'
+              ? '终端 Shell、子任务 CLI 窗口、状态栏与系统行为；全局数据目录迁移需重启'
+              : '内置默认命令、自定义命令与启动主 CLI 时的默认注入'
       }
-      chips={
-        <Chips
-          items={[
-            { text: `CLI ${installed.length}/${clis.length}`, ok: installed.length > 0 },
-            { text: `目录 ${dirCount}`, ok: dirCount > 0 },
-            view === 'commands'
-              ? { text: `已启用 ${enabledCommands}/${cfg.commands.length}`, ok: enabledCommands > 0 }
-              : { text: `已配置 ${cfg.cliConfigs.length}`, ok: cfg.cliConfigs.length > 0 },
-            ...(view === 'commands' ? [{ text: `自定义 ${customCommands}`, ok: customCommands > 0 }] : [])
-          ]}
-        />
+      actions={
+        view === 'commands' ? (
+          <button type="button" className="primary" onClick={addCustomCommand}>
+            + 新建自定义命令
+          </button>
+        ) : view === 'dirs' && !changesDir ? (
+          <>
+            <button
+              type="button"
+              onClick={() => dirsEditorRef.current?.refresh()}
+              disabled={dirInitRunning || dirsEmpty}
+              title={dirInitRunning ? '正在刷新目录状态…' : '重新读取各目录的 Git 分支与未提交改动数'}
+            >
+              {dirInitRunning ? '刷新中…' : '↻ 刷新状态'}
+            </button>
+            <button type="button" className="add" onClick={() => dirsEditorRef.current?.addGroup()} title="新建一个目录分组">
+              + 分组
+            </button>
+            <button type="button" className="primary" onClick={() => dirsEditorRef.current?.addDir()}>
+              + 添加目录
+            </button>
+          </>
+        ) : undefined
       }
     >
       {saveOk && !(view === 'run' && cliTab === 'team') &&
@@ -334,8 +361,10 @@ export default function SettingsPage({ view, onNav, onOpenTerminal }: Props): JS
           document.body
         )}
       {/* 目录页常驻：切到其它设置页时只隐藏不卸载，路径草稿、分组折叠、滚动与已取到的 Git 数据都保留 */}
-      <div style={{ display: view === 'dirs' && !changesDir ? undefined : 'none' }}>
+      <div className="dirs-view" style={{ display: view === 'dirs' && !changesDir ? undefined : 'none' }}>
         <WorkDirsEditor
+          ref={dirsEditorRef}
+          onInitRunningChange={setDirInitRunning}
           dirs={cfg.workDirs}
           groups={cfg.workDirGroups}
           onChange={(dirs, groups) => {
@@ -347,42 +376,46 @@ export default function SettingsPage({ view, onNav, onOpenTerminal }: Props): JS
               launch: { ...cfg.launch, workDirs: kept, workDir: kept[0] ?? '' }
             })
           }}
-          onOpenChanges={setChangesDir}
+          onOpenChanges={(dir, tab) => setChangesTarget({ dir, tab })}
           onNav={onNav}
           onOpenTerminal={onOpenTerminal}
         />
       </div>
-      {view === 'dirs' && changesDir ? (
+      {view === 'dirs' && changesTarget ? (
         <DirChangesPane
-          workDir={changesDir}
+          workDir={changesTarget.dir}
           dark={cfg.theme === 'dark'}
           split={cfg.ui.diffMode === 'split'}
+          initialTab={changesTarget.tab}
           onSplitChange={(split) => patchUi({ diffMode: split ? 'split' : 'unified' })}
-          onBack={() => setChangesDir(null)}
+          onBack={() => {
+            setChangesTarget(null)
+            // 冲突可能刚被解决：回到清单时重刷一次，卡片上的冲突/改动数不留在旧值
+            dirsEditorRef.current?.refresh()
+          }}
         />
       ) : null}
       {view === 'commands' ? (
-        <>
-          <CommandsTab
-            commands={cfg.commands}
-            onChange={patchCommands}
-            injections={cfg.injections}
-            onInjectionsChange={(injections) => patch({ injections })}
-            terminal={cfg.terminal}
-            cliConfigs={cfg.cliConfigs}
-            clis={clis}
-            launch={cfg.launch}
-            onLaunchChange={(launch) => patch({ launch })}
-          />
-        </>
+        <CommandsPanel
+          commands={cfg.commands}
+          onChange={patchCommands}
+          injections={cfg.injections}
+          onInjectionsChange={(injections) => patch({ injections })}
+          terminal={cfg.terminal}
+          cliConfigs={cfg.cliConfigs}
+          clis={clis}
+          launch={cfg.launch}
+          onLaunchChange={(launch) => patch({ launch })}
+          onCreate={addCustomCommand}
+        />
       ) : view === 'run' ? (
         <div className="flow-tab-wrapper">
-          <div className="flow-tabs" role="tablist">
+          <div className="flow-tabs dir-group-tabs oc-pills" role="tablist">
             <button
               type="button"
               role="tab"
               aria-selected={cliTab === 'cli'}
-              className={`flow-tab-btn ${cliTab === 'cli' ? 'is-active' : ''}`}
+              className={`dir-group-tab ${cliTab === 'cli' ? 'on' : ''}`}
               onClick={() => switchCliTab('cli')}
             >
               CLI 配置
@@ -391,7 +424,7 @@ export default function SettingsPage({ view, onNav, onOpenTerminal }: Props): JS
               type="button"
               role="tab"
               aria-selected={cliTab === 'flow'}
-              className={`flow-tab-btn ${cliTab === 'flow' ? 'is-active' : ''}`}
+              className={`dir-group-tab ${cliTab === 'flow' ? 'on' : ''}`}
               onClick={() => switchCliTab('flow')}
             >
               CLI 编排
@@ -400,7 +433,7 @@ export default function SettingsPage({ view, onNav, onOpenTerminal }: Props): JS
               type="button"
               role="tab"
               aria-selected={cliTab === 'team'}
-              className={`flow-tab-btn ${cliTab === 'team' ? 'is-active' : ''}`}
+              className={`dir-group-tab ${cliTab === 'team' ? 'on' : ''}`}
               onClick={() => switchCliTab('team')}
             >
               CLI 团队
@@ -448,78 +481,6 @@ export default function SettingsPage({ view, onNav, onOpenTerminal }: Props): JS
                 </div>
               </Section>
 
-              <Section
-                title="终端"
-                hint={<>推荐用 WSL<HintTip text={WSL_RECOMMEND_REASON} /></>}
-                action={
-                  <button type="button" className="link cli-action" disabled={wslChecking} aria-busy={wslChecking}
-                    onClick={refreshWsl} title="重新跑一次 wsl.exe，WSL 刚启动时用它刷新发行版列表">
-                    {wslChecking ? <span className="cli-action-spinner" aria-hidden="true" /> : '重新检测 WSL'}
-                  </button>
-                }
-              >
-                <div className="row">
-                  <label className="field">Shell</label>
-                  <SelectCombo
-                    value={cfg.terminal}
-                    onChange={(val) => {
-                      const terminal = val as AppConfig['terminal']
-                      patch({ terminal })
-                      void detectNow(terminal, cfg.wslDistro)
-                    }}
-                    options={TERMINALS.map((t) => ({
-                      value: t.id,
-                      label:
-                        t.id !== 'wsl'
-                          ? t.label
-                          : wsl.available
-                            ? `${t.label}（推荐）`
-                            : wslChecking
-                              ? `${t.label}（推荐，检测中…）`
-                              : wsl.error
-                                ? `${t.label}（推荐，状态未知）`
-                                : `${t.label}（推荐，本机不可用）`
-                    }))}
-                  />
-                </div>
-                {cfg.terminal === 'wsl' && (
-                  <div className="row">
-                    <label className="field">WSL 发行版</label>
-                    <SelectCombo
-                      value={cfg.wslDistro}
-                      placeholder="系统默认"
-                      onChange={(val) => {
-                        const wslDistro = val
-                        patch({ wslDistro })
-                        void detectNow('wsl', wslDistro)
-                      }}
-                      options={[
-                        { value: '', label: '系统默认' },
-                        ...wsl.distros.map((distro) => ({ value: distro, label: distro }))
-                      ]}
-                    />
-                  </div>
-                )}
-                {wslProbeError && (
-                  <p className="error" role="alert">
-                    {`WSL 状态检测失败：${wslProbeError}。上面的 CLI 检测可能因此不准，点右上角「重新检测 WSL」重试。`}
-                  </p>
-                )}
-                {wslMissing && (
-                  <p className="error" role="alert">
-                    WSL 未连接：本机没有检测到可用的 WSL 发行版，上面的 CLI 检测不到就是这个原因。启用 WSL 后点右上角「重新检测 WSL」刷新。
-                  </p>
-                )}
-                {envUnreachable && !wslProbeError && !wslMissing && (
-                  <p className="error" role="alert">
-                    {`WSL 未连接：进不去 ${unreachableDistro}（可能尚未启动或正在冷启动），上面的 CLI 检测不到就是这个原因。启动 WSL 后点右上角「重新检测 WSL」刷新。`}
-                  </p>
-                )}
-                {cfg.terminal === 'wsl' && wslChecking && (
-                  <p className="hint" role="status">正在检测 WSL…</p>
-                )}
-              </Section>
-
               <CliModelsEditor clis={clis} models={cfg.cliModels} onChange={(cliModels) => patch({ cliModels })} />
 
               <CliConfigListEditor
@@ -551,9 +512,22 @@ export default function SettingsPage({ view, onNav, onOpenTerminal }: Props): JS
           )}
         </div>
       ) : view === 'ui' ? (
-        <>
+        <div className="settings-layout">
+          <nav className="settings-nav" aria-label="界面设置分区">
+            {UI_SECTIONS.map((item) => (
+              <button
+                key={item.id}
+                type="button"
+                className={uiSection === item.id ? 'on' : ''}
+                onClick={() => gotoUiSection(item.id)}
+              >
+                {item.label}
+              </button>
+            ))}
+          </nav>
+          <div className="settings-main">
           {/* 皮肤原先在左侧导轨底部，换到这里：所有页面共用一份配置，改一处即生效 */}
-          <Section title="皮肤" hint="立即生效，已打开的终端沿用打开时的配色">
+          <Section id="ui-theme" title="皮肤" hint="立即生效，已打开的终端沿用打开时的配色">
             <div className="row">
               <label className="field" htmlFor="ui-theme">配色</label>
               <SelectCombo
@@ -561,7 +535,7 @@ export default function SettingsPage({ view, onNav, onOpenTerminal }: Props): JS
                 value={cfg.theme}
                 onChange={(val) => {
                   const theme = val as ThemeKind
-                  applyTheme(theme)
+                  applyTheme(theme, cfg.palette)
                   patch({ theme })
                 }}
                 options={THEMES.map((t) => ({ value: t.id, label: t.label }))}
@@ -569,7 +543,46 @@ export default function SettingsPage({ view, onNav, onOpenTerminal }: Props): JS
             </div>
           </Section>
 
-          <Section title="状态栏">
+          <Section id="ui-zoom" title="界面缩放" hint="主窗口、便签与知识库浮窗的字号和间距整体等比缩放，保存后立即生效">
+            <div className="row">
+              <label className="field" htmlFor="ui-zoom">缩放比例</label>
+              <input
+                id="ui-zoom"
+                className="num"
+                type="number"
+                min={UI_ZOOM_MIN}
+                max={UI_ZOOM_MAX}
+                step={5}
+                value={zoomDraft ?? String(cfg.ui.zoom)}
+                onChange={(e) => setZoomDraft(e.target.value)}
+                onKeyDown={(e) => {
+                  if (e.key === 'Enter') e.currentTarget.blur()
+                }}
+                onBlur={() => {
+                  const draft = zoomDraft
+                  setZoomDraft(null)
+                  if (draft === null || !draft.trim()) return
+                  const parsed = Number(draft)
+                  if (!Number.isFinite(parsed)) return
+                  const zoom = clampNum(draft, cfg.ui.zoom, UI_ZOOM_MIN, UI_ZOOM_MAX)
+                  if (zoom !== cfg.ui.zoom) patchUi({ zoom })
+                }}
+              />
+              <span className="hint">%（默认 {UI_ZOOM_DEFAULT}，{UI_ZOOM_MIN} – {UI_ZOOM_MAX}）</span>
+            </div>
+          </Section>
+
+          <Section id="ui-palette" className="settings-span-all" title="主题色" hint="切换后按钮、侧栏选中态与 hover 底色一起换色">
+            <PalettePicker
+              value={cfg.palette}
+              onChange={(palette) => {
+                applyTheme(cfg.theme, palette)
+                patch({ palette })
+              }}
+            />
+          </Section>
+
+          <Section id="ui-statusbar" title="状态栏">
             <div className="row">
               <label className="field">显示方案</label>
               <SelectCombo
@@ -584,7 +597,7 @@ export default function SettingsPage({ view, onNav, onOpenTerminal }: Props): JS
             </div>
           </Section>
 
-          <Section title="输出栏" hint="CLI 发布产出时底部输出栏的行为">
+          <Section id="ui-output" title="输出栏" hint="CLI 发布产出时底部输出栏的行为">
             <div className="row">
               <label className="switch-field">
                 <input
@@ -598,7 +611,68 @@ export default function SettingsPage({ view, onNav, onOpenTerminal }: Props): JS
             </div>
           </Section>
 
-          <Section title="终端侧边栏" hint="展开便签、变更、产出等停靠面板时的展示方式">
+          <Section id="ui-terminal" title="终端" hint="主终端与子任务终端使用的 Shell；修改后立即生效"
+            action={
+              <button type="button" className="link cli-action" disabled={wslChecking} aria-busy={wslChecking}
+                onClick={refreshWsl} title="重新跑一次 wsl.exe，WSL 刚启动时用它刷新发行版列表">
+                {wslChecking ? <span className="cli-action-spinner" aria-hidden="true" /> : '重新检测 WSL'}
+              </button>
+            }
+          >
+            <div className="row">
+              <label className="field">Shell</label>
+              <SelectCombo
+                value={cfg.terminal}
+                onChange={(val) => {
+                  const terminal = val as AppConfig['terminal']
+                  patch({ terminal })
+                  void detectNow(terminal, cfg.wslDistro)
+                }}
+                options={TERMINALS.map((t) => ({
+                  value: t.id,
+                  label: t.id === 'powershell' ? `${t.label}（推荐）` : t.label
+                }))}
+              />
+            </div>
+            {cfg.terminal === 'wsl' && (
+              <div className="row">
+                <label className="field">WSL 发行版</label>
+                <SelectCombo
+                  value={cfg.wslDistro}
+                  placeholder="系统默认"
+                  onChange={(val) => {
+                    const wslDistro = val
+                    patch({ wslDistro })
+                    void detectNow('wsl', wslDistro)
+                  }}
+                  options={[
+                    { value: '', label: '系统默认' },
+                    ...wsl.distros.map((distro) => ({ value: distro, label: distro }))
+                  ]}
+                />
+              </div>
+            )}
+            {wslProbeError && (
+              <p className="error" role="alert">
+                {`WSL 状态检测失败：${wslProbeError}。CLI 配置页的检测可能因此不准，点右上角「重新检测 WSL」重试。`}
+              </p>
+            )}
+            {wslMissing && (
+              <p className="error" role="alert">
+                WSL 未连接：本机没有检测到可用的 WSL 发行版，CLI 配置页的检测不到就是这个原因。启用 WSL 后点右上角「重新检测 WSL」刷新。
+              </p>
+            )}
+            {envUnreachable && !wslProbeError && !wslMissing && (
+              <p className="error" role="alert">
+                {`WSL 未连接：进不去 ${unreachableDistro}（可能尚未启动或正在冷启动），CLI 配置页的检测不到就是这个原因。启动 WSL 后点右上角「重新检测 WSL」刷新。`}
+              </p>
+            )}
+            {cfg.terminal === 'wsl' && wslChecking && (
+              <p className="hint" role="status">正在检测 WSL…</p>
+            )}
+          </Section>
+
+          <Section id="ui-dock" className="settings-span-all" title="终端侧边栏" hint="展开便签、变更、产出等停靠面板时的展示方式">
             <div className="row">
               <label className="field">展开方式</label>
               <div className="seg">
@@ -621,7 +695,7 @@ export default function SettingsPage({ view, onNav, onOpenTerminal }: Props): JS
             </div>
           </Section>
 
-          <Section title="子任务窗口布局">
+          <Section id="ui-reviewer" className="settings-span-all" title="子任务窗口布局">
             <div className="row">
               <label className="field">展示形式</label>
               <div className="seg">
@@ -713,7 +787,7 @@ export default function SettingsPage({ view, onNav, onOpenTerminal }: Props): JS
             </div>
           </Section>
 
-          <Section title="主 CLI 轮询" hint="等待子 CLI 结果时，无状态变化的查询间隔">
+          <Section id="ui-poll" title="主 CLI 轮询" hint="等待子 CLI 结果时，无状态变化的查询间隔">
             <div className="row">
               <label className="field" htmlFor="poll-interval">等待间隔</label>
               <input id="poll-interval" className="num" type="number" min={POLL_INTERVAL_MIN_MINUTES}
@@ -730,11 +804,11 @@ export default function SettingsPage({ view, onNav, onOpenTerminal }: Props): JS
                   const minutes = Math.round(Math.min(POLL_INTERVAL_MAX_MINUTES, Math.max(POLL_INTERVAL_MIN_MINUTES, parsed)))
                   if (minutes !== cfg.review.pollIntervalMinutes) patch({ review: { ...cfg.review, pollIntervalMinutes: minutes } })
                 }} />
-              <span className="hint">分钟（默认 1，{POLL_INTERVAL_MIN_MINUTES} – {POLL_INTERVAL_MAX_MINUTES}）</span>
+              <span className="hint">分钟（默认 {DEFAULT_POLL_INTERVAL_MINUTES}，{POLL_INTERVAL_MIN_MINUTES} – {POLL_INTERVAL_MAX_MINUTES}）</span>
             </div>
           </Section>
 
-          <Section title="子任务超时" hint="子任务多久没写出结果文件就判为失败">
+          <Section id="ui-timeout" title="子任务超时" hint="子任务多久没写出结果文件就判为失败">
             <div className="row">
               <label className="field">结果超时</label>
               <input
@@ -766,19 +840,7 @@ export default function SettingsPage({ view, onNav, onOpenTerminal }: Props): JS
             </div>
           </Section>
 
-          <Section title="系统通知" hint="某个 CLI 停止输出时提醒你回来查看">
-            <div className="row">
-              <label className="switch-field">
-                <input
-                  type="checkbox"
-                  checked={cfg.notifications.cliIdle}
-                  onChange={(e) => patch({ notifications: { ...cfg.notifications, cliIdle: e.target.checked } })}
-                />
-                {cfg.notifications.cliIdle ? '已开启' : '已关闭'}
-              </label>
-            </div>
-          </Section>
-          <Section title="电源" hint="任务跑着的时候不让电脑睡">
+          <Section id="ui-power" title="电源" hint="任务跑着的时候不让电脑睡">
             <div className="row">
               <label className="switch-field">
                 <input
@@ -790,7 +852,7 @@ export default function SettingsPage({ view, onNav, onOpenTerminal }: Props): JS
               </label>
             </div>
           </Section>
-          <Section title="任务上报" hint="hook 常挂：自动拿到每个会话的任务名与待审批">
+          <Section id="ui-hooks" className="settings-span-all" title="任务上报" hint="hook 常挂：自动拿到每个会话的任务名与待审批">
             {clis.length === 0 ? (
               <p className="hint">正在检测本机 CLI…</p>
             ) : (
@@ -832,7 +894,7 @@ export default function SettingsPage({ view, onNav, onOpenTerminal }: Props): JS
               </>
             )}
           </Section>
-          <Section title="窗口" hint="点右上角关闭按钮时的行为">
+          <Section id="ui-window" title="窗口" hint="点右上角关闭按钮时的行为">
             <div className="row">
               <label className="field">关闭窗口时</label>
               <div className="seg">
@@ -849,7 +911,7 @@ export default function SettingsPage({ view, onNav, onOpenTerminal }: Props): JS
             )}
           </Section>
 
-          <Section title="便签" hint="浮窗行为与全局文字收集">
+          <Section id="ui-notes" title="便签" hint="浮窗行为与全局文字收集">
             <div className="row">
               <label className="field">浮窗行为</label>
               <div className="seg">
@@ -869,507 +931,19 @@ export default function SettingsPage({ view, onNav, onOpenTerminal }: Props): JS
             </div>
           </Section>
 
-          <DataDirectorySettings beforeMigrate={flushPendingSaves} />
-          <UpdateCard
-            config={cfg.update}
-            onChange={(next) => patch({ update: { ...cfg.update, ...next } })}
-          />
-        </>
+          <div id="ui-datadir" className="settings-span-all">
+            <DataDirectorySettings beforeMigrate={flushPendingSaves} />
+          </div>
+          <div id="ui-update" className="settings-span-all">
+            <UpdateCard
+              config={cfg.update}
+              onChange={(next) => patch({ update: { ...cfg.update, ...next } })}
+            />
+          </div>
+          </div>
+        </div>
       ) : null}
     </AppShell>
   )
 }
 
-function CommandsTab(props: {
-  commands: CommandConfig[]
-  onChange: (commands: CommandConfig[], debounceMs?: number) => void
-  injections: InjectionConfig[]
-  onInjectionsChange: (injections: InjectionConfig[]) => void
-  terminal: TerminalKind
-  cliConfigs: CliConfig[]
-  clis: CliStatus[]
-  launch: LaunchConfig
-  onLaunchChange: (launch: LaunchConfig) => void
-}): JSX.Element {
-  const change = (id: string, patch: Partial<CommandConfig>, debounceMs = 0): void =>
-    props.onChange(
-      props.commands.map((command) => (command.id === id ? { ...command, ...patch } : command)),
-      debounceMs
-    )
-
-  const [bridge, setBridge] = useState<BridgeInfo | null>(null)
-  const [pendingDelete, setPendingDelete] = useState<CommandConfig | null>(null)
-  /** 待确认移除的调度 CLI：✕ 一下就把档案从命令里摘掉，误点代价是下次启动少拉起一家 */
-  const [pendingChildCli, setPendingChildCli] = useState<{ command: CommandConfig; profileId: string; label: string } | null>(null)
-  const [editingCmdIds, setEditingCmdIds] = useState<Set<string>>(new Set())
-  const [expandedPromptIds, setExpandedPromptIds] = useState<Set<string>>(new Set())
-  const [selectingCliCmdId, setSelectingCliCmdId] = useState<string | null>(null)
-
-  useEffect(() => {
-    void window.clichilds.bridgeInfo().then(setBridge).catch((error: unknown) => toastFail(saveErrorMessage(error)))
-  }, [])
-
-  // 点击外部关闭添加 CLI 下拉面板
-  useEffect(() => {
-    if (!selectingCliCmdId) return
-    const handleClickOutside = (e: MouseEvent): void => {
-      const target = e.target as HTMLElement
-      if (!target.closest('.cmd-add-cli-wrapper')) {
-        setSelectingCliCmdId(null)
-      }
-    }
-    window.addEventListener('mousedown', handleClickOutside)
-    return () => window.removeEventListener('mousedown', handleClickOutside)
-  }, [selectingCliCmdId])
-
-  const toggleExpand = (id: string): void => {
-    setExpandedPromptIds((prev) => {
-      const next = new Set(prev)
-      if (next.has(id)) next.delete(id)
-      else next.add(id)
-      return next
-    })
-  }
-
-  const toggleEditing = (id: string, editing: boolean): void => {
-    setEditingCmdIds((prev) => {
-      const next = new Set(prev)
-      if (editing) next.add(id)
-      else next.delete(id)
-      return next
-    })
-    if (editing) {
-      setExpandedPromptIds((prev) => new Set(prev).add(id))
-    }
-  }
-
-
-  const toggleInjection = (id: string, enabled: boolean): void =>
-    props.onInjectionsChange(props.injections.map((item) => (item.id === id ? { ...item, enabled } : item)))
-
-  const getChildCliIds = (command: CommandConfig): string[] => {
-    if (command.builtinKind === 'design') return props.launch.designCliIds ?? []
-    if (command.builtinKind === 'write') return props.launch.codeWriterCliIds ?? []
-    if (command.builtinKind === 'review') return props.launch.codeReviewCliIds ?? []
-    return command.childCliIds ?? []
-  }
-
-  const handleAddChildCli = (command: CommandConfig, profileId: string): void => {
-    const curIds = getChildCliIds(command)
-    if (curIds.includes(profileId)) return
-    const nextIds = [...curIds, profileId]
-    if (command.builtinKind === 'design') {
-      props.onLaunchChange({ ...props.launch, designCliIds: nextIds })
-    } else if (command.builtinKind === 'write') {
-      props.onLaunchChange({ ...props.launch, codeWriterCliIds: nextIds })
-    } else if (command.builtinKind === 'review') {
-      props.onLaunchChange({ ...props.launch, codeReviewCliIds: nextIds })
-    } else {
-      change(command.id, { childCliIds: nextIds })
-    }
-    setSelectingCliCmdId(null)
-  }
-
-  const handleRemoveChildCli = (command: CommandConfig, profileId: string): void => {
-    const curIds = getChildCliIds(command)
-    const nextIds = curIds.filter((id) => id !== profileId)
-    if (command.builtinKind === 'design') {
-      props.onLaunchChange({ ...props.launch, designCliIds: nextIds })
-    } else if (command.builtinKind === 'write') {
-      props.onLaunchChange({ ...props.launch, codeWriterCliIds: nextIds })
-    } else if (command.builtinKind === 'review') {
-      props.onLaunchChange({ ...props.launch, codeReviewCliIds: nextIds })
-    } else {
-      change(command.id, { childCliIds: nextIds })
-    }
-  }
-
-  const renderCommandCard = (command: CommandConfig): JSX.Element => {
-    const kind = command.builtinKind
-    const fallback = kind ? DEFAULT_PROMPTS[kind] : ''
-    const shown = kind && !command.prompt.trim() ? fallback : command.prompt
-    const custom = !kind || (command.prompt.trim() !== '' && command.prompt !== fallback)
-    const isEditing = editingCmdIds.has(command.id)
-    const description = kind
-      ? COMMAND_DESCRIPTIONS[kind]
-      : (command.description?.trim() || `自定义命令：用户执行 /${command.name} 时使用。`)
-    const supportsChildClis = Boolean(kind) || command.allowChildClis === true
-    const childIds = getChildCliIds(command)
-    const selectedProfiles = childIds
-      .map((id) => props.cliConfigs.find((p) => p.id === id))
-      .filter((p): p is CliConfig => Boolean(p))
-    const availableProfiles = props.cliConfigs.filter((p) => !childIds.includes(p.id))
-
-    const isExpanded = expandedPromptIds.has(command.id) || isEditing
-
-    return (
-      <div className={`cmd-card ${command.enabled ? '' : 'disabled'}`} key={command.id}>
-        <div className="cmd-header-row">
-          <label className="switch-field">
-            <input
-              type="checkbox"
-              checked={command.enabled}
-              onChange={(e) => change(command.id, { enabled: e.target.checked })}
-            />
-            {command.enabled ? '已启用' : '已关闭'}
-          </label>
-          <b className="cmd-name-badge">/{command.name}</b>
-          <span className={`cmd-type-tag ${kind ? 'is-builtin' : 'is-custom'}`}>
-            {kind ? `内置 · ${COMMAND_LABEL[kind]}` : '自定义'}
-          </span>
-          <span className="hint">
-            {custom ? '自定义正文' : '内置默认'} · {shown.length} 字符
-          </span>
-          <span className="spacer" />
-          {!isEditing && (
-            <button
-              type="button"
-              className="secondary"
-              onClick={() => toggleExpand(command.id)}
-            >
-              {isExpanded ? '收起提示词' : '查看提示词'}
-            </button>
-          )}
-          {isEditing ? (
-            <button
-              type="button"
-              className="primary"
-              onClick={() => toggleEditing(command.id, false)}
-            >
-              完成编辑
-            </button>
-          ) : (
-            <button
-              type="button"
-              className="secondary"
-              onClick={() => toggleEditing(command.id, true)}
-            >
-              编辑正文
-            </button>
-          )}
-          {kind && isEditing && (
-            <button type="button" onClick={() => change(command.id, { prompt: '' })}>
-              恢复默认
-            </button>
-          )}
-          {!kind && (
-            <button
-              type="button"
-              className="danger"
-              onClick={() => setPendingDelete(command)}
-            >
-              删除
-            </button>
-          )}
-        </div>
-
-        {/* 说明展示：极简纯文本行，彻底告别沉重包裹框 */}
-        <div className="cmd-desc-row">
-          <span className="cmd-desc-text">{description}</span>
-        </div>
-
-        {/* 自定义命令专属配置行 */}
-        {!kind && (
-          <div className="cmd-custom-fields">
-            <div className="row cmd-name-row">
-              <label className="field">命令名</label>
-              <span className="cmd-name-input">
-                <span className="cmd-prefix">/</span>
-                <input
-                  value={command.name}
-                  maxLength={48}
-                  onChange={(e) => change(command.id, { name: e.target.value.replace(/^\//, '') })}
-                />
-              </span>
-            </div>
-            <div className="row">
-              <label className="switch-field">
-                <input
-                  type="checkbox"
-                  checked={command.allowChildClis === true}
-                  onChange={(e) => change(command.id, { allowChildClis: e.target.checked })}
-                />
-                允许自主调用子 CLI
-              </label>
-            </div>
-          </div>
-        )}
-
-        {/* 子 CLI 调度行：扁平轻量排布，去除独立灰色大外框 */}
-        {supportsChildClis && (
-          <div className="cmd-child-clis-row">
-            <span className="cmd-child-clis-label">子 CLI：</span>
-            <div className="cmd-child-clis-chips">
-              {selectedProfiles.map((p) => {
-                const labels = profileLabels(p, props.clis)
-                return (
-                  <span key={p.id} className="cmd-child-cli-chip">
-                    <span className="chip-cli">{labels.cliLabel}</span>
-                    <span className="chip-name">{labels.label}</span>
-                    <button
-                      type="button"
-                      className="chip-remove"
-                      title="从该命令中移除此 CLI"
-                      aria-label="移除此 CLI"
-                      onClick={() =>
-                        setPendingChildCli({
-                          command,
-                          profileId: p.id,
-                          label: `${labels.cliLabel} · ${labels.label}`
-                        })
-                      }
-                    >
-                      ✕
-                    </button>
-                  </span>
-                )
-              })}
-              <div className="cmd-add-cli-wrapper">
-                <button
-                  type="button"
-                  className="cmd-add-cli-btn"
-                  onClick={() => setSelectingCliCmdId(selectingCliCmdId === command.id ? null : command.id)}
-                  title="为该命令添加调度的子 CLI"
-                >
-                  + 添加 CLI
-                </button>
-                {selectingCliCmdId === command.id && (
-                  <div className="cmd-cli-dropdown">
-                    <div className="cmd-cli-dropdown-head">选择要调度的 CLI 档案</div>
-                    {availableProfiles.length === 0 ? (
-                      <div className="cmd-cli-dropdown-empty">
-                        {props.cliConfigs.length === 0 ? '尚未配置任何 CLI 档案' : '所有已配置的 CLI 均已添加'}
-                      </div>
-                    ) : (
-                      <div className="cmd-cli-dropdown-list">
-                        {availableProfiles.map((p) => {
-                          const labels = profileLabels(p, props.clis)
-                          return (
-                            <button
-                              key={p.id}
-                              type="button"
-                              className="cmd-cli-dropdown-item"
-                              onClick={() => handleAddChildCli(command, p.id)}
-                            >
-                              <span className="cli-tag">{labels.cliLabel}</span>
-                              <span className="profile-name">{labels.label}</span>
-                            </button>
-                          )
-                        })}
-                      </div>
-                    )}
-                  </div>
-                )}
-              </div>
-            </div>
-          </div>
-        )}
-
-        {/* 提示词正文区域：默认折叠隐藏，仅在用户点击「查看提示词」或「编辑正文」时展示 */}
-        {isExpanded && (
-          isEditing ? (
-            <div className="cmd-editor-wrap">
-              <textarea
-                className="prompt-area"
-                spellCheck={false}
-                autoFocus
-                value={shown}
-                placeholder={kind ? DEFAULT_PROMPTS[kind] : '请输入命令提示词，使用 {query} 引用用户参数'}
-                onChange={(e) => {
-                  const next = e.target.value
-                  const isDefault = kind && (next.trim() === '' || next === fallback)
-                  change(command.id, { prompt: isDefault ? '' : next }, 400)
-                }}
-              />
-              <div className="cmd-editor-footer">
-                <span className="hint">编辑中 · 修改将自动落盘保存</span>
-                <button
-                  type="button"
-                  className="primary"
-                  onClick={() => toggleEditing(command.id, false)}
-                  style={{ fontSize: 12, padding: '3px 12px' }}
-                >
-                  完成
-                </button>
-              </div>
-            </div>
-          ) : (
-            <div
-              className="cmd-view-box"
-              onClick={() => toggleEditing(command.id, true)}
-              title="点击切换到编辑框进行修改"
-            >
-              <pre className="cmd-view-content">{shown}</pre>
-              <div className="cmd-view-overlay">
-                <span>点击切换到编辑框</span>
-              </div>
-            </div>
-          )
-        )}
-      </div>
-    )
-
-  }
-
-  const builtinCommands = props.commands.filter((c) => Boolean(c.builtinKind))
-  const customCommands = props.commands.filter((c) => !c.builtinKind)
-
-  return (
-    <>
-      {/* 3c: 将默认命令和自定义命令区分开 */}
-      <Section title="内置默认命令" hint="系统内置核心工作流，支持自主调度子 CLI 并行协同">
-        <div className="callout">
-          内置命令提示词支持 {PLACEHOLDER_HINT}。留空或恢复默认即自动沿用内置推荐逻辑。
-        </div>
-        {builtinCommands.map(renderCommandCard)}
-      </Section>
-
-      <Section
-        title="自定义命令"
-        hint="用户自建的拓展命令，通过占位符将任务委托给主终端或子 CLI"
-        action={
-          <button
-            className="add"
-            onClick={() =>
-              props.onChange([
-                ...props.commands,
-                {
-                  id: crypto.randomUUID(),
-                  name: `my-command-${props.commands.filter((item) => !item.builtinKind).length + 1}`,
-                  enabled: true,
-                  allowChildClis: false,
-                  childCliIds: [],
-                  prompt: '请处理以下需求：\n{query}'
-                }
-              ])
-            }
-          >
-            + 新增命令
-          </button>
-        }
-      >
-        {customCommands.length === 0 ? (
-          <div className="empty">暂无自定义命令，点击右上角「+ 新增命令」进行添加</div>
-        ) : (
-          customCommands.map(renderCommandCard)
-        )}
-      </Section>
-
-      {/* 3b: 默认注入卡片内优化，杜绝字竖着显示 */}
-      <Section title="默认注入" hint="启动主 CLI 时追加到它的系统提示；下次启动会话生效">
-        {props.injections.map((item) => {
-          const isRename = item.builtinKind === 'rename' || item.builtinKind === 'taskname'
-          return (
-            <div className={`injection-card ${item.enabled ? '' : 'disabled'}`} key={item.id}>
-              <div className="injection-card-head">
-                <label className="switch-field">
-                  <input
-                    type="checkbox"
-                    checked={item.enabled}
-                    onChange={(e) => toggleInjection(item.id, e.target.checked)}
-                  />
-                  <span>{item.enabled ? '已启用' : '已关闭'}</span>
-                </label>
-                <b className="injection-card-title">{item.name}</b>
-                <span className="injection-card-badge">系统注入</span>
-              </div>
-
-              <div className="injection-card-desc">{item.description}</div>
-
-              {isRename && (
-                <div className="injection-clis">
-                  <span className="injection-clis-label">生效 CLI：</span>
-                  <div className="injection-clis-options">
-                    {[
-                      { id: 'agy' as CliId, label: 'Antigravity CLI' },
-                      { id: 'codex' as CliId, label: 'Codex CLI' },
-                      { id: 'qoder' as CliId, label: 'Qoder CLI' },
-                      { id: 'codebuddy' as CliId, label: 'CodeBuddy CLI' },
-                      { id: 'pi' as CliId, label: 'Pi CLI' }
-                    ].map((cli) => {
-                      const targetList = item.targetClis ?? ['agy']
-                      const checked = targetList.includes(cli.id)
-                      return (
-                        <label key={cli.id} className={`injection-cli-chip ${item.enabled ? '' : 'disabled'}`}>
-                          <input
-                            type="checkbox"
-                            disabled={!item.enabled}
-                            checked={checked}
-                            onChange={(e) => {
-                              const nextTargets = e.target.checked
-                                ? [...new Set([...targetList, cli.id])]
-                                : targetList.filter((id) => id !== cli.id)
-                              props.onInjectionsChange(
-                                props.injections.map((inj) =>
-                                  inj.id === item.id ? { ...inj, targetClis: nextTargets } : inj
-                                )
-                              )
-                            }}
-                          />
-                          <span>{cli.label}</span>
-                        </label>
-                      )
-                    })}
-                  </div>
-                </div>
-              )}
-
-              {item.builtinKind === 'present' ? (
-                <details className="injection-preview">
-                  <summary>查看注入正文（只读）</summary>
-                  <pre>
-                    {buildPresentInjection(
-                      bridge ? `http://127.0.0.1:${bridge.port}` : 'http://127.0.0.1:<bridge 端口>',
-                      '<本会话 id>',
-                      dialectForShell(props.terminal)
-                    )}
-                  </pre>
-                </details>
-              ) : isRename ? (
-                <details className="injection-preview">
-                  <summary>查看注入正文（只读）</summary>
-                  <pre>
-                    {buildRenameInjection(
-                      bridge ? `http://127.0.0.1:${bridge.port}` : 'http://127.0.0.1:<bridge 端口>',
-                      '<本会话 id>',
-                      dialectForShell(props.terminal)
-                    )}
-                  </pre>
-                </details>
-              ) : null}
-            </div>
-          )
-        })}
-      </Section>
-
-      {pendingDelete ? (
-        <ConfirmDialog
-          title="删除自定义命令"
-          confirmText="删除"
-          onCancel={() => setPendingDelete(null)}
-          onConfirm={() => {
-            props.onChange(props.commands.filter((item) => item.id !== pendingDelete.id))
-            setPendingDelete(null)
-          }}
-        >
-          确定删除自定义命令 <b>/{pendingDelete.name}</b> 吗？删除后其正文一并移除，且无法恢复。
-        </ConfirmDialog>
-      ) : null}
-
-      {pendingChildCli ? (
-        <ConfirmDialog
-          title="移除调度的 CLI"
-          confirmText="移除"
-          onCancel={() => setPendingChildCli(null)}
-          onConfirm={() => {
-            handleRemoveChildCli(pendingChildCli.command, pendingChildCli.profileId)
-            setPendingChildCli(null)
-          }}
-        >
-          将把 <b>{pendingChildCli.label}</b> 从 <b>/{pendingChildCli.command.name}</b> 的调度列表里移除，
-          之后这个命令不会再拉起它（命令正文不受影响，随时可以重新加回来）。
-        </ConfirmDialog>
-      ) : null}
-    </>
-  )
-}

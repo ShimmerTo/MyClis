@@ -67,8 +67,8 @@ function usageLine(usage: TokenUsage): string {
 export default function TerminalView({ termId, workDir }: TerminalViewProps): JSX.Element {
   const hostRef = useRef<HTMLDivElement>(null)
   const shellRef = useRef<HTMLDivElement>(null)
-  /** 当前该浮出哪个图标；鼠标不在滚动条两端时为 null */
-  const [hint, setHint] = useState<'top' | 'bottom' | null>(null)
+  /** 「回到顶部」只在贴住滚动条上端时浮出；「回到最底部」常显，不参与这个状态 */
+  const [hint, setHint] = useState<'top' | null>(null)
 
   useEffect(() => {
     const host = hostRef.current
@@ -86,7 +86,6 @@ export default function TerminalView({ termId, workDir }: TerminalViewProps): JS
       return
     }
     if (e.clientY <= box.top + HINT_ZONE_HEIGHT) setHint('top')
-    else if (e.clientY >= box.bottom - HINT_ZONE_HEIGHT) setHint('bottom')
     else setHint(null)
   }
 
@@ -116,8 +115,9 @@ export default function TerminalView({ termId, workDir }: TerminalViewProps): JS
           <path d="M4.4 11.6h7.2" fill="none" stroke="currentColor" strokeWidth="1.4" strokeLinecap="round" />
         </svg>
       </button>
+      {/* 「滚动到最底部」常显：终端内容一长就要能一眼找到回底部的入口，不再只在热区悬停时浮出 */}
       <button
-        className={`term-scroll-hint bottom ${hint === 'bottom' ? 'on' : ''}`}
+        className="term-scroll-hint bottom on"
         tabIndex={-1}
         title="滚动到最底部"
         onClick={() => scrollTerminalToBottom(termId)}

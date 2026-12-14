@@ -1,8 +1,9 @@
 import { useEffect, useRef, useState } from 'react'
 import type { SshChallenge, SshSnapshot, SshTerminalInfo } from '../../packages/ssh/src/contracts'
 import { ApprovalHost, isExpired, formatLocalDate, ModalFrame, useApprovalClock, type ApprovalViewModel } from '../components/approval'
-import { dismissSshNotice, dismissSshToast, refreshSsh, reportSshError, setSshUi, sshApi, sshError, useSshAction, useSshStore } from './store'
+import { dismissSshNotice, dismissSshToast, recordSshApprovalDecision, refreshSsh, reportSshError, setSshUi, sshApi, sshError, useSshAction, useSshStore } from './store'
 import { mountSshTerminal, disposeSshTerminal, reconcileSshTerminals } from './terminalPool'
+import { saveConfig, useSettings } from '../store'
 import { SshRequestResult } from './Records'
 import { ActionFeedback, authorizationLabel, Field, requestLabels, SshStoreNotice, sshRequestKey, sshTarget } from './ui'
 import './ssh.css'
@@ -88,14 +89,20 @@ function TerminalSurface({ terminalId }: { terminalId: string }): JSX.Element {
 }
 
 function TerminalDialog({ terminal, snapshot, onClose }: { terminal: SshTerminalInfo; snapshot: SshSnapshot; onClose: () => void }): JSX.Element {
-  const [maximized, setMaximized] = useState(false)
+  const { cfg } = useSettings()
+  // SSH 弹窗挂在 App 根部、不在 WorkbenchPage 树内，单独读全局默认并写回
+  const [maximized, setMaximized] = useState(() => cfg?.ui.floatMaximized === true)
   const [confirmClose, setConfirmClose] = useState(false)
   const action = useSshAction()
   const profile = snapshot.config.connections.find((item) => item.id === terminal.connectionId)
   const scope = snapshot.config.scopes.find((item) => item.scopeId === terminal.scopeId)
   const title = `${profile ? sshTarget(profile) : '这台服务器已删除'} · ${terminal.scopeId ? scope?.label ?? terminal.scopeId : '你自己在用的终端'}`
   return <ModalFrame title={title} className={`ssh-terminal-modal ${maximized ? 'ssh-maximized' : ''}`} backdropClose onClose={onClose}
-    headerActions={<button type="button" className="ssh-window-btn" onClick={() => setMaximized((value) => !value)}>{maximized ? '还原' : '最大化'}</button>}>
+    headerActions={<button type="button" className="ssh-window-btn" onClick={() => {
+      const next = !maximized
+      setMaximized(next)
+      if (cfg) void saveConfig({ ...cfg, ui: { ...cfg.ui, floatMaximized: next } }).catch(() => undefined)
+    }}>{maximized ? '还原' : '最大化'}</button>}>
     <div className="ssh-ui ssh-terminal-layout">
       <TerminalSurface terminalId={terminal.id} />
       <ActionFeedback {...action} />
@@ -115,7 +122,7 @@ function TerminalDialog({ terminal, snapshot, onClose }: { terminal: SshTerminal
 }
 
 /** 每个页面都挂一份的 SSH 宿主：命令审批卡片、后台连接的认证入口、终端窗口。 */
-export function SshGlobalHost({ activeSessionId, inlineContainer }: { activeSessionId?: string; inlineContainer?: HTMLElement | null }): JSX.Element {
+export function SshGlobalHost(): JSX.Element {
   const { snapshot, loadError, ui, notices, toasts } = useSshStore()
   const [busyIds, setBusyIds] = useState<Set<string>>(new Set())
   const [errors, setErrors] = useState<Map<string, string>>(new Map())
@@ -131,7 +138,7 @@ export function SshGlobalHost({ activeSessionId, inlineContainer }: { activeSess
   const challenge = snapshot?.challenges.find((item) => item.id === ui.challengeId)
   const terminal = snapshot?.terminals.find((item) => item.id === ui.terminalId)
   const views: ApprovalViewModel[] = requests.map((request) => ({
-    id: sshRequestKey(request), contextKey: request.sessionId, title: 'SSH：AI 想执行一条命令',
+    id: sshRequestKey(request), title: 'SSH：AI 想执行一条命令',
     sourceLabel: `${request.sessionLabel} · ${authorizationLabel(request)}`,
     contextItems: [
       { label: '项目', value: request.scopeLabel },
@@ -160,6 +167,15 @@ export function SshGlobalHost({ activeSessionId, inlineContainer }: { activeSess
     setErrors((previous) => { const next = new Map(previous); next.delete(id); return next })
     try {
       await sshApi().requestDecide(payload)
+      recordSshApprovalDecision({
+        key: id,
+        command: original.command,
+        sessionLabel: original.sessionLabel,
+        sessionId: original.sessionId,
+        target: original.target,
+        decision,
+        decidedAt: Date.now()
+      })
       return true
     } catch (cause: unknown) {
       const message = sshError(cause)
@@ -187,7 +203,7 @@ export function SshGlobalHost({ activeSessionId, inlineContainer }: { activeSess
         )
       })}
     </div>}
-    <ApprovalHost views={views} activeContext={activeSessionId} inlineContainer={inlineContainer} detailId={ui.approvalId}
+    <ApprovalHost source="ssh" views={views} detailId={ui.approvalId}
       onOpenDetail={(approvalId) => setSshUi({ approvalId })} onDecision={decide}
       busyIds={disabledIds} errors={errors} disabled={!!loadError || !!snapshot?.error}
       renderOutcome={(id) => { const request = requests.find((item) => sshRequestKey(item) === id); return request ? <SshRequestResult key={id} request={request} /> : null }} />

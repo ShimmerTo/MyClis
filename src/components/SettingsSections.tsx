@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useRef, useState } from 'react'
+import { forwardRef, useCallback, useEffect, useImperativeHandle, useRef, useState } from 'react'
 import { createPortal } from 'react-dom'
 import type { ReactNode } from 'react'
 import type {
@@ -9,13 +9,17 @@ import type {
   CliStatus,
   ExternalEditorId,
   ExternalEditorStatus,
+  GitTab,
+  ThemePalette,
   WorkDirGroup,
   WorkDirInitEntry,
   WorkDirInitSnapshot
 } from '@shared/types'
+import { PALETTES } from '@shared/types'
 import { autoAlias, permissionLabelOf } from '@shared/profile'
 import { ConfirmDialog } from './ConfirmDialog'
 import { CliModelsModal } from './CliModelsModal'
+import { ContextWindowField } from './ContextWindowField'
 import { ModelCombo } from './ModelCombo'
 import { SelectCombo } from './SelectCombo'
 import { IconChanges } from './ChangesDrawer'
@@ -28,6 +32,8 @@ import { useDatabase } from '../database/store'
 import type { View } from './AppShell'
 
 export function Section(props: {
+  /** 分区锚点 id：设置页左侧分区导航靠它定位，不传时行为与原来完全一致 */
+  id?: string
   title: string
   hint?: ReactNode
   action?: ReactNode
@@ -36,7 +42,7 @@ export function Section(props: {
   children: ReactNode
 }): JSX.Element {
   return (
-    <section className={props.className ? `section ${props.className}` : 'section'}>
+    <section id={props.id} className={props.className ? `section ${props.className}` : 'section'}>
       <div className="section-head">
         <h2>{props.title}</h2>
         {props.hint && <span className="hint" title={typeof props.hint === 'string' ? props.hint : undefined}>{props.hint}</span>}
@@ -45,6 +51,34 @@ export function Section(props: {
       </div>
       {props.children}
     </section>
+  )
+}
+
+/**
+ * 主题色选择器：8 套调色板色卡 + 中文名 + 选中态。
+ * 纯展示组件，选中回调由调用方接 applyTheme 与配置写盘；compact 用于引导页第三步的紧凑形态。
+ */
+export function PalettePicker(props: {
+  value: ThemePalette
+  onChange: (palette: ThemePalette) => void
+  compact?: boolean
+}): JSX.Element {
+  return (
+    <div className={props.compact ? 'palette-picker compact' : 'palette-picker'} role="group" aria-label="主题色">
+      {PALETTES.map((p) => (
+        <button
+          type="button"
+          key={p.id}
+          className={`palette-card${props.value === p.id ? ' on' : ''}`}
+          aria-pressed={props.value === p.id}
+          title={p.label}
+          onClick={() => props.onChange(p.id)}
+        >
+          <span className="palette-dot" style={{ background: p.dot }} />
+          <span className="palette-name">{p.label}</span>
+        </button>
+      ))}
+    </div>
   )
 }
 
@@ -112,7 +146,12 @@ export function CliConfigListEditor(props: {
     const finish = (ok: boolean): void =>
       setTests((current) => ({ ...current, [item.id]: ok ? { running: false, ok: true } : { running: false } }))
     try {
-      const res = await window.clichilds.cliModelTest({ cli: item.cli, model: item.model ?? '' })
+      const res = await window.clichilds.cliModelTest({
+        cli: item.cli,
+        model: item.model ?? '',
+        reasoningEffort: item.reasoningEffort,
+        contextWindow: item.contextWindow
+      })
       finish(res.ok)
       showToast(
         res.ok
@@ -138,10 +177,11 @@ export function CliConfigListEditor(props: {
   return (
     <Section
       title="CLI 设置"
-      hint="别名留空 = CLI名-模型名-权限名；▶ = 用该行的模型实跑一次测试"
+      hint="别名留空 = CLI名-模型名-权限名；▶ = 用该行的模型实跑一次测试；不支持调优的 CLI 列以横杠占位对齐"
       action={
         <button
-          className="add"
+          type="button"
+          className="oc-btn oc-btn-primary"
           disabled={!firstCli}
           title={firstCli ? undefined : '未检测到已安装的 CLI'}
           onClick={() =>
@@ -174,99 +214,160 @@ export function CliConfigListEditor(props: {
             : '未检测到已安装的 CLI，先安装并重新检测后再添加。'}
         </div>
       )}
-      {items.map((item, i) => {
-        const status = clis.find((cli) => cli.id === item.cli)
-        // 下拉只列已检测到的 CLI；已保存档案若其 CLI 当前未检测到，保留自身一项以便改选
-        const cliOptions = status && !status.installed ? [...installed, status] : installed
-        const permissionOptions = status?.permissionOptions ?? []
-        const permission =
-          permissionOptions.find((option) => option.id === item.permissionMode) ?? permissionOptions[0]
-        const auto = autoAlias(
-          status?.label ?? item.cli,
-          item.model ?? '',
-          permissionLabelOf(permissionOptions, item.permissionMode)
-        )
-        const update = (patch: Partial<CliConfig>): void => {
-          const next = [...items]
-          next[i] = { ...item, ...patch }
-          props.onChange(next)
-        }
-        const candidates = cliModels[item.cli] ?? []
-        const modelTitle = candidates.length > 0
-          ? `${candidates.length} 条候选来自「可用模型」卡片；也可直接手输；留空 = CLI 默认模型`
-          : '「可用模型」卡片里还没有这个 CLI 的候选，直接手输；留空 = CLI 默认模型'
-        const test = tests[item.id]
-        const testDisabled = !status?.installed || !status?.canTestModel || Boolean(test?.running)
-        const testTitle = !status?.installed
-          ? '未检测到该 CLI'
-          : !status?.canTestModel
-            ? `${status?.label ?? item.cli} 不支持非交互测试`
-            : `用${item.model ? `模型 ${item.model}` : ' CLI 默认模型'}实跑一次最小测试（真实调用模型，可能耗时较久）`
-        return (
-          <div className="cli-config-row" key={item.id}>
-            <span className="idx">{i + 1}</span>
-            <input
-              className="alias"
-              placeholder={auto}
-              maxLength={40}
-              title={`档案显示名；留空 = ${auto}`}
-              value={item.alias ?? ''}
-              onChange={(e) => update({ alias: e.target.value })}
-            />
-            <SelectCombo
-              value={item.cli}
-              onChange={(val) => {
-                clearTest(item.id)
-                update({ cli: val as CliId, permissionMode: 'default' })
-              }}
-              options={cliOptions.map((cli) => ({
-                value: cli.id,
-                label: `${cli.label}${cli.installed ? '' : '（未检测到）'}`
-              }))}
-            />
-            <ModelCombo
-              placeholder="模型（留空 = CLI 默认）"
-              title={modelTitle}
-              value={item.model ?? ''}
-              options={candidates}
-              onChange={(model) => {
-                clearTest(item.id)
-                update({ model })
-              }}
-            />
-            <label className="permission-cell">
-              <SelectCombo
-                className={permission?.dangerous ? 'danger-select' : ''}
-                value={permission?.id ?? 'default'}
-                title={permission?.description}
-                onChange={(val) => update({ permissionMode: val })}
-                options={permissionOptions.map((option) => ({
-                  value: option.id,
-                  label: option.label
-                }))}
-              />
-            </label>
-            <span className="cli-row-actions">
-              <button
-                className={`cli-test ${test?.running ? 'running' : test?.ok ? 'ok' : ''}`}
-                disabled={testDisabled}
-                title={testTitle}
-                aria-label="测试该模型"
-                onClick={() => void runTest(item)}
-              >
-                {test?.running ? <span className="cli-test-spin" /> : test?.ok ? TEST_ICON.ok : TEST_ICON.idle}
-              </button>
-              <button
-                className="danger"
-                onClick={() => setPendingRemove(item)}
-                title="删除这个 CLI 档案"
-              >
-                ✕
-              </button>
-            </span>
+      {items.length > 0 && (
+        <div className="cli-config-table-wrap">
+          <div className="cli-config-header">
+            <span className="idx">#</span>
+            <span className="col-alias">档案别名</span>
+            <span className="col-cli">CLI 类型</span>
+            <span className="col-model">模型</span>
+            <span className="col-perm">权限模式</span>
+            <span className="col-effort">思考强度</span>
+            <span className="col-context">上下文长度</span>
+            <span className="col-actions">操作</span>
           </div>
-        )
-      })}
+          {items.map((item, i) => {
+            const status = clis.find((cli) => cli.id === item.cli)
+            // 下拉只列已检测到的 CLI；已保存档案若其 CLI 当前未检测到，保留自身一项以便改选
+            const cliOptions = status && !status.installed ? [...installed, status] : installed
+            const permissionOptions = status?.permissionOptions ?? []
+            const permission =
+              permissionOptions.find((option) => option.id === item.permissionMode) ?? permissionOptions[0]
+            const auto = autoAlias(
+              status?.label ?? item.cli,
+              item.model ?? '',
+              permissionLabelOf(permissionOptions, item.permissionMode)
+            )
+            const update = (patch: Partial<CliConfig>): void => {
+              const next = [...items]
+              next[i] = { ...item, ...patch }
+              props.onChange(next)
+            }
+            const candidates = cliModels[item.cli] ?? []
+            const modelTitle = candidates.length > 0
+              ? `${candidates.length} 条候选来自「可用模型」卡片；也可直接手输；留空 = CLI 默认模型`
+              : '「可用模型」卡片里还没有这个 CLI 的候选，直接手输；留空 = CLI 默认模型'
+            const test = tests[item.id]
+            const efforts = status?.effortOptions ?? []
+            const contextSpec = status?.contextWindow
+            const testDisabled = !status?.installed || !status?.canTestModel || Boolean(test?.running)
+            const testTitle = !status?.installed
+              ? '未检测到该 CLI'
+              : !status?.canTestModel
+                ? `${status?.label ?? item.cli} 不支持非交互测试`
+                : `用${item.model ? `模型 ${item.model}` : ' CLI 默认模型'}实跑一次最小测试（真实调用模型，可能耗时较久）`
+            return (
+              <div className="cli-config-row" key={item.id}>
+                <span className="idx">{i + 1}</span>
+                <input
+                  className="alias"
+                  placeholder={auto}
+                  maxLength={40}
+                  title={`档案显示名；留空 = ${auto}`}
+                  value={item.alias ?? ''}
+                  onChange={(e) => update({ alias: e.target.value })}
+                />
+                <div className="cli-cell-type">
+                  <SelectCombo
+                    value={item.cli}
+                    onChange={(val) => {
+                      clearTest(item.id)
+                      // 换 CLI 类型后旧档位/窗口可能不被新 CLI 接受：清掉，由新 CLI 自己决定默认
+                      update({ cli: val as CliId, permissionMode: 'default', reasoningEffort: undefined, contextWindow: undefined })
+                    }}
+                    options={cliOptions.map((cli) => ({
+                      value: cli.id,
+                      label: `${cli.label}${cli.installed ? '' : '（未检测到）'}`
+                    }))}
+                  />
+                </div>
+                <div className="cli-cell-model">
+                  <ModelCombo
+                    placeholder="模型（留空 = 默认）"
+                    title={modelTitle}
+                    value={item.model ?? ''}
+                    options={candidates}
+                    onChange={(model) => {
+                      clearTest(item.id)
+                      update({ model })
+                    }}
+                  />
+                </div>
+                <div className="cli-cell-perm">
+                  <SelectCombo
+                    className={permission?.dangerous ? 'danger-select' : ''}
+                    value={permission?.id ?? 'default'}
+                    title={permission?.description}
+                    onChange={(val) => update({ permissionMode: val })}
+                    options={permissionOptions.map((option) => ({
+                      value: option.id,
+                      label: option.label
+                    }))}
+                  />
+                </div>
+                <div className="cli-cell-effort">
+                  {efforts.length > 0 ? (
+                    <SelectCombo
+                      variant="compact"
+                      className="cli-tuning-select"
+                      value={item.reasoningEffort ?? ''}
+                      options={[
+                        { value: '', label: 'CLI 默认' },
+                        ...efforts.map((option) => ({ value: option.id, label: option.label }))
+                      ]}
+                      title="传给该 CLI 的思考强度；留空 = 跟随 CLI 默认"
+                      onChange={(val) => update({ reasoningEffort: val || undefined })}
+                    />
+                  ) : (
+                    <div className="cli-cell-disabled" title="当前 CLI 不支持调节思考强度">
+                      <span>—</span>
+                    </div>
+                  )}
+                </div>
+                <div className="cli-cell-context">
+                  {contextSpec ? (
+                    <div className="cli-context-combo">
+                      <ContextWindowField
+                        value={item.contextWindow}
+                        placeholder={contextSpec.placeholder}
+                        title={`${contextSpec.hint}；留空 = 跟随 CLI 默认；右侧箭头可选常用值`}
+                        footerHint="留空 = 跟随 CLI 默认"
+                        onCommit={(next) => update({ contextWindow: next })}
+                      />
+                      <span className="cli-tuning-unit">tokens</span>
+                    </div>
+                  ) : (
+                    <div className="cli-cell-disabled" title="当前 CLI 不支持自定义上下文长度">
+                      <span>—</span>
+                    </div>
+                  )}
+                </div>
+                <span className="cli-row-actions">
+                  <button
+                    type="button"
+                    className={`cli-test ${test?.running ? 'running' : test?.ok ? 'ok' : ''}`}
+                    disabled={testDisabled}
+                    title={testTitle}
+                    aria-label="测试该模型"
+                    onClick={() => void runTest(item)}
+                  >
+                    {test?.running ? <span className="cli-test-spin" /> : test?.ok ? TEST_ICON.ok : TEST_ICON.idle}
+                  </button>
+                  <button
+                    type="button"
+                    className="danger"
+                    onClick={() => setPendingRemove(item)}
+                    title="删除这个 CLI 档案"
+                    aria-label="删除这个 CLI 档案"
+                  >
+                    ✕
+                  </button>
+                </span>
+              </div>
+            )
+          })}
+        </div>
+      )}
       {pendingRemove ? (
         <ConfirmDialog
           title="删除 CLI 档案"
@@ -497,6 +598,7 @@ function sortDirEntries<T extends { d: string }>(entries: T[]): T[] {
  */
 const workDirCache = {
   counts: {} as Record<string, number>,
+  conflicts: {} as Record<string, number>,
   branches: {} as Record<string, string | null>,
   branchFrom: {} as Record<string, string | null>,
   initStatus: {} as Record<string, WorkDirInitEntry['status']>,
@@ -573,7 +675,7 @@ function IconJetBrainsTile(props: { mark: string; color: string }): JSX.Element 
         x="12"
         y="16.2"
         textAnchor="middle"
-        fontFamily="'Segoe UI', Arial, sans-serif"
+        fontFamily="system-ui, 'Segoe UI', 'Microsoft YaHei UI', 'Microsoft YaHei', sans-serif"
         fontSize="8.5"
         fontWeight="700"
         letterSpacing="-0.2"
@@ -598,9 +700,9 @@ function ipcMessage(error: unknown): string {
 
 function WorkDirCard(props: {
   dir: string
-  index: number
-  editing: boolean
   count: number
+  /** 未解决冲突文件数（含双方均已删除）；0 或快照未就绪时不显示提示 */
+  conflictCount?: number
   /** 当前 Git 分支；非 Git 仓库或还没有提交时为 null */
   branch?: string | null
   /** 当前分支的创建来源；null = 没有可用的创建记录 */
@@ -614,14 +716,11 @@ function WorkDirCard(props: {
   /** 启动初始化的读取状态：pending 显示读取中，error 显示失败原因 */
   initStatus?: WorkDirInitEntry['status']
   initError?: string
-  onMoveGroup: (groupId: string) => void
-  onStartEdit: () => void
-  onDoneEdit: () => void
-  onCancelEdit: () => void
-  onPick: () => void
-  onChangeText: (text: string) => void
+  /** 点「编辑」打开编辑弹窗：同时设置目录路径与所属分组 */
+  onEdit: () => void
   onRemove: () => void
-  onOpenChanges?: (dir: string) => void
+  /** tab 给定时直达该页卡（冲突提示进冲突页），不传时沿用目录上次页卡 */
+  onOpenChanges?: (dir: string, tab?: GitTab) => void
   onOpenDir: (dir: string) => void
   onOpenTerminal?: (dir: string) => void
   onOpenEditor: (editor: ExternalEditorId, dir: string) => void
@@ -664,198 +763,191 @@ function WorkDirCard(props: {
       : props.branch?.startsWith('HEAD@')
         ? `分离 HEAD @${props.branch.slice(5)}`
         : props.branch
+  /** 卡片头右上角的分组名按真实分组 id 查；这里只展示，改分组仍走下方下拉 */
+  const groupLabel = props.groups.find((item) => item.id === props.group)?.name ?? ''
+  /** 分支标签的完整提示：分离 HEAD 与「基于 X 创建」两种都要给到原文 */
+  const branchTitle = detached
+    ? `分离 HEAD，不在任何分支上（${(props.branch ?? '').replace(/^HEAD@?/, '').replace(/^$/, 'HEAD')}）`
+    : props.branchFrom
+      ? `基于 ${props.branchFrom} 创建 · 当前分支：${props.branch}`
+      : `当前 Git 分支：${props.branch}`
+  /** 有创建来源时显示「来源 → 当前」，两段各自省略、箭头始终可见 */
+  const branchContent = props.branchFrom && !detached ? (
+    <>
+      <span className="oc-wd-branch-from">{props.branchFrom}</span>
+      <span className="oc-wd-branch-arrow" aria-hidden="true">→</span>
+      <span className="oc-wd-branch-current">{branchLabel}</span>
+    </>
+  ) : (
+    <span className="oc-wd-branch-current">{branchLabel}</span>
+  )
+  /** 只有主进程快照跑完（done）且确实是 Git 仓库（branch 非空）才敢下「改动数」结论；
+      非 Git 目录、还没进快照、初始化失败一律不渲染，避免把数据缺失当成「干净」。 */
+  const hasGitSnapshot = props.initStatus === 'done' && props.branch != null && !props.initError
+  /** 冲突提示：红色标签点击直达该目录的冲突页，批量与单个解决都在那里 */
+  const conflictTag =
+    hasGitSnapshot && (props.conflictCount ?? 0) > 0 ? (
+      <button
+        type="button"
+        className="oc-wd-tag danger oc-wd-tag-btn"
+        title={`${props.conflictCount} 个冲突文件待解决，点击打开冲突页`}
+        aria-label={`${props.conflictCount} 个冲突文件待解决，打开冲突页`}
+        onClick={() => props.onOpenChanges?.(props.dir.trim(), 'conflict')}
+      >
+        {props.conflictCount} 个冲突
+      </button>
+    ) : null
+  /** 有改动时做成按钮：点数字直接打开 Git 变更浮窗，与底部 Git 图标同一入口 */
+  const changeTag = !hasGitSnapshot
+    ? null
+    : props.count > 0
+      ? (
+        <button
+          type="button"
+          className="oc-wd-tag warn oc-wd-tag-btn"
+          title={`${props.count} 个文件有改动，点击查看变更内容`}
+          aria-label={`${props.count} 个文件有改动，查看变更`}
+          onClick={() => props.onOpenChanges?.(props.dir.trim())}
+        >
+          {props.count} 个文件有改动
+        </button>
+      )
+      : <span className="oc-wd-tag ok">当前暂无未提交改动</span>
+  /** 就绪态严格来自快照：失败与读取中照旧提示；成功不占位（卡片头已有分组名，无需「已就绪」） */
+  const stateTag = props.initError || props.initStatus === 'error' ? (
+    <span className="oc-wd-tag danger" title={props.initError ? `初始化失败：${props.initError}` : '初始化失败'}>初始化失败</span>
+  ) : props.initStatus === 'pending' || props.initStatus == null ? (
+    <span className="oc-wd-tag warn">读取中…</span>
+  ) : null
 
   return (
-    <div className={`dir-card${props.editing ? ' editing' : ''}`}>
-      {props.editing ? (
-        <div className="dir-card-edit-row">
-          <input
-            className="dir"
-            value={props.dir}
-            autoFocus
-            placeholder="如 D:\work\my-project"
-            onChange={(e) => props.onChangeText(e.target.value)}
-            // 点到别处也算完成；焦点移到本卡片的按钮上时交给按钮自己的 click，
-            // 否则失焦重渲染会把按钮先摘掉，浏览 / 完成 / 移除都点不到
-            onBlur={(e) => {
-              const card = e.currentTarget.closest('.dir-card')
-              if (e.relatedTarget instanceof Node && card?.contains(e.relatedTarget)) return
-              props.onDoneEdit()
-            }}
-            onKeyDown={(e) => {
-              if (e.key === 'Enter') props.onDoneEdit()
-              else if (e.key === 'Escape') props.onCancelEdit()
-            }}
-          />
-          <div className="dir-card-actions">
-            <button type="button" onClick={props.onPick}>浏览</button>
-            <span className="spacer" />
-            <button type="button" className="primary" onClick={props.onDoneEdit}>完成</button>
-          </div>
+    <div className="oc-wd-card">
+      {/* 头：文件夹图标 + 名称 + 真实路径 + 右上角真实分组名 */}
+      <div className="oc-wd-head">
+        <span className="oc-wd-icon" aria-hidden="true"><IconFolderOpen /></span>
+        <div className="oc-wd-head-main">
+          <div className="oc-wd-name" title={props.dir}>{dirName(props.dir) || '未命名目录'}</div>
+          <div className="oc-wd-path" title={props.dir}>{props.dir || '未设置目录路径'}</div>
         </div>
-      ) : (
-        <div className="dir-card-body">
-          <div className="dir-card-info" onClick={props.onStartEdit} title="点击修改路径">
-            <span className="dir-card-name">{dirName(props.dir) || '未命名目录'}</span>
-            <span className="dir-card-path">{props.dir || '点击填写目录路径'}</span>
-            {props.initError ? (
-              <span className="dir-card-warn" title={`初始化失败：${props.initError}`}>
-                ⚠ 初始化失败
-              </span>
-            ) : props.initStatus === 'pending' && props.count === 0 && props.branch == null ? (
-              <span className="dir-card-pending">读取中…</span>
-            ) : null}
-            {props.branch ? (
-              <span
-                className="dir-card-branch"
-                title={
-                  detached
-                    ? `分离 HEAD，不在任何分支上（${props.branch.replace(/^HEAD@?/, '').replace(/^$/, 'HEAD')}）`
-                    : props.branchFrom
-                      ? `基于 ${props.branchFrom} 创建 · 当前分支：${props.branch}`
-                      : `当前 Git 分支：${props.branch}`
-                }
-              >
-                <IconGitBranch />
-                {props.branchFrom && !detached ? (
-                  <span className="dir-card-branch-flow">
-                    <span className="dir-card-branch-from">{props.branchFrom}</span>
-                    <span className="dir-card-branch-arrow" aria-hidden="true">→</span>
-                    <span className="dir-card-branch-current">{branchLabel}</span>
-                  </span>
-                ) : (
-                  <span>{branchLabel}</span>
-                )}
-              </span>
-            ) : null}
-            {props.groups.length > 0 ? (
-              <span className="dir-card-group" onClick={(e) => e.stopPropagation()}>
-                <span>分组</span>
-                <SelectCombo
-                  className="dir-card-group-select"
-                  value={props.group ?? ''}
-                  title="把该目录归入一个分组"
-                  placeholder="未分组"
-                  onChange={(val) => props.onMoveGroup(val)}
-                  options={[
-                    { value: '', label: '未分组' },
-                    ...props.groups.map((group) => ({
-                      value: group.id,
-                      label: group.name
-                    }))
-                  ]}
-                />
-              </span>
-            ) : null}
-          </div>
+        <span className={`oc-wd-group-tag${groupLabel ? '' : ' is-muted'}`} title={groupLabel || '未分组'}>
+          {groupLabel || '未分组'}
+        </span>
+      </div>
 
-          <div className="dir-card-tools">
-            {/* 1. 固定显示 Git 图标 */}
-            <button
-              type="button"
-              className={`dir-tool-btn dir-git-btn${props.count > 0 ? ' has-changes' : ''}`}
-              title={
-                props.initError
-                  ? `Git 状态读取失败：${props.initError}`
-                  : props.count > 0
-                    ? `${props.count} 个文件有改动，点击查看变更内容`
-                    : '当前暂无未提交改动，点击打开变更面板'
-              }
-              aria-label={props.count > 0 ? `${props.count} 个文件有改动，查看变更` : '查看变更面板'}
-              onClick={() => props.onOpenChanges?.(props.dir.trim())}
-            >
-              <IconChanges />
-              {props.count > 0 && <span className="dir-git-count">{props.count}</span>}
-            </button>
-
-            {/* 2. 用桌面 IDE 打开：未检测到的置灰，图标本身仍保留；还没探测出结果时整组不占位 */}
-            {props.editors.length > 0 ? (
-              <div className="dir-ide-group" role="group" aria-label="用 IDE 打开">
-                {props.editors.map((editor) => {
-                  const disabled = !editor.installed || !props.dir.trim()
-                  return (
-                    <button
-                      key={editor.id}
-                      type="button"
-                      className={`dir-tool-btn dir-ide-btn ${editor.id}`}
-                      disabled={disabled}
-                      title={disabled ? `未检测到 ${editor.label}` : `用 ${editor.label} 打开该目录`}
-                      aria-label={disabled ? `未检测到 ${editor.label}` : `用 ${editor.label} 打开该目录`}
-                      onClick={() => props.onOpenEditor(editor.id, props.dir.trim())}
-                    >
-                      {editorIcon(editor.id)}
-                    </button>
-                  )
-                })}
-              </div>
-            ) : null}
-
-            {/* 3. 打开目录按钮 */}
-            <button
-              type="button"
-              className="dir-tool-btn"
-              title="在系统资源管理器中打开该目录"
-              aria-label="在系统资源管理器中打开该目录"
-              onClick={() => props.onOpenDir(props.dir.trim())}
-            >
-              <IconFolderOpen />
-            </button>
-
-            {/* 4. 打开终端按钮 */}
-            <button
-              type="button"
-              className="dir-tool-btn"
-              title="在此目录下打开 PowerShell 终端"
-              aria-label="在此目录下打开 PowerShell 终端"
-              onClick={() => props.onOpenTerminal?.(props.dir.trim())}
-            >
-              <IconTerminal />
-            </button>
-
-            {/* 5. 关联 SSH 按钮 */}
-            <button
-              type="button"
-              className={`dir-tool-btn dir-link-btn${sshCount > 0 ? ' is-linked' : ''}`}
-              title={`关联 SSH 服务器（已关联 ${sshCount} 台，点击选择）`}
-              aria-label="关联 SSH 服务器"
-              onClick={() => props.onOpenSsh(props.dir.trim())}
-            >
-              <IconSshMini />
-              <span>SSH{sshCount > 0 ? ` · ${sshCount}` : ''}</span>
-            </button>
-
-            {/* 6. 关联 DB 按钮 */}
-            <button
-              type="button"
-              className={`dir-tool-btn dir-link-btn${dbCount > 0 ? ' is-linked' : ''}`}
-              title={`关联 Database 数据库（已关联 ${dbCount} 个，点击选择）`}
-              aria-label="关联 Database 数据库"
-              onClick={() => props.onOpenDb(props.dir.trim())}
-            >
-              <IconDbMini />
-              <span>DB{dbCount > 0 ? ` · ${dbCount}` : ''}</span>
-            </button>
-
-            {/* 编辑与删除按钮 */}
-            <button
-              type="button"
-              className="dir-tool-btn dir-edit-btn"
-              title="修改路径"
-              onClick={props.onStartEdit}
-            >
-              编辑
-            </button>
-            <button
-              type="button"
-              className="dir-tool-btn dir-remove-btn danger"
-              title="从清单里移除这个目录"
-              onClick={props.onRemove}
-            >
-              ✕
-            </button>
-          </div>
+      {/* 体：真实状态标签行（分组改到「编辑」弹窗里设置，这里不再放下拉） */}
+      <div className="oc-wd-body">
+        <div className="oc-wd-status">
+          {props.branch ? (
+            <span className="oc-wd-tag info" title={branchTitle}>
+              <IconGitBranch />
+              <span className="oc-wd-branch">{branchContent}</span>
+            </span>
+          ) : null}
+          {conflictTag}
+          {changeTag}
+          {stateTag}
         </div>
-      )}
+      </div>
+
+      {/* 尾：IDE 组与工具入口各自成组，窄卡片折行时整组折行 */}
+      <div className="oc-wd-foot">
+        {props.editors.length > 0 ? (
+          <div className="oc-wd-ide-wrap">
+            <span className="oc-wd-foot-label">用 IDE 打开</span>
+            <div className="oc-wd-ide" role="group" aria-label="用 IDE 打开">
+              {props.editors.map((editor) => {
+                const disabled = !editor.installed || !props.dir.trim()
+                return (
+                  <button
+                    key={editor.id}
+                    type="button"
+                    className={`oc-wd-tool oc-wd-ide-btn ${editor.id}`}
+                    disabled={disabled}
+                    title={disabled ? `未检测到 ${editor.label}` : `用 ${editor.label} 打开该目录`}
+                    aria-label={disabled ? `未检测到 ${editor.label}` : `用 ${editor.label} 打开该目录`}
+                    onClick={() => props.onOpenEditor(editor.id, props.dir.trim())}
+                  >
+                    {editorIcon(editor.id)}
+                  </button>
+                )
+              })}
+            </div>
+          </div>
+        ) : null}
+        <div className="oc-wd-foot-actions">
+          {/* Git 变更入口：状态行只展示，点击入口仍在这里 */}
+          <button
+            type="button"
+            className={`oc-wd-tool oc-wd-git-btn${props.count > 0 ? ' has-changes' : ''}`}
+            title={
+              props.initError
+                ? `Git 状态读取失败：${props.initError}`
+                : props.count > 0
+                  ? `${props.count} 个文件有改动，点击查看变更内容`
+                  : '当前暂无未提交改动，点击打开变更面板'
+            }
+            aria-label={props.count > 0 ? `${props.count} 个文件有改动，查看变更` : '查看变更面板'}
+            onClick={() => props.onOpenChanges?.(props.dir.trim())}
+          >
+            <IconChanges />
+            {props.count > 0 && <span className="oc-wd-git-count">{props.count}</span>}
+          </button>
+          <button
+            type="button"
+            className="oc-wd-tool"
+            title="在系统资源管理器中打开该目录"
+            aria-label="在系统资源管理器中打开该目录"
+            onClick={() => props.onOpenDir(props.dir.trim())}
+          >
+            <IconFolderOpen />
+          </button>
+          <button
+            type="button"
+            className="oc-wd-tool"
+            title="在此目录下打开 PowerShell 终端"
+            aria-label="在此目录下打开 PowerShell 终端"
+            onClick={() => props.onOpenTerminal?.(props.dir.trim())}
+          >
+            <IconTerminal />
+          </button>
+          <button
+            type="button"
+            className={`oc-wd-tool oc-wd-link-btn${sshCount > 0 ? ' is-linked' : ''}`}
+            title={`关联 SSH 服务器（已关联 ${sshCount} 台，点击选择）`}
+            aria-label="关联 SSH 服务器"
+            onClick={() => props.onOpenSsh(props.dir.trim())}
+          >
+            <IconSshMini />
+            <span>SSH{sshCount > 0 ? ` · ${sshCount}` : ''}</span>
+          </button>
+          <button
+            type="button"
+            className={`oc-wd-tool oc-wd-link-btn${dbCount > 0 ? ' is-linked' : ''}`}
+            title={`关联 Database 数据库（已关联 ${dbCount} 个，点击选择）`}
+            aria-label="关联 Database 数据库"
+            onClick={() => props.onOpenDb(props.dir.trim())}
+          >
+            <IconDbMini />
+            <span>DB{dbCount > 0 ? ` · ${dbCount}` : ''}</span>
+          </button>
+          <button
+            type="button"
+            className="oc-wd-tool oc-wd-edit-btn"
+            title="编辑目录路径与所属分组"
+            onClick={props.onEdit}
+          >
+            编辑
+          </button>
+          <button
+            type="button"
+            className="oc-wd-tool oc-wd-remove-btn danger"
+            title="从清单里移除这个目录"
+            onClick={props.onRemove}
+          >
+            ✕
+          </button>
+        </div>
+      </div>
     </div>
   )
 }
@@ -884,25 +976,40 @@ function rememberDirGroupActive(value: string): void {
   }
 }
 
-/**
- * 工作目录编辑器：一张通栏卡片一个目录。
- * 块内固定显示 Git 图标（改动数与入口）、打开目录按钮、关联 SSH 按钮与关联 DB 按钮。
- */
-export function WorkDirsEditor(props: {
+/** 页头操作按钮暴露给设置页的命令式句柄：刷新 / 新建分组 / 添加目录的逻辑仍留在本组件内 */
+export interface WorkDirsEditorHandle {
+  /** 重新读取各目录的 Git 分支与未提交改动数 */
+  refresh: () => void
+  /** 新建一个目录分组并进入改名态 */
+  addGroup: () => void
+  /** 弹系统文件夹选择框，把选中的目录加入清单 */
+  addDir: () => void
+}
+
+interface WorkDirsEditorProps {
   dirs: string[]
   groups: WorkDirGroup[]
   onChange: (dirs: string[], groups: WorkDirGroup[]) => void
-  /** 点 Git 图标：在本页打开该目录的 git 变更页 */
-  onOpenChanges?: (dir: string) => void
+  /** 点 Git 图标 / 冲突提示：在本页打开该目录的 git 变更页，tab 给定时直达该页卡 */
+  onOpenChanges?: (dir: string, tab?: GitTab) => void
   onNav?: (view: View) => void
   onOpenTerminal?: (dir: string) => void
-}): JSX.Element {
+  /** 后台刷新运行态镜像给页头，用来禁用「刷新状态」按钮并切换文案 */
+  onInitRunningChange?: (running: boolean) => void
+}
+
+/**
+ * 工作目录页内容区：分组筛选胶囊 + 两列目录卡 + 底部提示。
+ * 标题与「刷新 / 新建分组 / 添加目录」按钮由设置页页头（AppShell actions）承载，
+ * 本组件只渲染内容，不再套一层带标题的白色 Section 卡片，让目录卡直接浮在灰页底上。
+ */
+export const WorkDirsEditor = forwardRef<WorkDirsEditorHandle, WorkDirsEditorProps>(function WorkDirsEditor(props, ref) {
   const [rows, setRows] = useState<string[]>(props.dirs)
   const [groupRows, setGroupRows] = useState<WorkDirGroup[]>(props.groups)
-  /** 正在编辑的卡片下标；null = 全部收起为只读卡片 */
-  const [editing, setEditing] = useState<number | null>(null)
   /** 各目录的改动文件数；查不到的按 0 处理（不是 git 仓库也算 0） */
   const [counts, setCounts] = useState<Record<string, number>>(() => workDirCache.counts)
+  /** 各目录的冲突文件数；与改动数同一份快照下发 */
+  const [conflictCounts, setConflictCounts] = useState<Record<string, number>>(() => workDirCache.conflicts)
   /** 各目录的当前 Git 分支；null = 不是 Git 仓库 / 还没有提交 */
   const [branches, setBranches] = useState<Record<string, string | null>>(() => workDirCache.branches)
   /** 各目录当前分支的创建来源；没有创建记录时为空 */
@@ -911,6 +1018,12 @@ export function WorkDirsEditor(props: {
   const [editors, setEditors] = useState<ExternalEditorStatus[]>(() => workDirCache.editors)
   /** 待确认移除的目录：移除后这个目录下的便签分组、会话筛选都会跟着变 */
   const [pendingRemove, setPendingRemove] = useState<string | null>(null)
+  /** 目录编辑弹窗：新增 / 编辑共用一套表单（选文件夹 + 选分组）；编辑按原路径定位，不依赖行下标 */
+  const [dirEditor, setDirEditor] = useState<{ mode: 'add' } | { mode: 'edit'; dir: string } | null>(null)
+  const [dirDraftPath, setDirDraftPath] = useState('')
+  const [dirDraftGroup, setDirDraftGroup] = useState('')
+  const dirPanelRef = useRef<HTMLDivElement>(null)
+  const dirOpenerRef = useRef<HTMLElement | null>(null)
   const [sshTarget, setSshTarget] = useState<string | null>(null)
   const [dbTarget, setDbTarget] = useState<string | null>(null)
   /** 正在改名 / 新建的分组 id */
@@ -918,8 +1031,6 @@ export function WorkDirsEditor(props: {
   const [groupDraft, setGroupDraft] = useState('')
   /** 目录分组顶部切换：记住上次选择，分组被删时由下面的 active 计算回落到全部 */
   const [activeGroup, setActiveGroup] = useState<'all' | 'ungrouped' | string>(readDirGroupActive)
-  /** 路径输入框草稿：编辑期间只改这里，失焦/回车才落盘 */
-  const [pathDraft, setPathDraft] = useState<string | null>(null)
   /** 各目录初始化失败的原文；成功后清掉 */
   const [initErrors, setInitErrors] = useState<Record<string, string>>(() => workDirCache.initErrors)
   /** 各目录初始化状态；undefined = 还没进过任何一轮快照 */
@@ -955,6 +1066,7 @@ export function WorkDirsEditor(props: {
     // 不在 setState 的 updater 里写外部对象：updater 必须是纯函数，StrictMode 下会重复执行。
     const nextStatus = { ...workDirCache.initStatus }
     const nextCounts = { ...workDirCache.counts }
+    const nextConflicts = { ...workDirCache.conflicts }
     const nextBranches = { ...workDirCache.branches }
     const nextBranchFrom = { ...workDirCache.branchFrom }
     const nextErrors = { ...workDirCache.initErrors }
@@ -964,10 +1076,12 @@ export function WorkDirsEditor(props: {
       // pending 时保留上一轮结果，避免每次刷新都闪成空白；失败则清掉陈旧值
       if (entry.status === 'done') {
         nextCounts[key] = entry.changeCount
+        nextConflicts[key] = entry.conflictCount
         nextBranches[key] = entry.branch
         nextBranchFrom[key] = entry.branchFrom ?? null
       } else if (entry.status === 'error') {
         delete nextCounts[key]
+        delete nextConflicts[key]
         delete nextBranches[key]
         delete nextBranchFrom[key]
       }
@@ -976,11 +1090,13 @@ export function WorkDirsEditor(props: {
     }
     workDirCache.initStatus = nextStatus
     workDirCache.counts = nextCounts
+    workDirCache.conflicts = nextConflicts
     workDirCache.branches = nextBranches
     workDirCache.branchFrom = nextBranchFrom
     workDirCache.initErrors = nextErrors
     setInitStatus(nextStatus)
     setCounts(nextCounts)
+    setConflictCounts(nextConflicts)
     setBranches(nextBranches)
     setBranchFrom(nextBranchFrom)
     setInitErrors(nextErrors)
@@ -1055,11 +1171,13 @@ export function WorkDirsEditor(props: {
   useEffect(() => {
     if (rows.some((dir) => dir.trim())) return
     setCounts({})
+    setConflictCounts({})
     setBranches({})
     setBranchFrom({})
     setInitErrors({})
     setInitStatus({})
     workDirCache.counts = {}
+    workDirCache.conflicts = {}
     workDirCache.branches = {}
     workDirCache.branchFrom = {}
     workDirCache.initErrors = {}
@@ -1094,64 +1212,89 @@ export function WorkDirsEditor(props: {
     props.onChange(dirs, groups)
   }
 
-  /** 路径输入框失焦 / 回车：校验重复后一次性提交，不再逐字符落盘 */
-  const commitPath = (index: number): void => {
-    const current = rowsRef.current
-    const previous = current[index] ?? ''
-    const text = (pathDraft ?? previous).trim()
-    if (text && current.some((row, i) => i !== index && sameDir(row, text))) {
-      toastFail('该工作目录已在列表中')
-      return
-    }
-    const next = [...current]
-    next[index] = text
-    // 改路径时分组里的旧路径要跟着换名，否则目录会从分组里掉出来
-    const nextGroups = groupRowsRef.current.map((group) => ({
-      ...group,
-      dirs: group.dirs.map((dir) => (groupKey(dir) === groupKey(previous) ? text : dir))
-    }))
-    commit(next, nextGroups)
-    setEditing(null)
-    setPathDraft(null)
+  /** 打开新增弹窗：groupId 给定时默认归到该分组 */
+  const openAddDir = (groupId = ''): void => {
+    dirOpenerRef.current = document.activeElement instanceof HTMLElement ? document.activeElement : null
+    setDirDraftPath('')
+    setDirDraftGroup(groupId)
+    setDirEditor({ mode: 'add' })
   }
 
-  const pickInto = async (i: number): Promise<void> => {
-    const picked = await window.clichilds.dirPick()
-    if (!picked) return
-    const current = rowsRef.current
-    if (current.some((row, index) => index !== i && sameDir(row, picked))) {
-      toastFail('该工作目录已在列表中')
-      return
-    }
-    const previous = current[i]?.trim()
-    const next = [...current]
-    next[i] = picked
-    const nextGroups = previous
-      ? groupRowsRef.current.map((group) => ({
-          ...group,
-          dirs: group.dirs.map((dir) => (groupKey(dir) === groupKey(previous) ? picked : dir))
-        }))
-      : groupRowsRef.current
-    commit(next, nextGroups)
-    setEditing(null)
-    setPathDraft(null)
+  /** 打开编辑弹窗：预填当前路径与该目录真实分组 */
+  const openEditDir = (dir: string): void => {
+    dirOpenerRef.current = document.activeElement instanceof HTMLElement ? document.activeElement : null
+    const key = groupKey(dir)
+    const group = groupRowsRef.current.find((item) => item.dirs.some((member) => groupKey(member) === key))?.id ?? ''
+    setDirDraftPath(dir)
+    setDirDraftGroup(group)
+    setDirEditor({ mode: 'edit', dir })
   }
 
-  const addDir = async (groupId?: string): Promise<void> => {
+  // 弹窗打开期间把焦点收进面板，并在 window 捕获阶段接管 Esc：
+  // 面板是 portal 出去的，只挂 onKeyDown 时焦点还留在触发按钮上按 Esc 没反应。
+  // 分组下拉展开时 Esc 先交给它自己收起，不能把整个弹窗一起关掉。
+  useEffect(() => {
+    if (!dirEditor) return
+    const opener = dirOpenerRef.current
+    dirPanelRef.current?.focus()
+    const onKey = (event: KeyboardEvent): void => {
+      if (event.key !== 'Escape') return
+      const target = event.target instanceof HTMLElement ? event.target : null
+      if (target?.closest('.select-combo[aria-expanded="true"]')) return
+      event.preventDefault()
+      event.stopImmediatePropagation()
+      setDirEditor(null)
+    }
+    window.addEventListener('keydown', onKey, { capture: true })
+    return () => {
+      window.removeEventListener('keydown', onKey, { capture: true })
+      if (opener) opener.focus()
+    }
+  }, [dirEditor])
+
+  /** 在弹窗里挑文件夹：只改草稿，点保存才落配置 */
+  const pickDraftPath = async (): Promise<void> => {
     const picked = await window.clichilds.dirPick()
     if (!picked) return
+    setDirDraftPath(picked)
+  }
+
+  /** 弹窗保存：替换或新增目录，并把分组归属一次性写进同一份配置 */
+  const saveDirDraft = (): void => {
+    if (!dirEditor) return
+    const picked = dirDraftPath.trim()
+    if (!picked) {
+      toastFail('请选择文件夹')
+      return
+    }
     const current = rowsRef.current
-    if (current.some((row) => sameDir(row, picked))) {
+    // 编辑按原路径定位：弹窗打开期间若外部广播改了行序，也不会替换到错误的一行
+    const ownIndex = dirEditor.mode === 'edit' ? current.findIndex((row) => sameDir(row, dirEditor.dir)) : -1
+    if (dirEditor.mode === 'edit' && ownIndex < 0) {
+      toastFail('该目录已不在清单中，请重新打开编辑')
+      return
+    }
+    if (current.some((row, index) => index !== ownIndex && sameDir(row, picked))) {
       toastFail('该工作目录已在列表中')
       return
     }
-    updateRailOpenDirs((old) => new Set([...old, dirKey(picked)]))
-    const nextGroups = groupId
-      ? groupRowsRef.current.map((group) =>
-          group.id === groupId ? { ...group, dirs: [...group.dirs, picked] } : group
-        )
-      : groupRowsRef.current
-    commit([...current, picked], nextGroups)
+    const previous = ownIndex >= 0 ? current[ownIndex]?.trim() ?? '' : ''
+    const next = ownIndex >= 0 ? current.map((row, index) => (index === ownIndex ? picked : row)) : [...current, picked]
+    // 分组归属：先清掉旧路径与重复项，再把目录放进目标分组（未分组就只清不加）
+    const nextGroups = groupRowsRef.current.map((group) => {
+      const dirs = group.dirs.filter(
+        (dir) => groupKey(dir) !== groupKey(picked) && (!previous || groupKey(dir) !== groupKey(previous))
+      )
+      return group.id === dirDraftGroup ? { ...group, dirs: [...dirs, picked] } : { ...group, dirs }
+    })
+    updateRailOpenDirs((old) => {
+      const updated = new Set(old)
+      if (previous) updated.delete(dirKey(previous))
+      updated.add(dirKey(picked))
+      return updated
+    })
+    commit(next, nextGroups)
+    setDirEditor(null)
   }
 
   const addGroup = (): void => {
@@ -1204,16 +1347,6 @@ export function WorkDirsEditor(props: {
     commit(rowsRef.current, groupRowsRef.current.filter((group) => group.id !== id))
   }
 
-  const moveToGroup = (dir: string, groupId: string): void => {
-    const key = groupKey(dir)
-    if (!key) return
-    const nextGroups = groupRowsRef.current.map((group) => {
-      const dirs = group.dirs.filter((item) => groupKey(item) !== key)
-      return group.id === groupId ? { ...group, dirs: [...dirs, dir.trim()] } : { ...group, dirs }
-    })
-    commit(rowsRef.current, nextGroups)
-  }
-
   const handleOpenDir = (dir: string): void => {
     if (!dir) {
       toastFail('目录路径为空')
@@ -1236,15 +1369,13 @@ export function WorkDirsEditor(props: {
 
   const renderCard = (d: string, i: number): JSX.Element => {
     const key = groupKey(d)
-    const editingThis = editing === i
     const groupId = groupRows.find((group) => group.dirs.some((dir) => groupKey(dir) === key))?.id
     return (
       <WorkDirCard
         key={`${d}-${i}`}
-        dir={editingThis ? pathDraft ?? d : d}
-        index={i}
-        editing={editingThis}
+        dir={d}
         count={counts[key] ?? 0}
+        conflictCount={conflictCounts[key] ?? 0}
         branch={branches[key] ?? null}
         branchFrom={branchFrom[key] ?? null}
         initStatus={initStatus[key]}
@@ -1252,30 +1383,8 @@ export function WorkDirsEditor(props: {
         editors={editors}
         groups={groupRows}
         group={groupId}
-        onMoveGroup={(nextGroupId) => moveToGroup(d, nextGroupId)}
-        onStartEdit={() => {
-          setEditing(i)
-          setPathDraft(d)
-        }}
-        onDoneEdit={() => commitPath(i)}
-        onCancelEdit={() => {
-          setEditing(null)
-          setPathDraft(null)
-        }}
-        onPick={() => void pickInto(i)}
-        onChangeText={setPathDraft}
-        onRemove={() => {
-          // 失焦提交可能已经把这一行换成了新路径，按此刻的真实值移除
-          const current = rowsRef.current[i] ?? d
-          // 空行不走确认框（没有路径可确认），直接移除
-          if (!current.trim()) {
-            commit(rowsRef.current.filter((_, index) => index !== i))
-            setEditing(null)
-            setPathDraft(null)
-            return
-          }
-          setPendingRemove(current)
-        }}
+        onEdit={() => openEditDir(d)}
+        onRemove={() => setPendingRemove(d)}
         onOpenChanges={props.onOpenChanges}
         onOpenDir={handleOpenDir}
         onOpenTerminal={props.onOpenTerminal}
@@ -1316,76 +1425,70 @@ export function WorkDirsEditor(props: {
             return dirEntries.filter(({ d }) => memberKeys.has(groupKey(d)))
           })()
 
+  // 页头按钮（刷新 / 新建分组 / 添加目录）由设置页页头渲染，这里把内部命令暴露出去。
+  // 不写依赖数组：addGroup/openAddDir 每次渲染都是新闭包，句柄随之刷新，始终拿到最新逻辑。
+  useImperativeHandle(ref, () => ({
+    refresh: refreshInit,
+    addGroup,
+    // 添加目录走编辑弹窗：可同时选文件夹与分组；当前正筛某个分组时默认归到它
+    addDir: () => openAddDir(activeGroupRow?.id ?? '')
+  }))
+
+  useEffect(() => {
+    props.onInitRunningChange?.(initRunning)
+  }, [initRunning, props.onInitRunningChange])
+
   return (
-    <Section
-      title="工作目录"
-      hint="任务执行的目录配置"
-      className="dir-section"
-      action={
-        <>
-          <button
-            className="add dir-refresh-btn"
-            onClick={refreshInit}
-            disabled={initRunning || rows.every((dir) => !dir.trim())}
-            title={initRunning ? '正在刷新目录状态…' : '重新读取各目录的 Git 分支与未提交改动数'}
-            aria-label="刷新目录状态"
-          >
-            {initRunning ? '刷新中…' : '↻'}
-          </button>
-          <button className="add" onClick={addGroup} title="新建一个目录分组">
-            + 分组
-          </button>
-          <button className="add" onClick={() => void addDir()}>
-            + 添加目录
-          </button>
-        </>
-      }
-    >
+    <div className="dir-section oc-wd-page">
       {rows.length === 0 && <div className="empty">还没有工作目录 —— 点右上角「添加目录」挑一个。</div>}
       {rows.length > 0 && (
         <div className="dir-groups">
-          {/* 分组统一放到顶部切换：默认「全部」，不再纵向铺开所有分组 */}
-          <div className="dir-group-tabs" role="tablist" aria-label="按分组筛选工作目录">
-            <button
-              type="button"
-              role="tab"
-              aria-selected={active === 'all'}
-              className={`dir-group-tab ${active === 'all' ? 'on' : ''}`}
-              onClick={() => chooseGroup('all')}
-            >
-              全部
-              <span className="dir-group-count">{dirEntries.length}</span>
-            </button>
-            {groupRows.map((group) => {
-              const memberKeys = new Set(group.dirs.map((dir) => groupKey(dir)))
-              const count = dirEntries.filter(({ d }) => memberKeys.has(groupKey(d))).length
-              return (
-                <button
-                  key={group.id}
-                  type="button"
-                  role="tab"
-                  aria-selected={active === group.id}
-                  className={`dir-group-tab ${active === group.id ? 'on' : ''}`}
-                  onClick={() => chooseGroup(group.id)}
-                  title={group.name}
-                >
-                  {group.name}
-                  <span className="dir-group-count">{count}</span>
-                </button>
-              )
-            })}
-            {ungroupedEntries.length > 0 && (
+          {/* 分组统一放到顶部切换：默认「全部」，不再纵向铺开所有分组；
+              筛选说明放在 tablist 外侧，避免被横向滚动带出可视区 */}
+          <div className="oc-wd-filter">
+            <div className="dir-group-tabs" role="tablist" aria-label="按分组筛选工作目录">
               <button
                 type="button"
                 role="tab"
-                aria-selected={active === 'ungrouped'}
-                className={`dir-group-tab ${active === 'ungrouped' ? 'on' : ''}`}
-                onClick={() => chooseGroup('ungrouped')}
+                aria-selected={active === 'all'}
+                className={`dir-group-tab ${active === 'all' ? 'on' : ''}`}
+                onClick={() => chooseGroup('all')}
               >
-                未分组
-                <span className="dir-group-count">{ungroupedEntries.length}</span>
+                全部
+                <span className="dir-group-count">{dirEntries.length}</span>
               </button>
-            )}
+              {groupRows.map((group) => {
+                const memberKeys = new Set(group.dirs.map((dir) => groupKey(dir)))
+                const count = dirEntries.filter(({ d }) => memberKeys.has(groupKey(d))).length
+                return (
+                  <button
+                    key={group.id}
+                    type="button"
+                    role="tab"
+                    aria-selected={active === group.id}
+                    className={`dir-group-tab ${active === group.id ? 'on' : ''}`}
+                    onClick={() => chooseGroup(group.id)}
+                    title={group.name}
+                  >
+                    {group.name}
+                    <span className="dir-group-count">{count}</span>
+                  </button>
+                )
+              })}
+              {ungroupedEntries.length > 0 && (
+                <button
+                  type="button"
+                  role="tab"
+                  aria-selected={active === 'ungrouped'}
+                  className={`dir-group-tab ${active === 'ungrouped' ? 'on' : ''}`}
+                  onClick={() => chooseGroup('ungrouped')}
+                >
+                  未分组
+                  <span className="dir-group-count">{ungroupedEntries.length}</span>
+                </button>
+              )}
+            </div>
+            <span className="oc-wd-filter-hint" role="presentation">按分组筛选工作目录</span>
           </div>
 
           {/* 选中分组时才显示管理操作；「全部 / 未分组」不是真实分组，没有可管理项 */}
@@ -1412,7 +1515,7 @@ export function WorkDirsEditor(props: {
               <button type="button" className="dir-group-action" onClick={() => startRenameGroup(activeGroupRow)}>
                 重命名
               </button>
-              <button type="button" className="dir-group-action" onClick={() => void addDir(activeGroupRow.id)}>
+              <button type="button" className="dir-group-action" onClick={() => openAddDir(activeGroupRow.id)}>
                 + 目录
               </button>
               <button
@@ -1432,7 +1535,7 @@ export function WorkDirsEditor(props: {
             <div className="dir-group-empty">所有目录都已在分组里。</div>
           ) : (
             <div className="dir-group-empty">
-              这个分组还没有目录 —— 点「+ 目录」添加，或在卡片的分组下拉里移入。
+              这个分组还没有目录 —— 点「+ 目录」添加，或在卡片上点「编辑」把已有目录移进来。
             </div>
           )}
         </div>
@@ -1444,12 +1547,17 @@ export function WorkDirsEditor(props: {
           onCancel={() => setPendingRemove(null)}
           onConfirm={() => {
             commit(rowsRef.current.filter((row) => row !== pendingRemove))
-            setEditing(null)
-            setPathDraft(null)
             setPendingRemove(null)
           }}
         >
-          将把 <b>{pendingRemove || '（未填写的目录）'}</b> 从工作目录清单里移除，启动页不能再选它（磁盘上的文件不受影响）。
+          <div className="oc-wd-confirm">
+            <div className="oc-wd-confirm-lead">将把 <b>{pendingRemove || '（未填写的目录）'}</b> 从工作目录清单里移除</div>
+            <ul className="oc-wd-confirm-list">
+              <li>删什么：清单里的这条目录配置</li>
+              <li>后果：启动页不能再选它作为工作目录</li>
+              <li>是否可逆：可重新添加；<b>磁盘上的文件不受影响</b></li>
+            </ul>
+          </div>
         </ConfirmDialog>
       ) : null}
       {sshTarget && (
@@ -1466,6 +1574,59 @@ export function WorkDirsEditor(props: {
           onNavigateToDb={() => props.onNav?.('database')}
         />
       )}
-    </Section>
+      {/* 新增 / 编辑目录共用一个弹窗：文件夹与分组一次选完，分区不再放在卡片里 */}
+      {dirEditor ? createPortal(
+        <div className="picker-overlay" onMouseDown={(event) => {
+          if (event.target === event.currentTarget) setDirEditor(null)
+        }}>
+          <div
+            ref={dirPanelRef}
+            tabIndex={-1}
+            className="picker-panel oc-wd-edit-panel"
+            role="dialog"
+            aria-modal="true"
+            aria-label={dirEditor.mode === 'add' ? '添加工作目录' : '编辑工作目录'}
+          >
+            <div className="picker-head">
+              <h2>{dirEditor.mode === 'add' ? '添加工作目录' : '编辑工作目录'}</h2>
+              <span className="spacer" />
+              <button type="button" onClick={() => setDirEditor(null)} aria-label="关闭">✕</button>
+            </div>
+            <div className="oc-wd-edit-body">
+              <label className="oc-wd-edit-label" htmlFor="oc-wd-edit-path">文件夹</label>
+              <div className="oc-wd-edit-path-row">
+                <input
+                  id="oc-wd-edit-path"
+                  className="oc-wd-edit-input"
+                  value={dirDraftPath}
+                  readOnly
+                  spellCheck={false}
+                  placeholder="还没选择文件夹"
+                />
+                <button type="button" onClick={() => void pickDraftPath()}>选择文件夹</button>
+              </div>
+              <label className="oc-wd-edit-label">分组</label>
+              <SelectCombo
+                className="oc-wd-edit-group"
+                value={dirDraftGroup}
+                title="把该目录归入一个分组"
+                placeholder="未分组"
+                ariaLabel={`分组：${groupRows.find((group) => group.id === dirDraftGroup)?.name || '未分组'}`}
+                onChange={setDirDraftGroup}
+                options={[
+                  { value: '', label: '未分组' },
+                  ...groupRows.map((group) => ({ value: group.id, label: group.name }))
+                ]}
+              />
+            </div>
+            <div className="picker-foot">
+              <span className="hint">保存后立即生效，磁盘上的文件不受影响</span>
+              <span className="spacer" />
+              <button type="button" onClick={() => setDirEditor(null)}>取消</button>
+              <button type="button" className="primary" disabled={!dirDraftPath.trim()} onClick={saveDirDraft}>保存</button>
+            </div>
+          </div>
+        </div>, document.body) : null}
+    </div>
   )
-}
+})

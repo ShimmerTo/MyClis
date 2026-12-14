@@ -13,7 +13,7 @@ import { getProjectFolderSlug, resolveGlobalMemoryDir, resolveProjectMemoryDir }
 
 type SqliteDb = import('better-sqlite3').Database
 
-/** 全局记忆在索引里的归属键（项目键用目录 slug） */
+/** 历史遗留的全局归属键：旧版本曾把全局规则镜像收进索引，现在只用于清理这些过期行 */
 const GLOBAL_KEY = '__global__'
 const DB_NAME = 'index.db'
 

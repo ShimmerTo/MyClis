@@ -46,7 +46,10 @@ function tailLine(text: string): string {
  * 的垫片 —— 实测点测试直接回 `env: 'node': No such file or directory`，看起来像 CLI 坏了，
  * 其实是探测找到的那个 node 没进 PATH。
  */
-export async function testCliModel(req: { cli: CliId; model: string }, env: CliEnv): Promise<CliTestResult> {
+export async function testCliModel(
+  req: { cli: CliId; model: string; reasoningEffort?: string; contextWindow?: number },
+  env: CliEnv
+): Promise<CliTestResult> {
   const adapter = getAdapter(req.cli)
   if (!adapter) return { ok: false, elapsedMs: 0, error: `未知 CLI：${req.cli}` }
   if (!adapter.testArgs) return { ok: false, elapsedMs: 0, error: `${adapter.label} 不支持非交互测试` }
@@ -57,10 +60,11 @@ export async function testCliModel(req: { cli: CliId; model: string }, env: CliE
   if (!bin) return { ok: false, elapsedMs: 0, error: `未检测到 ${envLabelOf(env)} 内的 ${adapter.label}` }
 
   const model = req.model.trim()
+  const tuning = { reasoningEffort: req.reasoningEffort, contextWindow: req.contextWindow }
   const started = Date.now()
   const res = await runOneShot({
     env,
-    args: adapter.testArgs(bin, model),
+    args: adapter.testArgs(bin, model, tuning),
     cwd: tmpdir(),
     timeoutMs: TEST_TIMEOUT_MS,
     maxOutputBytes: TEST_MAX_BUFFER

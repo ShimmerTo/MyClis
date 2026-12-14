@@ -1,7 +1,8 @@
-import { useEffect, useState } from 'react'
+import { useEffect, useRef, useState } from 'react'
 import type { PointerEvent as ReactPointerEvent, ReactNode } from 'react'
 import {
   applyTheme,
+  hasMobileError,
   hasUnseenUpdate,
   saveConfig,
   useDirPendingMemoryCount,
@@ -9,6 +10,7 @@ import {
   usePromptOptimizeReadyCount,
   useScheduledTasks,
   useSettings,
+  useMobileStatus,
   useUpdateState
 } from '../store'
 import { THEMES } from '@shared/types'
@@ -27,6 +29,7 @@ import {
 
 import { RailTasks } from './RailTasks'
 import { toastOk, toastFail } from './ToastHost'
+import { ApprovalPendingBadge } from '../ssh/SshBadges'
 import '../theme/ssh-host.css'
 
 const brandIcon = new URL('../../build/icon.png', import.meta.url).href
@@ -35,7 +38,7 @@ const brandIcon = new URL('../../build/icon.png', import.meta.url).href
 const UPDATE_VIEW: View = 'ui'
 
 /** 路由：welcome 只在首次使用（无任何配置）时出现，不进侧栏；launch 是初始主页但不进菜单，入口在目录行的 + */
-export type View = 'welcome' | 'launch' | 'dirs' | 'run' | 'notes' | 'ui' | 'commands' | 'ssh' | 'database' | 'computer' | 'memory' | 'schedules' | 'knowledge'
+export type View = 'welcome' | 'launch' | 'dirs' | 'run' | 'notes' | 'ui' | 'commands' | 'ssh' | 'database' | 'computer' | 'memory' | 'schedules' | 'knowledge' | 'mobile' | 'notify'
 
 const navIcon = (children: ReactNode): JSX.Element => (
   <svg
@@ -151,39 +154,12 @@ const NAV_GROUPS: NavGroup[] = [
             <path d="M15 21v-4a2 2 0 0 1 2-2h4" />
           </>
         )
-      },
-      {
-        view: 'commands',
-        label: '命令管理',
-        icon: navIcon(<path d="M13 2 4.5 13.5h6L11 22l8.5-11.5h-6L13 2z" />)
       }
     ]
   },
   {
-    id: 'integrations',
-    title: '能力与集成',
+    id: 'knowledge',
     items: [
-      {
-        view: 'ssh',
-        label: 'SSH 主机',
-        icon: navIcon(
-          <>
-            <rect x="2" y="3" width="20" height="7" rx="2" />
-            <rect x="2" y="14" width="20" height="7" rx="2" />
-            <path d="M6 6.5h.01M6 17.5h.01" />
-          </>
-        )
-      },
-      {
-        view: 'database',
-        label: 'Database',
-        icon: navIcon(
-          <>
-            <ellipse cx="12" cy="5" rx="9" ry="3" />
-            <path d="M3 5v14a9 3 0 0 0 18 0V5M3 12a9 3 0 0 0 18 0" />
-          </>
-        )
-      },
       {
         view: 'memory',
         label: '长期记忆',
@@ -210,8 +186,34 @@ const NAV_GROUPS: NavGroup[] = [
   }
 ]
 
-/** 「更多」子菜单：能力与集成里不常用但需要独立入口的页面 */
+/** 「更多」子菜单：不常驻左侧导航的页面统一收在这里 */
 const MORE_ITEMS: NavItem[] = [
+  {
+    view: 'commands',
+    label: '命令管理',
+    icon: navIcon(<path d="M13 2 4.5 13.5h6L11 22l8.5-11.5h-6L13 2z" />)
+  },
+  {
+    view: 'ssh',
+    label: 'SSH 主机',
+    icon: navIcon(
+      <>
+        <rect x="2" y="3" width="20" height="7" rx="2" />
+        <rect x="2" y="14" width="20" height="7" rx="2" />
+        <path d="M6 6.5h.01M6 17.5h.01" />
+      </>
+    )
+  },
+  {
+    view: 'database',
+    label: 'Database',
+    icon: navIcon(
+      <>
+        <ellipse cx="12" cy="5" rx="9" ry="3" />
+        <path d="M3 5v14a9 3 0 0 0 18 0V5M3 12a9 3 0 0 0 18 0" />
+      </>
+    )
+  },
   {
     view: 'computer',
     label: 'AI 电脑控制',
@@ -234,6 +236,26 @@ const MORE_ITEMS: NavItem[] = [
         <path d="M12 7v5l3.2 2" />
       </>
     )
+  },
+  {
+    view: 'mobile',
+    label: '手机端',
+    icon: navIcon(
+      <>
+        <rect x="6" y="2" width="12" height="20" rx="2" />
+        <line x1="10" y1="18" x2="14" y2="18" />
+      </>
+    )
+  },
+  {
+    view: 'notify',
+    label: '通知',
+    icon: navIcon(
+      <>
+        <path d="M18 8a6 6 0 0 0-12 0c0 7-3 9-3 9h18s-3-2-3-9" />
+        <path d="M13.7 21a2 2 0 0 1-3.4 0" />
+      </>
+    )
   }
 ]
 
@@ -252,10 +274,7 @@ interface Props {
   onNav: (v: View) => void
   title: string
   desc?: string
-  chips?: ReactNode
-  /** 标题行右侧的操作按钮，与 h1 水平并排垂直居中展示 */
-  titleAction?: ReactNode
-  /** 页头右侧的操作按钮区，排在 chips 后面 */
+  /** 页头右侧的操作按钮区 */
   actions?: ReactNode
   children: ReactNode
 }
@@ -279,12 +298,36 @@ export function ShellRail(props: {
   const tasks = useScheduledTasks()
   const latestRun = latestRunAt(tasks)
   const dot = hasUnseenUpdate(update) ? UPDATE_VIEW : undefined
+  const mobileError = hasMobileError(useMobileStatus())
   const [moreOpen, setMoreOpen] = useState(false)
-  const moreActive = props.view === 'computer' || props.view === 'schedules'
-  // 从其它入口切到「更多」里的页面时自动展开，避免当前页在菜单里看不到高亮
+  // 是否属于「更多」子菜单直接由清单推导，新增入口时不会漏改
+  const moreActive = MORE_ITEMS.some((item) => item.view === props.view)
+  const closeTimer = useRef<ReturnType<typeof setTimeout> | null>(null)
+  /** 悬停「更多」即向右弹出子菜单：清掉待关定时器，鼠标移向浮层的途中不误关 */
+  const openMore = (): void => {
+    if (closeTimer.current) {
+      clearTimeout(closeTimer.current)
+      closeTimer.current = null
+    }
+    setMoreOpen(true)
+  }
+  /** 移出后留一点延迟：给鼠标从按钮走到右侧浮层留出时间 */
+  const scheduleCloseMore = (): void => {
+    if (closeTimer.current) clearTimeout(closeTimer.current)
+    closeTimer.current = setTimeout(() => setMoreOpen(false), 180)
+  }
+  useEffect(() => () => {
+    if (closeTimer.current) clearTimeout(closeTimer.current)
+  }, [])
+  // Esc 收起浮层
   useEffect(() => {
-    if (moreActive) setMoreOpen(true)
-  }, [moreActive])
+    if (!moreOpen) return
+    const onKey = (event: KeyboardEvent): void => {
+      if (event.key === 'Escape') setMoreOpen(false)
+    }
+    window.addEventListener('keydown', onKey)
+    return () => window.removeEventListener('keydown', onKey)
+  }, [moreOpen])
 
   const collapsed = useRailCollapsed()
   const width = useRailWidth()
@@ -300,19 +343,22 @@ export function ShellRail(props: {
         return
       }
       const nextDirs = [...current.workDirs, picked]
-      const nextLaunchDirs = current.launch.workDirs.filter((d) => nextDirs.includes(d))
+      // 新目录置顶为默认选中（主项目），之前选过的目录保留在后面当子项目
+      const kept = current.launch.workDirs.filter((d) => nextDirs.includes(d) && !sameDir(d, picked))
       const next: AppConfig = {
         ...current,
         workDirs: nextDirs,
         launch: {
           ...current.launch,
-          workDir: current.launch.workDir || picked,
-          workDirs: nextLaunchDirs.length ? nextLaunchDirs : [picked]
+          // 从「工作目录」的 + 进来就是要在新目录开工：直接改成启动页的默认选中
+          workDir: picked,
+          workDirs: [picked, ...kept]
         }
       }
       await saveConfig(next)
       updateRailOpenDirs((old) => new Set([...old, dirKey(picked)]))
       toastOk(`已添加工作目录：${dirBase(picked)}`)
+      props.onNav('launch')
     } catch (error: unknown) {
       toastFail(ipcErrorText(error))
     }
@@ -324,7 +370,7 @@ export function ShellRail(props: {
       const current = cfg ?? (await window.clichilds.configGet())
       const curIdx = THEMES.findIndex((t) => t.id === current.theme)
       const nextItem = THEMES[(curIdx + 1) % THEMES.length]
-      applyTheme(nextItem.id)
+      applyTheme(nextItem.id, current.palette)
       await saveConfig({ ...current, theme: nextItem.id })
       toastOk(`已切换皮肤：${nextItem.label}`)
     } catch (error: unknown) {
@@ -452,37 +498,51 @@ export function ShellRail(props: {
                   ) : null}
                 </div>
               ))}
-              {group.id === 'integrations' ? (
-                <>
+              {groupIndex === NAV_GROUPS.length - 1 ? (
+                <div
+                  className="shell-more"
+                  onPointerEnter={openMore}
+                  onPointerLeave={scheduleCloseMore}
+                >
                   <div className="shell-nav-item">
                     <button
-                      className={moreActive ? 'active' : ''}
+                      className={`${moreActive ? 'active' : ''}${mobileError ? ' has-dot' : ''}`}
                       aria-expanded={moreOpen}
-                      onClick={() => setMoreOpen((open) => !open)}
+                      aria-haspopup="menu"
+                      onClick={openMore}
+                      onFocus={openMore}
+                      title={mobileError ? '手机端服务启动失败，请到「手机端」更换端口' : undefined}
                     >
                       {MORE_TOGGLE_ICON}
                       <span className="shell-nav-label">更多</span>
                       <span className={`shell-nav-caret${moreOpen ? ' open' : ''}`} aria-hidden="true">▾</span>
+                      {mobileError && <span className="shell-nav-dot" aria-hidden="true" />}
                     </button>
                   </div>
-                  {moreOpen && MORE_ITEMS.map((n) => (
-                    <div key={n.view} className="shell-nav-item shell-nav-child">
-                      <button
-                        className={props.view === n.view ? 'active' : ''}
-                        onClick={() => props.onNav(n.view)}
-                        aria-current={props.view === n.view ? 'page' : undefined}
-                      >
-                        {n.icon}
-                        <span className="shell-nav-label">{n.label}</span>
-                        {n.view === 'schedules' && latestRun !== null && (
-                          <span className="shell-nav-time" title={`最近触发：${formatRunAt(latestRun)}`}>
-                            {formatRunAtShort(latestRun)}
-                          </span>
-                        )}
-                      </button>
+                  {moreOpen ? (
+                    <div className="shell-more-flyout" role="menu" onPointerEnter={openMore}>
+                      {MORE_ITEMS.map((n) => (
+                        <button
+                          key={n.view}
+                          type="button"
+                          role="menuitem"
+                          className={`shell-more-flyout-item${props.view === n.view ? ' active' : ''}${n.view === 'mobile' && mobileError ? ' has-dot' : ''}`}
+                          onClick={() => { props.onNav(n.view); setMoreOpen(false) }}
+                          aria-current={props.view === n.view ? 'page' : undefined}
+                        >
+                          {n.icon}
+                          <span className="shell-nav-label">{n.label}</span>
+                          {n.view === 'schedules' && latestRun !== null && (
+                            <span className="shell-nav-time" title={`最近触发：${formatRunAt(latestRun)}`}>
+                              {formatRunAtShort(latestRun)}
+                            </span>
+                          )}
+                          {n.view === 'mobile' && mobileError && <span className="shell-nav-dot" aria-hidden="true" />}
+                        </button>
+                      ))}
                     </div>
-                  ))}
-                </>
+                  ) : null}
+                </div>
               ) : null}
             </div>
           ))}
@@ -523,30 +583,14 @@ export function AppShell(props: Props): JSX.Element {
       <div className="shell-main">
         <header className="shell-header">
           <div>
-            <div className="shell-header-title">
-              <h1>{props.title}</h1>
-              {props.titleAction}
-            </div>
+            <h1>{props.title}</h1>
             {props.desc ? <p className="sub">{props.desc}</p> : null}
           </div>
           <div className="spacer" />
-          {props.chips}
           {props.actions}
         </header>
         <div className="shell-pane">{props.children}</div>
       </div>
-    </div>
-  )
-}
-
-export function Chips(props: { items: { text: string; ok?: boolean }[] }): JSX.Element {
-  return (
-    <div className="chips">
-      {props.items.map((c) => (
-        <span key={c.text} className={`chip ${c.ok ? 'ok' : ''}`}>
-          {c.text}
-        </span>
-      ))}
     </div>
   )
 }
@@ -558,6 +602,8 @@ export interface WindowBarProps {
   isTerminalActive?: boolean
   /** 点击终端图标时的回调 */
   onOpenTerminal?: () => void
+  /** 点击任务图标时的回调（打开启动页） */
+  onOpenLaunch?: () => void
 }
 
 /**
@@ -592,31 +638,54 @@ export function WindowBar(props?: WindowBarProps): JSX.Element {
       </div>
       <div className="window-bar-drag" />
       <div className="window-controls">
-        {props?.onOpenTerminal && (
+        {props?.onOpenLaunch && (
           <button
             type="button"
-            className={`window-control-btn window-control-term${props.isTerminalActive ? ' is-active' : ''}`}
+            className="window-control-btn"
             onClick={(e) => {
               e.stopPropagation()
-              props.onOpenTerminal?.()
+              props.onOpenLaunch?.()
             }}
-            title={
-              props.openTerminalsCount && props.openTerminalsCount > 0
-                ? `终端工作台（已打开 ${props.openTerminalsCount} 个终端）`
-                : '终端工作台'
-            }
-            aria-label="终端工作台"
+            title="启动页"
+            aria-label="启动页"
           >
-            <span className="window-control-term-icon-wrap">
-              <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.8" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true" focusable="false">
-                <rect x="3" y="4" width="18" height="16" rx="2" />
-                <path d="m7 9 3 3-3 3M13 15h4" />
-              </svg>
-              {typeof props.openTerminalsCount === 'number' && props.openTerminalsCount > 0 ? (
-                <span className="window-control-term-badge">{props.openTerminalsCount}</span>
-              ) : null}
-            </span>
+            <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.8" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true" focusable="false">
+              <path d="M9 6h11M9 12h11M9 18h11" />
+              <path d="m3.5 6 1.2 1.2L7 4.8M3.5 12l1.2 1.2L7 10.8M3.5 18l1.2 1.2L7 16.8" />
+            </svg>
           </button>
+        )}
+        {props?.onOpenTerminal && (
+          <span className="window-control-term-wrap">
+            <button
+              type="button"
+              className={`window-control-btn window-control-term${props.isTerminalActive ? ' is-active' : ''}`}
+              onClick={(e) => {
+                e.stopPropagation()
+                props.onOpenTerminal?.()
+              }}
+              title={
+                props.openTerminalsCount && props.openTerminalsCount > 0
+                  ? `终端工作台（已打开 ${props.openTerminalsCount} 个终端）`
+                  : '终端工作台'
+              }
+              aria-label="终端工作台"
+            >
+              <span className="window-control-term-icon-wrap">
+                <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.8" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true" focusable="false">
+                  <rect x="3" y="4" width="18" height="16" rx="2" />
+                  <path d="m7 9 3 3-3 3M13 15h4" />
+                </svg>
+                {typeof props.openTerminalsCount === 'number' && props.openTerminalsCount > 0 ? (
+                  <span className="window-control-term-badge">{props.openTerminalsCount}</span>
+                ) : null}
+              </span>
+            </button>
+            <ApprovalPendingBadge
+              className="window-control-approval"
+              onActivate={() => props.onOpenTerminal?.()}
+            />
+          </span>
         )}
         <button
           type="button"

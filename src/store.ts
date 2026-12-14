@@ -6,11 +6,13 @@ import type {
   DiscoveredSession,
   DiscoverReq,
   HistoryRecord,
+  MobileStatus,
   Note,
   PromptOptimizeJob,
   ScheduledTask,
   SessionSummary,
   ThemeKind,
+  ThemePalette,
   UpdateState
 } from '@shared/types'
 
@@ -134,6 +136,8 @@ export interface StartMainOpts {
   /** 编排任务名：由勾选便签结构化计算，历史列表据此显示真实任务名 */
   flowTask?: string
   noteIds?: string[]
+  /** 允许投递不属于主工作目录的便签（便签页跨目录勾选后从启动工作台发起） */
+  allowCrossDirNotes?: boolean
   /** 子项目目录：不在其中执行，只把绝对路径写进主 CLI 的提示词 */
   extraWorkDirs?: string[]
   /** CLI 编排流程 id（省略 = 普通会话） */
@@ -145,12 +149,12 @@ export interface StartMainOpts {
 }
 
 export function startMainSession(opts: StartMainOpts): Promise<string> {
-  const { workDir, profileId, resumeSessionId, initialPrompt, flowTask, noteIds, extraWorkDirs, flowId, teamId, fresh = false } = opts
+  const { workDir, profileId, resumeSessionId, initialPrompt, flowTask, noteIds, allowCrossDirNotes, extraWorkDirs, flowId, teamId, fresh = false } = opts
   // 子项目组合不同或编排 / 团队不同就是不同的启动请求，不能共用一次拉起
-  const key = `${profileId}|${workDir}|${resumeSessionId ?? ''}|${(extraWorkDirs ?? []).join(';')}|${flowId ?? ''}|${teamId ?? ''}`
+  const key = `${profileId}|${workDir}|${resumeSessionId ?? ''}|${(extraWorkDirs ?? []).join(';')}|${flowId ?? ''}|${teamId ?? ''}|${allowCrossDirNotes ? 'cross' : ''}`
   if (!fresh && pendingStart && pendingStart.key === key) return pendingStart.promise
   const promise = window.clichilds
-    .sessionStart({ workDir, profileId, resumeSessionId, initialPrompt, flowTask, noteIds, extraWorkDirs, flowId, teamId })
+    .sessionStart({ workDir, profileId, resumeSessionId, initialPrompt, flowTask, noteIds, allowCrossDirNotes, extraWorkDirs, flowId, teamId })
     .then((r) => {
       setTimeout(() => {
         if (pendingStart?.promise === promise) pendingStart = null
@@ -314,6 +318,33 @@ export function hasUnseenUpdate(state: UpdateState | null): boolean {
   return state.latest.version !== state.config.lastDismissedVersion
 }
 
+/** 手机端服务状态缓存：首屏主动拉取 + 状态推送共用，避免只靠推送丢首屏红点 */
+let mobileStatusCache: MobileStatus | null = null
+
+/** 手机端服务状态（端口占用失败 / 恢复）：「更多」菜单红点用 */
+export function useMobileStatus(): MobileStatus | null {
+  const [state, setState] = useState<MobileStatus | null>(mobileStatusCache)
+  useEffect(() => {
+    let alive = true
+    const adopt = (next: MobileStatus): void => {
+      mobileStatusCache = next
+      if (alive) setState(next)
+    }
+    window.clichilds.mobileInfo().then((info) => adopt({ ok: info.ok, error: info.error })).catch(() => undefined)
+    const off = window.clichilds.onMobileStatusChanged(adopt)
+    return () => {
+      alive = false
+      off()
+    }
+  }, [])
+  return state
+}
+
+/** 手机端服务是否启动失败：只有明确失败原因才亮红点，用户主动关闭服务不算异常 */
+export function hasMobileError(state: MobileStatus | null): boolean {
+  return Boolean(state && !state.ok && state.error)
+}
+
 /**
  * 回填各 CLI 自己的会话。
  *
@@ -351,8 +382,11 @@ export function useDiscovered(req: DiscoverReq): {
   return { sessions, loading, refresh: load }
 }
 
-export function applyTheme(theme: ThemeKind): void {
-  document.documentElement.dataset.theme = theme
+/** 把皮肤与品牌色一起写到 <html>：两者正交，切换任一项都即时生效 */
+export function applyTheme(theme: ThemeKind, palette: ThemePalette): void {
+  const root = document.documentElement
+  root.dataset.theme = theme
+  root.dataset.palette = palette
   syncTitleBarTheme()
 }
 

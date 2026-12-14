@@ -3,6 +3,7 @@ import { createReadStream } from 'fs'
 import { access, open, readdir, readFile, stat } from 'fs/promises'
 import { basename, dirname, extname, isAbsolute, join, relative, resolve } from 'path'
 import { Readable } from 'stream'
+import { fromPosix } from './cli/env'
 import { IMAGES, MAX_IMAGE_BYTES, VIDEOS, imageMime, videoMime } from './media'
 import type { ExplorerFileContent, ExplorerItem, ExplorerLocateResult } from '../shared/types'
 
@@ -43,6 +44,53 @@ const IGNORED_SEARCH_DIRS = new Set([
 
 /** 文本预览最大字节数（2MB），超过截断防止卡顿 */
 const MAX_PREVIEW_TEXT_BYTES = 2 * 1024 * 1024
+
+/** 预览协议按扩展名给出的 Content-Type：HTML 页面引用的 css/图片/字体都要能正确加载 */
+const PREVIEW_MIME: Record<string, string> = {
+  '.html': 'text/html; charset=utf-8',
+  '.htm': 'text/html; charset=utf-8',
+  '.css': 'text/css; charset=utf-8',
+  '.js': 'text/javascript; charset=utf-8',
+  '.mjs': 'text/javascript; charset=utf-8',
+  '.json': 'application/json; charset=utf-8',
+  '.svg': 'image/svg+xml',
+  '.png': 'image/png',
+  '.jpg': 'image/jpeg',
+  '.jpeg': 'image/jpeg',
+  '.webp': 'image/webp',
+  '.gif': 'image/gif',
+  '.ico': 'image/x-icon',
+  '.woff': 'font/woff',
+  '.woff2': 'font/woff2',
+  '.ttf': 'font/ttf',
+  '.otf': 'font/otf',
+  '.txt': 'text/plain; charset=utf-8'
+}
+
+/** 按扩展名选择预览响应类型；未登记的视频/图片兜底走各自 MIME 工具 */
+function previewMime(file: string): string {
+  const ext = extname(file).toLowerCase()
+  const known = PREVIEW_MIME[ext]
+  if (known) return known
+  if (VIDEOS.has(ext)) return videoMime(file)
+  if (IMAGES.has(ext)) return imageMime(file)
+  return 'application/octet-stream'
+}
+
+/**
+ * 生成 HTML 预览地址：clichilds-preview://local/<workDir base64url>/<相对路径>。
+ * 必须用路径段携带工作目录，iframe 里的相对链接（css/图片/脚本）才会解析回同一工作目录。
+ */
+function previewFileUrl(workDir: string, relativePath: string): string {
+  const encodedRoot = Buffer.from(workDir, 'utf-8').toString('base64url')
+  const encodedRel = toForwardSlash(relativePath)
+    .split('/')
+    .filter((seg) => seg && seg !== '.')
+    .map((seg) => encodeURIComponent(seg))
+    .join('/')
+  // 带时间戳：同一文件重新读取时地址变化，iframe 才会重新加载最新内容
+  return `${EXPLORER_SCHEME}://local/${encodedRoot}/${encodedRel}?v=${Date.now()}`
+}
 
 /** 目录列表里并发 stat 的上限：大目录下几千个文件也不至于把线程池一次占满 */
 const STAT_CONCURRENCY = 32
@@ -120,18 +168,31 @@ interface NameScan {
   fuzzy: string[]
 }
 
+/** 统一归一化工作目录为当前宿主可用路径（支持 POSIX / WSL /mnt 路径转 Windows 盘符路径） */
+function normalizeWorkDir(workDir: string): string {
+  if (!workDir) return ''
+  return fromPosix(workDir.trim())
+}
+
 /**
- * 终端里点到的路径片段换算成「尾部线索」：正斜杠、小写。
- * 硬折行会把路径切成前后两截，留下来的那截一定是真实路径的尾巴，用它给同名文件排座次。
+ * 终端里点到的路径片段换算成「路径线索」：正斜杠、小写。
+ * 硬折行会把路径切成前后两截，用它给候选排座次。
  */
 function tailHintOf(target: string): string {
   return toForwardSlash(target).replace(/^@+/, '').toLowerCase()
 }
 
-/** 全路径是否以线索结尾（线索不足 3 个字符时没有区分度，直接不参与匹配） */
-function endsWithHint(fullPath: string, hint: string): boolean {
+/** 路径是否吻合线索（区分度不足 3 字符时不参与线索匹配；支持结尾匹配、补 .md 结尾匹配，以及包含匹配） */
+function matchesHint(fullPath: string, hint: string): boolean {
   if (hint.length < 3) return false
-  return toForwardSlash(fullPath).toLowerCase().endsWith(hint)
+  const normFull = toForwardSlash(fullPath).toLowerCase()
+  const normHint = toForwardSlash(hint).toLowerCase()
+  return (
+    normFull.endsWith(normHint) ||
+    normFull.endsWith(`${normHint}.md`) ||
+    normFull.includes(`/${normHint}`) ||
+    normFull.includes(normHint)
+  )
 }
 
 /**
@@ -157,9 +218,10 @@ export class ExplorerService {
    * 列出指定目录下的文件与文件夹
    */
   async listDir(workDir: string, dirPath?: string): Promise<ExplorerItem[]> {
-    if (!workDir) return []
-    const targetDir = dirPath ? resolve(workDir, dirPath) : resolve(workDir)
-    if (!isPathInside(workDir, targetDir)) return []
+    const normWorkDir = normalizeWorkDir(workDir)
+    if (!normWorkDir) return []
+    const targetDir = dirPath ? resolve(normWorkDir, dirPath) : resolve(normWorkDir)
+    if (!isPathInside(normWorkDir, targetDir)) return []
 
     try {
       const dirents = await readdir(targetDir, { withFileTypes: true })
@@ -168,7 +230,7 @@ export class ExplorerService {
       const items = await mapLimit(visible, STAT_CONCURRENCY, async (d) => {
         const full = join(targetDir, d.name)
         const isDir = d.isDirectory()
-        const rel = toForwardSlash(relative(workDir, full))
+        const rel = toForwardSlash(relative(normWorkDir, full))
 
         let size: number | undefined
         let mtimeMs: number | undefined
@@ -209,7 +271,8 @@ export class ExplorerService {
    * 智能定位文件：按完整路径或纯文件名在项目中查找真实相对路径
    */
   async locateFile(workDir: string, target: string): Promise<ExplorerLocateResult> {
-    if (!workDir || !target || !(await pathExists(workDir))) return { found: false }
+    const normWorkDir = normalizeWorkDir(workDir)
+    if (!normWorkDir || !target || !(await pathExists(normWorkDir))) return { found: false }
 
     // 1. 清理两端空格、引号、@ 引用符号、冒号行号
     let cleaned = target.trim().replace(/^[@"'`(<[]+|[>"'`>)\]]+$/g, '')
@@ -229,7 +292,7 @@ export class ExplorerService {
     }
 
     // 2. 尝试直接相对路径或绝对路径（含终端省略后缀时的补 .md）
-    const direct = await this.resolveDirect(workDir, cleaned)
+    const direct = await this.resolveDirect(normWorkDir, cleaned)
     if (direct) return { found: true, relativePath: direct }
 
     const targetName = basename(cleaned)
@@ -237,7 +300,7 @@ export class ExplorerService {
 
     // 3. 终端换行可能把开头的 .clichilds 留在上一行：补上目录再解析一次
     if (!isAbsolute(cleaned) && !cleaned.includes('.clichilds') && /[\\/]/.test(cleaned)) {
-      const withPrefix = await this.resolveDirect(workDir, join('.clichilds', cleaned))
+      const withPrefix = await this.resolveDirect(normWorkDir, join('.clichilds', cleaned))
       if (withPrefix) return { found: true, relativePath: withPrefix }
     }
 
@@ -248,12 +311,12 @@ export class ExplorerService {
       if (!areas.some((a) => a.dir === dir)) areas.push({ dir, hiddenDirs })
     }
     // 明确指向 .clichilds（或 .md 文档）时先扫会话目录树
-    if (cleaned.includes('.clichilds') || cleaned.endsWith('.md')) addArea(resolve(workDir, '.clichilds'), true)
-    addArea(workDir, false)
-    addArea(resolve(workDir, '.clichilds'), true)
+    if (cleaned.includes('.clichilds') || cleaned.endsWith('.md')) addArea(resolve(normWorkDir, '.clichilds'), true)
+    addArea(normWorkDir, false)
+    addArea(resolve(normWorkDir, '.clichilds'), true)
 
     for (const area of areas) {
-      const hit = await this.locateInTree(workDir, area.dir, targetName, hint, area.hiddenDirs)
+      const hit = await this.locateInTree(normWorkDir, area.dir, targetName, hint, area.hiddenDirs)
       if (hit) return hit
     }
 
@@ -314,8 +377,8 @@ export class ExplorerService {
     if (!(await pathExists(rootDir))) return scan
     const targetHasExt = Boolean(extname(targetName))
     const hintSuffix = options.hint ?? ''
-    // 有路径线索时一个吻合的就够；没有线索时最多收几个，用来判断「有多个同名文件」
-    const wanted = hintSuffix ? 1 : CANDIDATE_LIMIT
+    // 候选收集上限：即使带线索也收集至 CANDIDATE_LIMIT，方便 settleHits 识别歧义
+    const wanted = CANDIDATE_LIMIT
     const queue: string[] = [rootDir]
     let scanned = 0
 
@@ -335,15 +398,17 @@ export class ExplorerService {
             continue
           }
           const exact = d.name === targetName
-          // 无后缀目标（终端把 .md 折到下一行）才允许补后缀；带后缀的绝不乱配同名前缀
-          const fuzzy = !exact && !targetHasExt && d.name.startsWith(`${targetName}.`)
+          // 无后缀目标模糊匹配两种情况：
+          // 1. 终端把 .md 等扩展名折到下一行（补扩展名）
+          // 2. 长文件名在中间被硬折行切断（无后缀、targetName 长度较长，且实际文件名以 targetName 开头并拥有扩展名）
+          const fuzzy =
+            !exact &&
+            !targetHasExt &&
+            (d.name.startsWith(`${targetName}.`) ||
+              (targetName.length >= 6 && d.name.startsWith(targetName) && Boolean(extname(d.name))))
           if (!exact && !fuzzy) continue
           const full = join(currentDir, d.name)
-          if (
-            hintSuffix &&
-            !endsWithHint(full, hintSuffix) &&
-            !(!targetHasExt && endsWithHint(full, hintSuffix + '.md'))
-          ) {
+          if (hintSuffix && !matchesHint(full, hintSuffix)) {
             continue
           }
           const bucket = exact ? scan.exact : scan.fuzzy
@@ -360,8 +425,12 @@ export class ExplorerService {
    * 读取文件内容供右侧预览
    */
   async readFile(workDir: string, relativePath: string): Promise<ExplorerFileContent> {
-    const fullPath = resolve(workDir, relativePath)
-    if (!isPathInside(workDir, fullPath) || !(await pathExists(fullPath))) {
+    const normWorkDir = normalizeWorkDir(workDir)
+    if (!normWorkDir) {
+      return { media: 'unsupported', size: 0, text: '缺少工作目录。' }
+    }
+    const fullPath = resolve(normWorkDir, relativePath)
+    if (!isPathInside(normWorkDir, fullPath) || !(await pathExists(fullPath))) {
       return { media: 'unsupported', size: 0, text: '文件不存在或无法访问。' }
     }
 
@@ -380,7 +449,20 @@ export class ExplorerService {
         return { media: 'markdown', text, size: st.size, truncated }
       }
 
-      // 2. 图片格式：先看体积再读，超大图片的 base64 会让主进程与 IPC 一起抖
+      // 2. HTML 页面：正文交给 iframe 渲染，同目录的 css/图片/脚本由预览协议按相对路径加载
+      if (ext === '.html' || ext === '.htm') {
+        const truncated = st.size > MAX_PREVIEW_TEXT_BYTES
+        const text = await readTextHead(fullPath, Math.min(st.size, MAX_PREVIEW_TEXT_BYTES))
+        return {
+          media: 'html',
+          text,
+          url: previewFileUrl(normWorkDir, relative(normWorkDir, fullPath)),
+          size: st.size,
+          truncated
+        }
+      }
+
+      // 3. 图片格式：先看体积再读，超大图片的 base64 会让主进程与 IPC 一起抖
       if (IMAGES.has(ext)) {
         if (st.size > MAX_IMAGE_BYTES) {
           const mb = (st.size / 1024 / 1024).toFixed(1)
@@ -406,13 +488,13 @@ export class ExplorerService {
         return { media: 'image', dataUrl: `data:image/svg+xml;utf8,${encodeURIComponent(svgText)}`, size: st.size }
       }
 
-      // 3. 视频格式
+      // 4. 视频格式
       if (VIDEOS.has(ext)) {
         const videoUrl = `${EXPLORER_SCHEME}://file?workDir=${encodeURIComponent(workDir)}&path=${encodeURIComponent(relativePath)}`
         return { media: 'video', url: videoUrl, size: st.size }
       }
 
-      // 4. 代码与文本格式
+      // 5. 代码与文本格式
       if (CODE_EXTS.has(ext)) {
         const truncated = st.size > MAX_PREVIEW_TEXT_BYTES
         const text = await readTextHead(fullPath, Math.min(st.size, MAX_PREVIEW_TEXT_BYTES))
@@ -438,8 +520,10 @@ export class ExplorerService {
    * 在系统资源管理器中定位并选中文件
    */
   async reveal(workDir: string, relativePath: string): Promise<void> {
-    const fullPath = resolve(workDir, relativePath)
-    if (!isPathInside(workDir, fullPath)) return
+    const normWorkDir = normalizeWorkDir(workDir)
+    if (!normWorkDir) return
+    const fullPath = resolve(normWorkDir, relativePath)
+    if (!isPathInside(normWorkDir, fullPath)) return
     if (await pathExists(fullPath)) {
       shell.showItemInFolder(fullPath)
     } else {
@@ -459,9 +543,22 @@ export function installExplorerProtocol(): void {
   protocol.handle(EXPLORER_SCHEME, async (request) => {
     try {
       const url = new URL(request.url)
-      const workDir = url.searchParams.get('workDir')
-      const relPath = url.searchParams.get('path')
-      if (!workDir || !relPath) return notFound()
+      let rawWorkDir: string | null = null
+      let relPath: string | null = null
+      if (url.host === 'local') {
+        // 路径式地址：/local/<workDir base64url>/<相对路径...>，供 HTML 页面及其相对资源使用
+        const segments = url.pathname.split('/').filter(Boolean)
+        if (segments.length < 2) return notFound()
+        const [encodedRoot, ...rest] = segments
+        rawWorkDir = Buffer.from(encodedRoot, 'base64url').toString('utf-8')
+        relPath = rest.map((seg) => decodeURIComponent(seg)).join('/')
+      } else {
+        rawWorkDir = url.searchParams.get('workDir')
+        relPath = url.searchParams.get('path')
+      }
+      if (!rawWorkDir || !relPath) return notFound()
+      const workDir = normalizeWorkDir(rawWorkDir)
+      if (!workDir) return notFound()
 
       const fullPath = resolve(workDir, relPath)
       if (!isPathInside(workDir, fullPath) || !(await pathExists(fullPath))) return notFound()
@@ -469,7 +566,7 @@ export function installExplorerProtocol(): void {
       const info = await stat(fullPath)
       if (!info.isFile()) return notFound()
       const size = info.size
-      const type = videoMime(fullPath)
+      const type = previewMime(fullPath)
 
       const rangeHeader = request.headers.get('Range')
       if (rangeHeader) {

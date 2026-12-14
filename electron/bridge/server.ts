@@ -82,6 +82,14 @@ export interface BridgeHandlers {
   onMemorySessionStatus?: (payload: unknown) => Promise<object>
   /** AI 自主评价：写入当前项目的评价反馈 */
   onMemoryFeedback?: (payload: unknown) => Promise<object>
+  /** 知识库：列表/检索、详情、新建、保存（自动留历史）、标签 */
+  onKnowledgeList?: (query: string) => Promise<object>
+  onKnowledgeRead?: (name: string) => Promise<object>
+  onKnowledgeCreate?: (payload: unknown) => Promise<object>
+  onKnowledgeSave?: (payload: unknown) => Promise<object>
+  onKnowledgeTags?: () => Promise<object>
+  onKnowledgeCreateTag?: (payload: unknown) => Promise<object>
+  onKnowledgeSetTags?: (payload: unknown) => Promise<object>
   /** 编排节点上报：只接受当前 running 的总结节点，其余回 kept=false 不报错 */
   onFlowNode?: (payload: unknown) => { ok: boolean; kept?: boolean; dropped?: string }
   /** 编排气泡：创建 / 长轮询 / 一次性查询；归属校验失败抛 HttpError(409) */
@@ -100,6 +108,11 @@ const RENAME_ROUTE = /^\/rename(?:\/([A-Za-z0-9_-]{1,64}))?$/
 const BUBBLE_ROUTE = /^\/flow\/bubble\/([A-Za-z0-9_-]{1,64})\/([A-Za-z0-9_-]{1,64})(?:\/wait\/(\d{1,9}))?$/
 const MAX_TARGETS = 16
 const BODY_LIMIT = 256 * 1024
+/**
+ * 知识库新建/修改提交的是 JSON，正文里的引号/换行/反斜杠会被转义，
+ * 最坏膨胀到 6 倍；这里给足余量，正文大小仍由 store 按 content 字节精确校验。
+ */
+const KNOWLEDGE_BODY_LIMIT = 16 * 1024 * 1024
 
 /**
  * 主 CLI 在 WSL 发行版里跑时，提交上来的路径是 `/mnt/d/…`、`/home/…` 形态；
@@ -501,7 +514,7 @@ async function doStart(handlers: BridgeHandlers): Promise<number> {
           ;(parsed as Record<string, unknown>).workDir = localPath((parsed as Record<string, unknown>).workDir as string)
         }
         return handlers.onMemoryEntriesReplace!(parsed)
-      })
+      }, { limit: 16 * 1024 * 1024, label: '精简条目整组正文' })
       return
     }
     if (url.pathname === '/memory/pitfall' && req.method === 'POST' && handlers.onMemoryPitfall) {
@@ -657,6 +670,97 @@ async function doStart(handlers: BridgeHandlers): Promise<number> {
           ;(parsed as Record<string, unknown>).workDir = localPath((parsed as Record<string, unknown>).workDir as string)
         }
         return handlers.onMemorySessionStatus!(parsed)
+      })
+      return
+    }
+    if (url.pathname === '/knowledge/list' && req.method === 'GET' && handlers.onKnowledgeList) {
+      if (req.headers.origin || req.headers['sec-fetch-site']) {
+        sendJson(res, 403, { ok: false, error: '知识库接口不接受网页请求' })
+        return
+      }
+      const q = url.searchParams.get('q') || ''
+      ;(async () => {
+        try {
+          const result = await handlers.onKnowledgeList!(q)
+          sendJson(res, 200, result)
+        } catch (error) {
+          sendJson(res, 500, { ok: false, error: message(error) })
+        }
+      })()
+      return
+    }
+    if (url.pathname === '/knowledge/read' && req.method === 'GET' && handlers.onKnowledgeRead) {
+      if (req.headers.origin || req.headers['sec-fetch-site']) {
+        sendJson(res, 403, { ok: false, error: '知识库接口不接受网页请求' })
+        return
+      }
+      const name = url.searchParams.get('name') || ''
+      ;(async () => {
+        try {
+          const result = await handlers.onKnowledgeRead!(name)
+          sendJson(res, 200, result)
+        } catch (error) {
+          sendJson(res, 500, { ok: false, error: message(error) })
+        }
+      })()
+      return
+    }
+    if (url.pathname === '/knowledge/tags' && req.method === 'GET' && handlers.onKnowledgeTags) {
+      if (req.headers.origin || req.headers['sec-fetch-site']) {
+        sendJson(res, 403, { ok: false, error: '知识库接口不接受网页请求' })
+        return
+      }
+      ;(async () => {
+        try {
+          const result = await handlers.onKnowledgeTags!()
+          sendJson(res, 200, result)
+        } catch (error) {
+          sendJson(res, 500, { ok: false, error: message(error) })
+        }
+      })()
+      return
+    }
+    if (url.pathname === '/knowledge/create' && req.method === 'POST' && handlers.onKnowledgeCreate) {
+      if (req.headers.origin || req.headers['sec-fetch-site']) {
+        sendJson(res, 403, { ok: false, error: '知识库接口不接受网页请求' })
+        return
+      }
+      readBody(req, res, async (body) => {
+        const parsed: unknown = body ? JSON.parse(body) : {}
+        return handlers.onKnowledgeCreate!(parsed)
+      }, { limit: KNOWLEDGE_BODY_LIMIT, label: '知识文档正文' })
+      return
+    }
+    if (url.pathname === '/knowledge/save' && req.method === 'POST' && handlers.onKnowledgeSave) {
+      if (req.headers.origin || req.headers['sec-fetch-site']) {
+        sendJson(res, 403, { ok: false, error: '知识库接口不接受网页请求' })
+        return
+      }
+      readBody(req, res, async (body) => {
+        const parsed: unknown = body ? JSON.parse(body) : {}
+        return handlers.onKnowledgeSave!(parsed)
+      }, { limit: KNOWLEDGE_BODY_LIMIT, label: '知识文档正文' })
+      return
+    }
+    if (url.pathname === '/knowledge/tag' && req.method === 'POST' && handlers.onKnowledgeCreateTag) {
+      if (req.headers.origin || req.headers['sec-fetch-site']) {
+        sendJson(res, 403, { ok: false, error: '知识库接口不接受网页请求' })
+        return
+      }
+      readBody(req, res, async (body) => {
+        const parsed: unknown = body ? JSON.parse(body) : {}
+        return handlers.onKnowledgeCreateTag!(parsed)
+      })
+      return
+    }
+    if (url.pathname === '/knowledge/tags/set' && req.method === 'POST' && handlers.onKnowledgeSetTags) {
+      if (req.headers.origin || req.headers['sec-fetch-site']) {
+        sendJson(res, 403, { ok: false, error: '知识库接口不接受网页请求' })
+        return
+      }
+      readBody(req, res, async (body) => {
+        const parsed: unknown = body ? JSON.parse(body) : {}
+        return handlers.onKnowledgeSetTags!(parsed)
       })
       return
     }

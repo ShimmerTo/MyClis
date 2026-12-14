@@ -236,8 +236,11 @@ function create(termId: string): Pooled {
   const host = document.createElement('div')
   host.className = 'terminal-host'
   const term = new Terminal({
-    fontFamily: 'Cascadia Code, Consolas, "Courier New", monospace',
+    fontFamily: "'Cascadia Mono', 'Cascadia Code', Consolas, 'Microsoft YaHei UI', 'Microsoft YaHei', monospace",
     fontSize: 13,
+    // Winc 行高=字号×20/13≈20px；xterm 行高=floor(ceil(字体框高×DPR)×lineHeight)，
+    // 1.33 是按整窗界面缩放联动的，不再假设固定 1.1 倍（默认 100%）
+    lineHeight: 1.33,
     cursorBlink: true,
     cursorStyle: 'block',
     cursorInactiveStyle: 'block',

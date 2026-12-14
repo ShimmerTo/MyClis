@@ -275,7 +275,7 @@ export default function NoteEditorPage(): JSX.Element {
   useEffect(() => {
     void window.clichilds.configGet()
       .then((cfg) => {
-        applyTheme(cfg.theme)
+        applyTheme(cfg.theme, cfg.palette)
         setPinned(cfg.notes.windowPinned === true)
         const list = sortWorkDirs(cfg.workDirs.filter((dir) => dir.trim()))
         setDirs(list)
@@ -507,7 +507,25 @@ export default function NoteEditorPage(): JSX.Element {
 
   return (
     <div className="note-window">
-      <div className="row">
+      {/* 自绘标题栏：设计稿 05 的 winbar 形态。窗口本体仍由 Electron 管理，这里只画外观 */}
+      <div className="note-winbar">
+        <span className="note-winbar-icon" aria-hidden="true">
+          <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.4" strokeLinecap="round" strokeLinejoin="round">
+            <path d="M6 3h9l5 5v13H6z" /><path d="M15 3v5h5" /><path d="M9 12h8M9 16h5" />
+          </svg>
+        </span>
+        <span className="note-winbar-name">便签 · {current.title || '未命名便签'}</span>
+        <span className="note-winbar-chip">{current.noteId ? '已保存' : '草稿'}</span>
+        <span className="spacer" />
+        <label className="note-winbar-pin" title="打开后便签窗口会一直浮在其他窗口前面">
+          <input type="checkbox" checked={pinned} onChange={(event) => togglePin(event.target.checked)} />
+          <span className="note-win-switch" aria-hidden="true" />
+          窗口置顶
+        </label>
+      </div>
+
+      {/* 工具条：工作目录、正文模式分段、复制文件地址（全部是既有功能，只换排布） */}
+      <div className="note-wintoolbar">
         <label className="field" htmlFor="note-window-dir">工作目录</label>
         <SelectCombo
           id="note-window-dir"
@@ -522,19 +540,7 @@ export default function NoteEditorPage(): JSX.Element {
             ...dirs.map((dir) => ({ value: dir, label: dir }))
           ]}
         />
-        <span className="spacer" />
-        <label className="note-window-pin" title="打开后便签窗口会一直浮在其他窗口前面">
-          <input type="checkbox" checked={pinned} onChange={(event) => togglePin(event.target.checked)} />固定在前台
-        </label>
-      </div>
-      <div className="row">
-        <label className="field" htmlFor="note-window-title">标题</label>
-        <input
-          id="note-window-title"
-          value={current.title}
-          onChange={(event) => patch({ title: event.target.value })}
-        />
-        <span className="spacer" />
+        <span className="note-wintoolbar-vdiv" />
         <div className="note-window-view" role="tablist" aria-label="正文模式">
           <button
             type="button"
@@ -555,9 +561,31 @@ export default function NoteEditorPage(): JSX.Element {
             预览
           </button>
         </div>
+        <span className="spacer" />
+        <button
+          type="button"
+          className="note-act-btn"
+          disabled={saving}
+          onClick={() => void copyFilePath()}
+          title="复制文件地址"
+          aria-label="复制文件地址"
+        >
+          <IconCopyPath />
+        </button>
       </div>
+
+      <div className="note-win-title-row">
+        <input
+          id="note-window-title"
+          className="note-win-title"
+          value={current.title}
+          placeholder="给这张便签起个标题"
+          onChange={(event) => patch({ title: event.target.value })}
+        />
+      </div>
+
       {view === 'preview' ? (
-        <div className="note-window-preview">
+        <div className="note-window-preview oc-bubble">
           {current.content.trim() ? (
             <MarkdownView text={current.content} softBreaks inlineImages resolveImage={resolveImage} zoomable />
           ) : (
@@ -576,20 +604,12 @@ export default function NoteEditorPage(): JSX.Element {
       <div className="note-window-foot">
         <span className="hint">Ctrl+S 保存（不关窗口） · 关掉窗口丢弃没保存的改动</span>
         <span className="spacer" />
-        <button
-          type="button"
-          className="note-act-btn"
-          disabled={saving}
-          onClick={() => void copyFilePath()}
-          title="复制文件地址"
-          aria-label="复制文件地址"
-        >
-          <IconCopyPath />
-        </button>
+        <span className="note-win-saved">{current.noteId ? '已保存' : '未保存'}</span>
         <button type="button" disabled={saving} aria-busy={saving} onClick={() => void save()}>
           {saving ? '保存中…' : '保存'}
         </button>
         <button type="button" className="primary" disabled={saving} onClick={() => void sendToCli()}>
+          <svg width="13" height="13" viewBox="0 0 16 16" fill="none" stroke="currentColor" strokeWidth="1.4" strokeLinejoin="round" aria-hidden="true"><path d="M3 8h10M9 4l4 4-4 4" /></svg>
           发送到 CLI 执行
         </button>
       </div>

@@ -1,8 +1,8 @@
 import { dialog, ipcMain } from 'electron'
 import type { BrowserWindow, IpcMainInvokeEvent } from 'electron'
 import { getDataDirectory } from './config/dataDirectory'
-import { createHash } from 'node:crypto'
-import { realpathSync, statSync } from 'node:fs'
+import { createHash, randomBytes } from 'node:crypto'
+import { readFileSync, realpathSync, renameSync, statSync, writeFileSync } from 'node:fs'
 import { isAbsolute, join } from 'node:path'
 import { pathToFileURL } from 'node:url'
 import { createSshService } from '../packages/ssh/src'
@@ -45,6 +45,81 @@ function operationError(error: unknown): Error {
   return new Error(`[${code}] ${ERROR_MESSAGES[code]}`)
 }
 
+/** AI 会话令牌有效期：授权后 7 天内重启应用、重开会话都能直接使用同一凭据 */
+const AI_TOKEN_TTL_MS = 7 * 24 * 60 * 60 * 1000
+
+interface PersistedToken {
+  scopeId: string
+  scopeLabel: string
+  label: string
+  token: string
+  expiresAt: number
+}
+
+function tokenFilePath(): string {
+  return join(getDataDirectory(), 'ssh-tokens.json')
+}
+
+function isPersistedToken(value: unknown): value is PersistedToken {
+  if (!value || typeof value !== 'object') return false
+  const t = value as Record<string, unknown>
+  return typeof t.scopeId === 'string' && typeof t.scopeLabel === 'string' && typeof t.label === 'string'
+    && typeof t.token === 'string' && /^[a-zA-Z0-9_-]{43}$/.test(t.token)
+    && typeof t.expiresAt === 'number' && Number.isFinite(t.expiresAt)
+}
+
+/** 读有效令牌；文件损坏或条目过期都直接丢弃，令牌问题不能挡住会话启动 */
+function readPersistedTokens(now = Date.now()): PersistedToken[] {
+  try {
+    const data = JSON.parse(readFileSync(tokenFilePath(), 'utf8')) as { tokens?: unknown }
+    if (!data || !Array.isArray(data.tokens)) return []
+    return data.tokens.filter((t): t is PersistedToken => isPersistedToken(t) && t.expiresAt > now)
+  } catch {
+    return []
+  }
+}
+
+/** 进程内已发放的令牌：写盘失败时同目录后续会话仍复用同一个，不会把在用的令牌换掉 */
+const liveTokens = new Map<string, string>()
+
+/** 同目录临时文件 + rename 原子替换，避免写一半留下坏文件 */
+function writePersistedTokens(tokens: PersistedToken[]): void {
+  const file = tokenFilePath()
+  const temp = file + '.' + process.pid + '.tmp'
+  writeFileSync(temp, JSON.stringify({ version: 1, tokens }, null, 2), { encoding: 'utf8', mode: 0o600 })
+  renameSync(temp, file)
+}
+
+/** 按工作目录复用令牌：满 7 天才换新；写盘失败仍复用内存令牌，不阻断启动 */
+function scopeToken(scope: { scopeId: string; label: string }, label: string): string {
+  const cached = liveTokens.get(scope.scopeId)
+  if (cached) return cached
+  const now = Date.now()
+  const tokens = readPersistedTokens(now)
+  const hit = tokens.find((t) => t.scopeId === scope.scopeId)
+  if (hit) {
+    liveTokens.set(scope.scopeId, hit.token)
+    return hit.token
+  }
+  const token = randomBytes(32).toString('base64url')
+  liveTokens.set(scope.scopeId, token)
+  try {
+    writePersistedTokens([...tokens, { scopeId: scope.scopeId, scopeLabel: scope.label, label, token, expiresAt: now + AI_TOKEN_TTL_MS }])
+  } catch (error) {
+    console.error('SSH 令牌写入失败：' + String(error))
+  }
+  return token
+}
+
+function dropPersistedToken(scopeId: string): void {
+  liveTokens.delete(scopeId)
+  try {
+    writePersistedTokens(readPersistedTokens().filter((t) => t.scopeId !== scopeId))
+  } catch (error) {
+    console.error('SSH 令牌清理失败：' + String(error))
+  }
+}
+
 export function resolveSshScope(workDir: string): { scopeId: string; label: string } {
   if (typeof workDir !== 'string' || workDir.length > 32768 || !isAbsolute(workDir)) {
     throw new Error('请选择有效的绝对工作目录')
@@ -64,7 +139,6 @@ export function registerSsh(getWin: () => BrowserWindow | null) {
   const service = createSshService({ dataDir: getDataDirectory() })
   const channels: string[] = []
   const resolvedScopes = new Map<string, string>()
-  const sessionScopes = new Map<string, string>()
   let disposed = false
 
   const trustedUrl = (url: string): boolean => {
@@ -152,13 +226,13 @@ export function registerSsh(getWin: () => BrowserWindow | null) {
     createMainEnv(sessionId: string, workDir: string, label: string, bridgeUrl: string) {
       const scope = resolveSshScope(workDir)
       resolvedScopes.set(scope.scopeId, scope.label)
-      const { token } = service.createSession({ sessionId, scopeId: scope.scopeId, scopeLabel: scope.label, label })
-      sessionScopes.set(sessionId, scope.scopeId)
+      const token = scopeToken(scope, label)
+      // 令牌按工作目录持久：同目录多个会话共用一个身份，重启应用/会话后仍然有效
+      service.registerToken({ sessionId: 'scope:' + scope.scopeId, scopeId: scope.scopeId, scopeLabel: scope.label, label }, token)
       return { MYCLIS_SSH_TOKEN: token, MYCLIS_SSH_SESSION: sessionId, MYCLIS_BRIDGE_URL: bridgeUrl }
     },
-    revokeMain(sessionId: string): void {
-      service.revokeSession(sessionId)
-      sessionScopes.delete(sessionId)
+    revokeMain(_sessionId: string): void {
+      // AI 令牌按工作目录持久 7 天：主会话退出不撤销，否则重开会话又拿不到可用凭据
     },
     async revokeRemovedProjects(previous: string[], next: string[]): Promise<void> {
       const pathKey = (path: string): string => {
@@ -170,10 +244,9 @@ export function registerSsh(getWin: () => BrowserWindow | null) {
       const removed = new Set(previous.map(pathKey).filter(path => !kept.has(path)))
       if (!removed.size) return
       const scopeIds = new Set([...removed].map(path => createHash('sha256').update(path).digest('hex')))
-      for (const [sessionId, scopeId] of sessionScopes) {
-        if (!scopeIds.has(scopeId)) continue
-        service.revokeSession(sessionId)
-        sessionScopes.delete(sessionId)
+      for (const scopeId of scopeIds) {
+        service.revokeSession('scope:' + scopeId)
+        dropPersistedToken(scopeId)
       }
       const snapshot = await service.getSnapshot()
       let failure: unknown
@@ -197,7 +270,6 @@ export function registerSsh(getWin: () => BrowserWindow | null) {
       service.dispose()
       channels.forEach((channel) => ipcMain.removeHandler(channel))
       resolvedScopes.clear()
-      sessionScopes.clear()
     }
   }
 }

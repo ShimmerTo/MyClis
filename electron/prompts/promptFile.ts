@@ -32,8 +32,9 @@ export function writePromptFile(workDir: string, text: string, workspaceSessionI
 }
 
 /**
- * 清掉上次崩溃/强杀留下的临时文件。应用退出不一定会走到终端清理，
- * 光靠 remove() 挡不住进程被杀，所以每次写新文件时按时间兜一次底。
+ * 清掉同会话目录里过期的投递正文。终端退出已不再删除文件（历史正文与结果文档里的
+ * 路径仍会被点击），只能靠每次写新文件时按时间兜一次底。注意该兜底只在同一会话
+ * 目录再次投递时触发，长期不派发的会话会一直保留旧文件。
  */
 function sweepStale(dir: string): void {
   const now = Date.now()
@@ -49,7 +50,7 @@ function sweepStale(dir: string): void {
   }
 }
 
-/** 删除临时文件。投递确认后或终端结束时调用，不能把文件留在用户仓库里 */
+/** 删除临时文件。只在终端创建失败（没起来）时调用；正常退出与投递确认后都不删 */
 export function removePromptFile(file?: string): void {
   if (!file) return
   try {

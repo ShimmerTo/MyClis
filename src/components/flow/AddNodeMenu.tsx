@@ -11,17 +11,22 @@ const OPTIONS: { kind: FlowNodeKind; label: string; hint: string }[] = [
 interface AddNodeMenuProps {
   /** 画布内的绝对定位坐标；不传则由外层容器（工具栏按钮）用 CSS 定位 */
   pos?: { x: number; y: number }
+  /** 触发按钮的选择器：点它不算「菜单外」，否则 mousedown 先关、click 再开，按钮永远关不掉 */
+  ignoreSelector?: string
   onPick: (kind: FlowNodeKind) => void
   onClose: () => void
 }
 
 /** 添加节点类型弹层：工具栏加号与节点输出端口共用同一份选项 */
-export function AddNodeMenu({ pos, onPick, onClose }: AddNodeMenuProps): JSX.Element {
+export function AddNodeMenu({ pos, ignoreSelector, onPick, onClose }: AddNodeMenuProps): JSX.Element {
   const menuRef = useRef<HTMLDivElement>(null)
 
   useEffect(() => {
     const onDown = (e: MouseEvent): void => {
-      if (!menuRef.current?.contains(e.target as Node)) onClose()
+      const target = e.target as Element | null
+      if (menuRef.current?.contains(target as Node)) return
+      if (ignoreSelector && target?.closest?.(ignoreSelector)) return
+      onClose()
     }
     const onKey = (e: KeyboardEvent): void => {
       if (e.key === 'Escape') onClose()

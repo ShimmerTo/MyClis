@@ -8,8 +8,11 @@ interface Menu {
   selected: number
 }
 
+/** 重建实例时回放的尾部数据上限：审批菜单只关心当前屏，64KB 足够覆盖一屏重绘 */
+const TAIL_LIMIT = 65536
+
 export function detectApproval(cli: CliId, screen: string): Menu | undefined {
-  if (!['codebuddy', 'qoder', 'codex', 'agy'].includes(cli)) return undefined
+  if (!['codebuddy', 'qoder', 'qodercn', 'codex', 'agy'].includes(cli)) return undefined
   const lines = screen.split('\n').map((line) => line.trim().replace(/^[│┃]\s?|\s?[│┃]$/g, '').trim())
   let question = -1
   lines.forEach((line, i) => {
@@ -61,6 +64,13 @@ export function detectApproval(cli: CliId, screen: string): Menu | undefined {
 
 export class ApprovalScreen {
   private terminal: Terminal
+  private cols = 120
+  private rows = 30
+  /** 渲染层送来的目标尺寸：等写队列空闲时才应用，见 applyPendingResize */
+  private wantCols = 120
+  private wantRows = 30
+  /** 最近收到的原始数据：重建实例后回放，保证 CLI 不重绘也能恢复到当前屏 */
+  private tail = ''
   private pending = 0
   private revision = 0
   private disposed = false
@@ -70,22 +80,33 @@ export class ApprovalScreen {
   private consumed?: string
 
   constructor(private cli: CliId, private changed: () => void) {
-    this.terminal = new Terminal({ cols: 120, rows: 30, scrollback: 0, allowProposedApi: true })
+    this.terminal = this.createTerminal(this.cols, this.rows)
+  }
+
+  private createTerminal(cols: number, rows: number): Terminal {
+    return new Terminal({ cols, rows, scrollback: 0, allowProposedApi: true })
   }
 
   write(data: string): void {
+    if (this.disposed) return
+    this.tail = (this.tail + data).slice(-TAIL_LIMIT)
+    const terminal = this.terminal
     this.pending++
     const revision = this.revision
     if (this.timer) clearTimeout(this.timer)
-    this.terminal.write(data, () => {
-      if (this.disposed) return
+    terminal.write(data, () => {
+      if (this.disposed || terminal !== this.terminal) return
       this.pending--
-      if (this.pending || revision !== this.revision) return
+      if (this.pending) return
+      // 尺寸变更在写队列清空后才落地，避免在解析中途替换实例；
+      // 放在 revision 检查之前，invalidate 之后也要把待应用的 resize 落地
+      if (this.applyPendingResize()) return
+      if (revision !== this.revision) return
       this.timer = setTimeout(() => {
         this.timer = undefined
         if (this.pending || this.disposed) return
         const buffer = this.terminal.buffer.active
-        const lines = Array.from({ length: this.terminal.rows }, (_, i) =>
+        const lines = Array.from({ length: this.rows }, (_, i) =>
           buffer.getLine(buffer.baseY + i)?.translateToString(true) ?? '')
         const menu = detectApproval(this.cli, lines.join('\n'))
         const key = menu ? JSON.stringify([menu.prompt, menu.options]) : undefined
@@ -98,6 +119,37 @@ export class ApprovalScreen {
         this.changed()
       }, 500)
     })
+  }
+
+  /**
+   * xterm 5.5 的 resize 存在视口行缺失缺陷：resize 之后解析换行会因取不到行而崩
+   * （Cannot set properties of undefined (setting 'isWrapped')）。这里不原地 resize，
+   * 而是等写队列空闲时换一个目标尺寸的新实例，并回放尾部数据恢复当前屏。
+   * 返回是否发生了重建：重建后本轮回调不再检测，交给回放数据的回调。
+   */
+  private applyPendingResize(): boolean {
+    if (this.wantCols === this.cols && this.wantRows === this.rows) return false
+    // 队列里还有未解析数据时不能换实例，等下一个回调再试
+    if (this.pending > 0) return false
+    const replay = this.trimmedTail()
+    const old = this.terminal
+    this.terminal = this.createTerminal(this.wantCols, this.wantRows)
+    this.cols = this.wantCols
+    this.rows = this.wantRows
+    this.pending = 0
+    this.revision++
+    this.menu = undefined
+    this.approval = undefined
+    this.consumed = undefined
+    old.dispose()
+    if (replay) this.write(replay)
+    return Boolean(replay)
+  }
+
+  /** 回放用的尾部数据：过半截转义序列就从下一个换行开始 */
+  private trimmedTail(): string {
+    const nl = this.tail.indexOf('\n')
+    return nl >= 0 ? this.tail.slice(nl + 1) : this.tail
   }
 
   current(): ChildApproval | undefined {
@@ -130,8 +182,12 @@ export class ApprovalScreen {
   }
 
   resize(cols: number, rows: number): void {
+    if (!Number.isFinite(cols) || !Number.isFinite(rows) || cols < 2 || rows < 2) return
     this.invalidate()
-    this.terminal.resize(cols, rows)
+    this.wantCols = cols
+    this.wantRows = rows
+    // 写队列空闲时立即应用；还在解析就等 write 回调触发
+    if (this.pending === 0) this.applyPendingResize()
   }
 
   dispose(): void {

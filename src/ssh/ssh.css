@@ -40,18 +40,7 @@
 .ssh-projects { border-top: 1px solid var(--border); margin-top: 8px; padding: 6px 0 8px; display: flex; flex-direction: column; gap: 4px; }
 .ssh-projects > p { margin: 2px 0; }
 .ssh-project-line { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; min-width: 0; }
-/* 关联项目改成 Database 式勾选列表：轻量一行一个，不用告警框样式 */
-.ssh-project-checks { display: flex; flex-wrap: wrap; gap: 6px 14px; padding-top: 2px; }
-.ssh-project-checks .ssh-check { padding: 2px 0; border: 0; margin: 0; align-items: center; min-width: 0; flex-wrap: wrap; }
-.ssh-project-checks .ssh-check input { margin-top: 0; }
-.ssh-project-checks .ssh-check span { overflow-wrap: anywhere; }
-.ssh-project-checks .ssh-tag { font-size: 11px; }
-.ssh-project-line .ssh-check { padding: 2px 0; border: 0; margin: 0; align-items: center; min-width: 0; }
-.ssh-project-line .ssh-check input { margin-top: 0; }
-/* 项目行里的按钮要和同行的标签一样矮，不能占满全局按钮的 30px */
-.ssh-project-line button { height: 22px; padding: 0 9px; font-size: 12px; }
-.ssh-project-line .ssh-check span { overflow-wrap: anywhere; }
-.ssh-project-line .ssh-tag { font-size: 11px; }
+.ssh-project-summary { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 /* 右上角短时提示：连接测试结果等，停留到点自动消失，也可手动关掉。
    top 要让开右上角原生窗口按钮（最小化/最大化/关闭画在网页内容之上，压不住），否则会叠在按钮下面。 */
 .ssh-toasts { position: fixed; top: 46px; right: 16px; z-index: 2147483000; display: flex; flex-direction: column; gap: 8px; max-width: 360px; }
@@ -101,3 +90,109 @@
 @media (max-width: 1050px) {
   .ssh-page { padding: 14px; }
 }
+
+/* ===== T2 · SSH 页按 Octop 原型改造：三列服务器卡 + 项目授权表 =====
+   只增补 ssh- 前缀的局部类，复用 theme.css 的 .unit-card / .kv / .tag / .chip / .empty；
+   颜色一律引用语义变量（含 color-mix 派生），深浅皮肤与 8 套品牌色随变量联动。 */
+
+/* 连接网格：1440 三列 / 1180 两列 / 900 单列；状态栏弹窗里先退化成两列 */
+.ssh-connections { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 14px; align-items: stretch; }
+.ssh-manager-modal .ssh-connections { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+
+/* 卡片本体：原型是 head/body/foot 分区各自带 padding 铺满，故清掉 .unit-card 自带 padding 与 gap */
+.ssh-connection-card.ssh-connection-card { padding: 0; gap: 0; overflow: hidden; border-radius: var(--radius-card); box-shadow: var(--shadow-card); }
+
+/* 卡头：图标盒 + 名称/副标题 + spacer + 状态标签 */
+.ssh-card-head { display: flex; align-items: center; gap: 10px; min-width: 0; padding: 13px 16px; border-bottom: 1px solid var(--border-soft); }
+.ssh-card-head > .spacer { display: none; }
+.ssh-icon-box { flex: 0 0 28px; width: 28px; height: 28px; border-radius: 8px; display: inline-flex; align-items: center; justify-content: center; background: var(--accent-soft); color: var(--accent-ink); }
+.ssh-icon-box svg { width: 16px; height: 16px; }
+.ssh-card-title { flex: 1 1 auto; min-width: 0; display: flex; flex-direction: column; gap: 2px; }
+.ssh-card-title b { font-size: 13px; font-weight: 600; color: var(--fg); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.ssh-card-sub { font-size: 11.5px; color: var(--fg-3); font-family: Consolas, 'Cascadia Mono', ui-monospace, monospace; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+
+/* 状态标签：沿用 .tag 基础形状，覆盖成原型 6px 圆角 + 语义色。
+   加 .ssh-ui 前缀提权（0,2,0 > .tag 的 0,1,0），确保语义色不被 theme.css 的 .tag 反向覆盖，不依赖 CSS 加载顺序。 */
+.ssh-ui .ssh-state-tag { display: inline-flex; flex: 0 0 auto; align-items: center; gap: 5px; height: 22px; padding: 0 9px; border: 1px solid transparent; border-radius: 6px; font-size: 11px; font-weight: 500; line-height: 1; white-space: nowrap; }
+.ssh-ui .ssh-state-ok { color: var(--ok); background: var(--ok-soft); border-color: transparent; }
+.ssh-ui .ssh-state-warn { color: var(--warn); background: color-mix(in srgb, var(--warn) 14%, transparent); border-color: transparent; }
+.ssh-ui .ssh-state-err { color: var(--err); background: var(--err-soft); border-color: transparent; }
+.ssh-ui .ssh-state-idle { color: var(--fg-3); background: var(--bg-hover); border-color: var(--border-soft); }
+/* 原型 .tag.info 是蓝色；本项目无 --info token，改用随品牌色联动的 --accent 浅底 */
+.ssh-ui .ssh-host-tag { max-width: 180px; overflow: hidden; text-overflow: ellipsis; color: var(--accent-ink); background: color-mix(in srgb, var(--accent) 12%, var(--bg-panel)); border-color: transparent; }
+
+/* 卡体：kv 三行 + 运行态/challenge/终端等附加块 */
+.ssh-card-body { flex: 1 1 auto; min-width: 0; display: flex; flex-direction: column; gap: 8px; padding: 12px 16px; }
+.ssh-kv { font-size: 12px; }
+.ssh-kv th { width: 92px; font-size: 11.5px; font-weight: 500; color: var(--fg-3); padding: 6px 10px 6px 0; }
+.ssh-kv td { color: var(--fg-2); padding: 6px 0; overflow-wrap: anywhere; }
+.ssh-kv tr + tr th, .ssh-kv tr + tr td { border-top-color: var(--border-soft); }
+.ssh-mono { font-family: Consolas, 'Cascadia Mono', ui-monospace, monospace; }
+.ssh-link-cell { display: flex; align-items: center; flex-wrap: wrap; gap: 4px; width: 100%; min-width: 0; height: auto; padding: 0; border: 0; background: transparent; color: inherit; font-size: 12px; text-align: left; }
+.ssh-link-cell:hover:not(:disabled) { background: transparent; border: 0; }
+.ssh-link-cell:focus-visible { border: 0; border-radius: 4px; }
+.ssh-ui .ssh-chip { max-width: 100%; border-radius: 6px; border-color: transparent; padding: 2px 8px; font-size: 11px; color: var(--accent-ink); background: color-mix(in srgb, var(--accent) 8%, var(--bg-panel)); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.ssh-ui .ssh-pending-line { display: flex; flex-wrap: wrap; gap: 6px; margin: 0; }
+
+/* 卡脚：主操作 + 次级 + 右侧图标操作组（图标按钮均可键盘聚焦、带完整 aria-label） */
+.ssh-card-foot { display: flex; align-items: center; flex-wrap: wrap; gap: 6px; margin-top: auto; padding: 10px 12px; border-top: 1px solid var(--border-soft); }
+.ssh-card-foot > .spacer { flex: 1 1 auto; min-width: 0; }
+.ssh-foot-btn { display: inline-flex; align-items: center; justify-content: center; gap: 5px; height: 26px; padding: 0 10px; border: 1px solid var(--border); border-radius: 6px; background: var(--bg-input); color: var(--fg-2); font-size: 11.5px; font-weight: 500; white-space: nowrap; }
+.ssh-foot-btn:hover:not(:disabled) { background: var(--bg-hover); border-color: var(--border); color: var(--fg); }
+.ssh-foot-btn-soft { background: color-mix(in srgb, var(--accent) 10%, var(--bg-panel)); border-color: transparent; color: var(--accent-ink); }
+.ssh-foot-btn-soft:hover:not(:disabled) { background: color-mix(in srgb, var(--accent) 18%, var(--bg-panel)); border-color: transparent; color: var(--accent-ink); }
+.ssh-icon-btn { flex: 0 0 26px; display: inline-flex; align-items: center; justify-content: center; width: 26px; height: 26px; padding: 0; border: 1px solid transparent; border-radius: 6px; background: transparent; color: var(--fg-3); }
+.ssh-icon-btn svg { width: 14px; height: 14px; }
+.ssh-icon-btn:hover:not(:disabled) { background: var(--bg-hover); border-color: transparent; color: var(--fg); }
+.ssh-icon-btn:disabled { opacity: .4; }
+.ssh-icon-danger:hover:not(:disabled) { color: var(--err); background: var(--err-soft); }
+
+/* 项目授权表卡片 */
+.ssh-grants-card.ssh-grants-card { margin-top: 14px; padding: 0; gap: 0; overflow: hidden; }
+.ssh-grants-head { border-bottom: 1px solid var(--border-soft); }
+.ssh-ui .ssh-grants-head h3 { margin: 0; font-size: 13px; font-weight: 600; color: var(--fg); }
+.ssh-grants-head .ssh-card-sub { font-family: inherit; white-space: normal; overflow: visible; text-overflow: clip; }
+.ssh-grants-body { padding: 0; overflow-x: auto; }
+.ssh-grant-table { width: 100%; border-collapse: collapse; font-size: 12.5px; }
+.ssh-grant-table th { text-align: left; padding: 9px 12px; border-bottom: 1px solid var(--border); color: var(--fg-3); font-size: 10.5px; font-weight: 600; letter-spacing: .04em; white-space: nowrap; }
+.ssh-grant-table th:first-child { width: 220px; }
+.ssh-grant-table th:nth-child(3) { width: 150px; }
+.ssh-grant-table th:last-child { width: 44px; }
+.ssh-grant-table td { padding: 10px 12px; border-bottom: 1px solid var(--border-soft); color: var(--fg-2); vertical-align: middle; }
+.ssh-grant-table tbody tr:last-child td { border-bottom: none; }
+.ssh-grant-table tbody tr:hover { background: var(--bg-hover); }
+.ssh-grant-project { max-width: 220px; font-weight: 600; color: var(--fg); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.ssh-host-tags { display: inline-flex; flex-wrap: wrap; gap: 5px; min-width: 0; }
+.ssh-grant-policy { display: inline-flex; align-items: center; height: auto; padding: 0; border: 0; background: transparent; }
+.ssh-grant-policy:hover:not(:disabled) { background: transparent; border: 0; }
+.ssh-grant-policy:disabled { opacity: 1; cursor: default; }
+.ssh-grant-actions { text-align: right; }
+.ssh-grants-empty { margin: 14px; }
+.ssh-connections-empty { margin: 0 0 14px; }
+
+@media (max-width: 1180px) {
+  .ssh-connections { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+}
+@media (max-width: 900px) {
+  .ssh-connections, .ssh-manager-modal .ssh-connections { grid-template-columns: minmax(0, 1fr); }
+  .ssh-grant-table th:first-child, .ssh-grant-table th:nth-child(3) { width: auto; }
+}
+
+/* AppShell 导航页放开页面级 80% 限宽：弹窗形态 .ssh-manager-modal 已放开，这里补齐整页形态 */
+.shell-pane > .ssh-page { max-width: none; margin: 0; }
+
+/* ===== 本次运行的历史审批记录（仅内存，重启清空）=====
+   沿用连接卡片同一套 unit-card / card-head / card-body 结构，不新增依赖。 */
+.ssh-history-card.ssh-history-card { margin-top: 14px; padding: 0; gap: 0; overflow: hidden; border-radius: var(--radius-card); box-shadow: var(--shadow-card); }
+.ssh-history-list { list-style: none; margin: 0; padding: 0; display: flex; flex-direction: column; }
+.ssh-history-item { display: flex; align-items: center; gap: 10px; min-width: 0; padding: 8px 0; }
+.ssh-history-item + .ssh-history-item { border-top: 1px solid var(--border-soft); }
+.ssh-history-main { flex: 1 1 auto; min-width: 0; display: flex; flex-direction: column; gap: 2px; }
+.ssh-history-cmd { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; color: var(--fg-2); font: 12px/1.5 Consolas, 'Cascadia Mono', ui-monospace, monospace; }
+.ssh-history-meta { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; color: var(--fg-3); font-size: 11.5px; }
+.ssh-history-time { flex: 0 0 auto; color: var(--fg-3); font-size: 11px; white-space: nowrap; }
+.ssh-history-item .ssh-state-tag { flex: 0 0 auto; }
+
+/* 右侧栏 SSH 入口：右下角叠加 SSH + Database 合并待审批红点 */
+.ssh-trigger-wrap { position: relative; display: inline-flex; align-items: center; justify-content: center; }
+.ssh-trigger-wrap .ssh-trigger-alert { position: absolute; right: -4px; bottom: -4px; }

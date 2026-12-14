@@ -283,7 +283,7 @@ export function openRailDefaultDir(key: string): boolean {
 
 let openTask: (s: SessionSummary) => void = () => {}
 let detailTask: (card: HistoryCard) => void = () => {}
-/** 目录行「+」点的目录：弹启动弹窗并默认选中它。也由 App 注册，弹窗本体铺在应用层 */
+/** 目录行「+」点的目录：进新版启动工作台并默认选中它。由 App 注册，跳转与选中也在 App 完成 */
 let launchTask: (dir: string) => void = () => {}
 
 /** 任务区的两个出口由 App 注册：进终端由 App 决定开哪个会话，详情也由 App 决定铺在哪 */
@@ -295,12 +295,12 @@ export function setRailTaskActions(actions: {
   detailTask = actions.onDetail
 }
 
-/** 注册目录行「+」的出口：App 打开启动弹窗（弹窗内容就是启动页，默认选中该目录） */
+/** 注册目录行「+」的出口：App 切到新版启动工作台并把该目录设为默认选中 */
 export function setRailLaunchOpener(fn: (dir: string) => void): void {
   launchTask = fn
 }
 
-/** 目录行的 + ：在该目录起新会话 */
+/** 目录行的 + ：在该目录起新会话（进入新版启动工作台） */
 export function openRailLaunch(dir: string): void {
   launchTask(dir)
 }

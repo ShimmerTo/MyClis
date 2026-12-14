@@ -33,6 +33,8 @@ export interface ChildSpec {
   ownDocs: string[]
   task?: string
   resumeSessionId?: string
+  /** 本次任务的上下文长度覆盖（tokens）；留空 = 跟随档案 */
+  contextWindow?: number
 }
 
 /** 一个子任务在一次 run 里的全部事实；终端退出后仍然保留，重试靠它 */

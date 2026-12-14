@@ -82,10 +82,11 @@ export interface OutputSession {
  * autoOpen = 设置里的开关：CLI 一发布产出就展开抽屉并定位到它；关掉只更新计数。
  * 打开 / 最大化 / 选中 / 备注框都按会话分桶 —— 它们是「这个任务看到哪了」，不属于全局。
  */
-export function useOutputSession(sessionId: string | null, autoOpen = true): OutputSession {
+export function useOutputSession(sessionId: string | null, autoOpen = true, initialMaximized = false): OutputSession {
   const [bundles, setBundles] = useState<OutputBundle[]>([])
   const [open, setOpen] = useState(false)
-  const [maximized, setMaximized] = useState(false)
+  // 应用级全局默认：无会话记录的新浮窗按上次是否最大化开局；运行内切会话仍按 Map 恢复
+  const [maximized, setMaximized] = useState(initialMaximized)
   const [selected, setSelected] = useState('')
   const [remark, setRemark] = useState<OutputRemarkState | null>(null)
   const [content, setContent] = useState<PreviewContent | null>(null)
@@ -107,7 +108,8 @@ export function useOutputSession(sessionId: string | null, autoOpen = true): Out
     setBundles([])
     const saved = sessionId ? outputUiBySession.get(sessionId) : undefined
     setOpen(saved?.open ?? false)
-    setMaximized(saved?.maximized ?? false)
+    // Map（本次运行内）优先，无记录时消费一次全局默认
+    setMaximized(saved?.maximized ?? initialMaximized)
     setSelected(saved?.selected ?? '')
     setRemark(saved?.remark ?? null)
     if (!sessionId) return
@@ -360,7 +362,6 @@ function OutputRow({
     workDir: bundle.workDir,
     target: {
       label: artifact.label,
-      kind: artifact.media === 'url' ? 'url' : 'file',
       content: artifact.path
     }
   })
@@ -744,8 +745,15 @@ export function OutputDrawer({
   )
 }
 
-/** 整屏抽屉：盖住工作区、高度撑满（与变更浮窗同一布局），左侧列表还在，可连续换文档看；标题栏右侧 备注 + 还原 + 收起 */
-export function OutputMaxDrawer({ session }: { session: OutputSession }): JSX.Element | null {
+/** 整屏抽屉：盖住工作区、高度撑满（与变更浮窗同一布局），左侧列表还在，可连续换文档看；标题栏右侧 备注 + 还原 + 关闭 */
+export function OutputMaxDrawer({
+  session,
+  onClose
+}: {
+  session: OutputSession
+  /** 「—」整体收起；工作台里传入它，顺带清理停靠面板状态 */
+  onClose?: () => void
+}): JSX.Element | null {
   const previewMenu = useNoteMenu({
     workDir: session.active?.bundle.workDir,
     selectionCopyLabel: '复制选中'
@@ -769,12 +777,19 @@ export function OutputMaxDrawer({ session }: { session: OutputSession }): JSX.El
         <button
           className="output-min"
           onClick={() => {
+            if (onClose) {
+              onClose()
+              return
+            }
             session.setMaximized(false)
             session.setOpen(false)
           }}
-          title="收起输出栏"
+          title="关闭输出浮窗"
         >
-          —
+          <svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2.2" strokeLinecap="round" strokeLinejoin="round">
+            <line x1="18" y1="6" x2="6" y2="18" />
+            <line x1="6" y1="6" x2="18" y2="18" />
+          </svg>
         </button>
       </header>
       <div className="output-body">
@@ -796,7 +811,7 @@ function PreviewContentArea({ session }: { session: OutputSession }): JSX.Elemen
   const active = session.active
   const [zoom, setZoom] = useState<{ src: string; alt: string } | null>(null)
   if (!content || !active) return <div className="hint" style={{ padding: 24 }}>读取中…</div>
-  const lightbox = zoom ? <ImageZoom src={zoom.src} alt={zoom.alt} onClose={() => setZoom(null)} /> : null
+  const lightbox = zoom ? <ImageZoom key={zoom.src} src={zoom.src} alt={zoom.alt} onClose={() => setZoom(null)} /> : null
 
   if (content.media === 'url') {
     const url = content.text ?? active.artifact.path
@@ -860,8 +875,13 @@ function PreviewContentArea({ session }: { session: OutputSession }): JSX.Elemen
   )
 }
 
-/** 点开的图片：覆盖整窗，点任意处或按 Esc 关闭 */
+/** 点开的图片：覆盖整窗，滚轮缩放、拖动平移、双击复位，点空白处或按 Esc 关闭 */
 function ImageZoom({ src, alt, onClose }: { src: string; alt: string; onClose: () => void }): JSX.Element {
+  /** scale 为倍数，x/y 是拖动平移量 */
+  const [zoom, setZoom] = useState({ scale: 1, x: 0, y: 0 })
+  const boxRef = useRef<HTMLDivElement | null>(null)
+  const dragRef = useRef<{ x: number; y: number } | null>(null)
+
   useEffect(() => {
     const onKey = (e: KeyboardEvent): void => {
       if (e.key === 'Escape') onClose()
@@ -869,9 +889,64 @@ function ImageZoom({ src, alt, onClose }: { src: string; alt: string; onClose: (
     window.addEventListener('keydown', onKey)
     return () => window.removeEventListener('keydown', onKey)
   }, [onClose])
+
+  // 滚轮缩放必须用原生监听：React 的 wheel 是 passive，preventDefault 不生效会连带滚动外层
+  useEffect(() => {
+    const el = boxRef.current
+    if (!el) return
+    const onWheel = (e: WheelEvent): void => {
+      e.preventDefault()
+      const factor = e.deltaY < 0 ? 1.12 : 1 / 1.12
+      setZoom((prev) => {
+        const next = Math.min(8, Math.max(0.2, prev.scale * factor))
+        // 回到 1 倍以内就顺手归位，避免缩小时图片漂出视野
+        return next <= 1 ? { scale: next, x: 0, y: 0 } : { ...prev, scale: next }
+      })
+    }
+    el.addEventListener('wheel', onWheel, { passive: false })
+    return () => el.removeEventListener('wheel', onWheel)
+  }, [])
+
   return (
-    <div className="image-zoom" title="点击任意处关闭" onClick={onClose}>
-      <img src={src} alt={alt} />
+    <div className="image-zoom" ref={boxRef} title="点击空白处关闭" onClick={onClose}>
+      <div
+        className="image-zoom-content"
+        onClick={(e) => e.stopPropagation()}
+        onPointerDown={(e) => {
+          if (e.button !== 0 || zoom.scale <= 1) return
+          e.currentTarget.setPointerCapture(e.pointerId)
+          dragRef.current = { x: e.clientX, y: e.clientY }
+        }}
+        onPointerMove={(e) => {
+          const start = dragRef.current
+          if (!start) return
+          const dx = e.clientX - start.x
+          const dy = e.clientY - start.y
+          dragRef.current = { x: e.clientX, y: e.clientY }
+          setZoom((prev) => ({ ...prev, x: prev.x + dx, y: prev.y + dy }))
+        }}
+        onPointerUp={() => {
+          dragRef.current = null
+        }}
+        onPointerCancel={() => {
+          dragRef.current = null
+        }}
+        onDoubleClick={() => setZoom({ scale: 1, x: 0, y: 0 })}
+      >
+        <img
+          src={src}
+          alt={alt}
+          className="image-zoom-img"
+          style={{
+            transform: `translate(${zoom.x}px, ${zoom.y}px) scale(${zoom.scale})`,
+            cursor: zoom.scale > 1 ? 'grab' : 'zoom-out'
+          }}
+          draggable={false}
+        />
+        <div className="image-zoom-hint">
+          {Math.round(zoom.scale * 100)}% · 滚轮缩放 · 拖动平移 · 双击复位
+        </div>
+      </div>
     </div>
   )
 }

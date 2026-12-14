@@ -1,5 +1,13 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
-import type { FlowNodeStatus, HistoryChild, SessionSummary, TerminalPhase, TriggerKind } from '@shared/types'
+import type {
+  FlowNodeStatus,
+  HistoryChild,
+  HistoryRecord,
+  SessionSummary,
+  TerminalPhase,
+  TerminalProgram,
+  TriggerKind
+} from '@shared/types'
 import { PHASE_LABEL, isQuestionTool } from '../../display'
 import { toastFail } from '../ToastHost'
 import ToolIcon from '../ToolIcon'
@@ -18,10 +26,51 @@ interface TeamRunnerProps {
   children: SessionSummary[]
   /** 历史记录里已经结束的子终端：恢复旧会话时补画 */
   historyChildren?: HistoryChild[]
+  /** 已结束的团队会话：历史详情回放用，只提供展示字段，不含运行态与终端 */
+  historyMain?: TeamHistoryLeader
   /** 团队名称（配置里按 teamId 查到） */
   teamName?: string
   /** 切回终端网格视图 */
   onSwitchToTerminal?: () => void
+  /** 历史回放时切回对话正文；实时会话不传，头部不出现该按钮 */
+  onShowTranscript?: () => void
+}
+
+/** 历史团队会话的团长信息：取自 history.json，只用于展示，没有实时终端 */
+export type TeamHistoryLeader = Pick<
+  HistoryRecord,
+  | 'sessionId'
+  | 'workDir'
+  | 'workspaceSessionId'
+  | 'profileLabel'
+  | 'cli'
+  | 'model'
+  | 'startedAt'
+  | 'endedAt'
+  | 'initialQuery'
+  | 'flowTask'
+>
+
+/**
+ * 团长视图：实时会话与历史回放统一成同一套字段，节点与属性栏只读它。
+ * 区别只有两处：历史没有运行态（phase 固定终态）与实时终端（term 为空）。
+ */
+interface LeaderView {
+  id: string
+  workDir?: string
+  workspaceSessionId?: string
+  cli?: TerminalProgram
+  profileLabel?: string
+  model?: string
+  startedAt?: number
+  initialQuery?: string
+  flowTask?: string
+  phase: TerminalPhase
+  message?: string
+  /** 最后一次已知活动时间：非运行态的耗时停在这里，不再按 now 继续涨 */
+  lastActivityAt?: number
+  /** 只有实时会话才有终端引用；历史回放恒为空，避免抽屉指向已销毁的 pty */
+  term?: SessionSummary
 }
 
 const STATUS_LABELS: Record<FlowNodeStatus, string> = {
@@ -59,8 +108,9 @@ const CHILD_TASK_LABEL: Record<TriggerKind, string> = {
   team: '团队任务'
 }
 
-/** 团长与子节点两列排布：横向间距与编排画布保持一致 */
-const LEADER_X = 64
+/** 开始、团长与子节点三列排布：横向间距与编排画布保持一致 */
+const START_X = 64
+const LEADER_X = START_X + FLOW_NODE_WIDTH + 152
 const CHILD_X = LEADER_X + FLOW_NODE_WIDTH + 152
 const START_Y = 72
 const NODE_GAP_Y = 24
@@ -68,9 +118,14 @@ const LIVE_POLL_MS = 900
 /** 合成开始节点的固定 id：不参与团队子节点合并与序号 */
 const START_NODE_ID = 'team-start'
 
-/** 格式化耗时 */
-function formatDuration(startedAt?: number, endedAt?: number): string {
+/**
+ * 格式化耗时。running 决定「没有结束时间」时如何处理：
+ * 实时节点按当前时刻持续计时；历史节点没有可靠结束时间就干脆不显示，
+ * 否则会把「几百分钟」这种已结束会话的假耗时画出来。
+ */
+function formatDuration(startedAt?: number, endedAt?: number, running = true): string {
   if (!startedAt) return ''
+  if (!endedAt && !running) return ''
   const end = endedAt || Date.now()
   const sec = Math.max(1, Math.round((end - startedAt) / 1000))
   if (sec < 60) return `${sec}s`
@@ -158,6 +213,7 @@ function TeamNodeCard({
       ? '等待选择'
       : '等待授权'
     : hook?.tool ?? (term ? PHASE_LABEL[term.runtime.phase] ?? term.runtime.phase : '')
+  const approvalTitle = approval ? [approval.tool, approval.detail].filter(Boolean).join(' · ') : undefined
 
   return (
     <div
@@ -178,6 +234,11 @@ function TeamNodeCard({
         <span className="flow-node-title" title={node.label}>
           {node.label}
         </span>
+        {approval && (
+          <span className="flow-run-node-approval" title={approvalTitle}>
+            {approval.kind === 'question' ? '! 待选择' : '! 待审批'}
+          </span>
+        )}
         {!node.isStart && node.seq > 0 && <span className="flow-run-node-seq">#{node.seq}</span>}
       </div>
 
@@ -226,27 +287,12 @@ function TeamNodeCard({
         </div>
       )}
 
-      {term && (
-        <div className="flow-run-node-chips">
-          <button
-            type="button"
-            className="flow-run-node-chip is-term"
-            title={`打开「${node.label}」的终端`}
-            onClick={(e) => {
-              e.stopPropagation()
-              onOpenTerminal(node)
-            }}
-          >
-            <span className="flow-run-node-chip-icon" aria-hidden="true">⌨</span>
-            <span className="flow-run-node-chip-text">{node.leader ? '主终端' : '打开终端'}</span>
-          </button>
-        </div>
-      )}
-
       <div className="flow-run-node-foot">
         <span className={`flow-runner-node-badge status-${node.status}`}>{node.statusLabel}</span>
-        {formatDuration(node.startedAt, node.endedAt) && (
-          <span className="flow-runner-node-time">{formatDuration(node.startedAt, node.endedAt)}</span>
+        {formatDuration(node.startedAt, node.endedAt, node.status === 'running') && (
+          <span className="flow-runner-node-time">
+            {formatDuration(node.startedAt, node.endedAt, node.status === 'running')}
+          </span>
         )}
       </div>
     </div>
@@ -258,8 +304,10 @@ export function TeamRunner({
   mainSession,
   children,
   historyChildren,
+  historyMain,
   teamName,
-  onSwitchToTerminal
+  onSwitchToTerminal,
+  onShowTranscript
 }: TeamRunnerProps): JSX.Element {
   const [selectedNodeId, setSelectedNodeId] = useState<string | null>(null)
   const [drawerTermId, setDrawerTermId] = useState<string | null>(null)
@@ -281,18 +329,70 @@ export function TeamRunner({
     setInspectorOpen(true)
   }, [])
 
+  /**
+   * 历史记录常常只写 done、没写 endedAt（recordDone 与 recordExit 不同步）。
+   * 只拿真实记录过的结束时间兜底：团长用「记录 endedAt 或最后一个子节点 endedAt」；
+   * 子节点没有 endedAt 就不显示耗时，绝不拿 startedAt 或 now 编一个数字出来。
+   */
+  const historyEnd = useMemo(() => {
+    if (!historyMain) return undefined
+    const times = [historyMain.endedAt, ...(historyChildren ?? []).map((child) => child.endedAt)].filter(
+      (n): n is number => typeof n === 'number' && n > 0
+    )
+    return times.length > 0 ? Math.max(...times) : undefined
+  }, [historyMain, historyChildren])
+
+  const leader = useMemo<LeaderView | undefined>(() => {
+    if (mainSession) {
+      return {
+        id: mainSession.id,
+        workDir: mainSession.workDir,
+        workspaceSessionId: mainSession.workspaceSessionId,
+        cli: mainSession.cli,
+        profileLabel: mainSession.profileLabel,
+        model: mainSession.model,
+        startedAt: mainSession.startedAt,
+        initialQuery: mainSession.initialQuery,
+        flowTask: mainSession.flowTask,
+        phase: mainSession.runtime.phase,
+        message: mainSession.runtime.message,
+        lastActivityAt: mainSession.lastOutputAt,
+        term: mainSession
+      }
+    }
+    if (!historyMain) return undefined
+    return {
+      id: historyMain.sessionId,
+      workDir: historyMain.workDir,
+      // 老记录可能没写 workspaceSessionId：会话目录按 sessionId 命名，兜底后 entry.md 才读得到
+      workspaceSessionId: historyMain.workspaceSessionId || historyMain.sessionId,
+      cli: historyMain.cli,
+      profileLabel: historyMain.profileLabel,
+      model: historyMain.model,
+      startedAt: historyMain.startedAt,
+      initialQuery: historyMain.initialQuery,
+      flowTask: historyMain.flowTask,
+      phase: 'ended',
+      message: '会话已结束，画布按历史记录回放',
+      lastActivityAt: historyMain.endedAt ?? historyEnd
+    }
+  }, [mainSession, historyMain, historyEnd])
+
+  // 团长的实时终端：历史回放没有，属性栏的「打开主终端」据此隐藏
+  const leaderTerm = leader?.term
+
   // 开始节点入口：新建团队读 entry.md，历史会话回退到首问摘要
   const entry = useEntryPrompt(
-    mainSession?.workDir,
-    mainSession?.workspaceSessionId,
+    leader?.workDir,
+    leader?.workspaceSessionId,
     'entry.md',
-    Boolean(mainSession?.workspaceSessionId)
+    Boolean(leader?.workspaceSessionId)
   )
   const entryText = entry.state.status === 'ok' ? entry.state.text : undefined
-  const entryFallback = mainSession?.initialQuery?.trim() ?? ''
+  const entryFallback = leader?.initialQuery?.trim() ?? ''
   const startNode = useMemo<TeamNodeData>(() => {
     const first = entryFirstLine(entryText) || entryFirstLine(entryFallback)
-    const task = mainSession?.flowTask?.trim()
+    const task = leader?.flowTask?.trim()
     const summary = first || task
     return {
       id: START_NODE_ID,
@@ -307,7 +407,7 @@ export function TeamRunner({
         : '未记录入口提示词',
       detail: entryText || entryFallback || '未记录入口提示词'
     }
-  }, [entryText, entryFallback, mainSession?.flowTask])
+  }, [entryText, entryFallback, leader?.flowTask])
 
   /**
    * 子终端按启动顺序合并排列：只收团队调起的子 CLI。
@@ -327,6 +427,18 @@ export function TeamRunner({
         !liveKeys.has(child.termId) &&
         !(!!child.nativeSessionId && liveKeys.has(`${child.cli}|${child.nativeSessionId}`))
     )
+    // 同一会话 resume 后再次派发会留下多条同原生会话记录：画布只保留最后一次，
+    // 否则会画出两个 #1/#2。结果文件仍按原生 id 归并，不在这里丢（见 historyResults）。
+    const dedupedEnded: HistoryChild[] = []
+    const seenNative = new Set<string>()
+    for (let i = ended.length - 1; i >= 0; i--) {
+      const child = ended[i]
+      const nativeKey = child.nativeSessionId ? `${child.cli}|${child.nativeSessionId}` : ''
+      if (nativeKey && seenNative.has(nativeKey)) continue
+      if (nativeKey) seenNative.add(nativeKey)
+      dedupedEnded.push(child)
+    }
+    dedupedEnded.reverse()
     const items: TeamChildItem[] = [
       ...live.map((term) => ({
         key: term.id,
@@ -334,7 +446,7 @@ export function TeamRunner({
         startedAt: term.startedAt,
         index: term.index ?? 0
       })),
-      ...ended.map((child) => ({
+      ...dedupedEnded.map((child) => ({
         key: child.termId,
         history: child,
         startedAt: child.startedAt,
@@ -347,22 +459,21 @@ export function TeamRunner({
   }, [children, historyChildren])
 
   const teamNodes = useMemo<TeamNodeData[]>(() => {
-    const leaderPhase = mainSession?.runtime.phase
-    const leaderView = nodeStatusOf(leaderPhase)
-    const leaderDetail = mainSession?.runtime.message ?? '主 CLI 负责拆解任务并调度子 CLI'
-    const leader: TeamNodeData = {
+    const leaderView = nodeStatusOf(leader?.phase)
+    const leaderDetail = leader?.message ?? '主 CLI 负责拆解任务并调度子 CLI'
+    const leaderNode: TeamNodeData = {
       id: sessionId,
       leader: true,
-      label: mainSession?.profileLabel ?? mainSession?.cli ?? '主 CLI',
+      label: leader?.profileLabel ?? leader?.cli ?? '主 CLI',
       seq: 0,
       status: leaderView.status,
       statusLabel: leaderView.label,
       body: `${teamName || 'CLI 团队'} · 已调用 ${orderedChildren.length} 个子 CLI`,
-      detail: `${leaderDetail}${mainSession?.model ? ` · ${mainSession.model}` : ''}`,
-      startedAt: mainSession?.startedAt,
+      detail: `${leaderDetail}${leader?.model ? ` · ${leader.model}` : ''}`,
+      startedAt: leader?.startedAt,
       // 不在执行时把耗时停在最后一次输出上：否则任务早结束了，卡片上的秒数还在一直涨
-      endedAt: leaderView.status === 'running' ? undefined : mainSession?.lastOutputAt,
-      term: mainSession
+      endedAt: leaderView.status === 'running' ? undefined : leader?.lastActivityAt,
+      term: leader?.term
     }
 
     const childNodes: TeamNodeData[] = orderedChildren.map((item, index) => {
@@ -407,12 +518,13 @@ export function TeamRunner({
         body: child.title || `${taskLabel} · ${child.done ? '任务已结束' : '上次运行未完成'}`,
         detail: child.initialQuery || taskLabel,
         startedAt: child.startedAt,
+        // 历史记录常常只有 done、没有 endedAt：没记录到结束时间就不显示耗时，别编数字
         endedAt: child.endedAt
       }
     })
 
-    return [leader, ...childNodes]
-  }, [sessionId, mainSession, teamName, orderedChildren])
+    return [leaderNode, ...childNodes]
+  }, [sessionId, leader, teamName, orderedChildren, historyEnd])
 
   /** 画布唯一节点来源：布局、连线、适配都按它算，避免开始节点被漏掉 */
   const canvasNodes = useMemo(() => [startNode, ...teamNodes], [startNode, teamNodes])
@@ -420,31 +532,51 @@ export function TeamRunner({
   const leaderNode = teamNodes[0]
   const leaderId = leaderNode?.id ?? sessionId
 
-  /** 布局：开始节点固定在上方，子节点依次向下排，团长在子节点区域纵向居中且不越过开始节点 */
+  /**
+   * 布局：开始节点在团长左侧并与团长同一水平中线，
+   * 子 CLI 仍在团长右侧从 START_Y 开始向下纵向排列，
+   * 团长在子节点区域纵向居中；无子节点时团长在 START_Y，开始节点与团长水平对齐。
+   */
   const layout = useMemo(() => {
     const map = new Map<string, { x: number; y: number; height: number }>()
-    const startHeight = cardHeights[START_NODE_ID] ?? FLOW_NODE_HEIGHT
-    map.set(START_NODE_ID, { x: LEADER_X, y: START_Y, height: startHeight })
-    const top = START_Y + startHeight + NODE_GAP_Y
-    let y = top
+
+    // 1. 子节点从 START_Y 开始在右侧纵向排列
+    let childY = START_Y
     for (const node of teamNodes) {
       if (node.leader) continue
       const height = cardHeights[node.id] ?? (node.term ? 210 : 110)
-      map.set(node.id, { x: CHILD_X, y, height })
-      y += height + NODE_GAP_Y
+      map.set(node.id, { x: CHILD_X, y: childY, height })
+      childY += height + NODE_GAP_Y
     }
+
+    // 2. 团长在中间列：在子节点跨度中纵向居中；无子节点时位于 START_Y
     const leaderHeight = cardHeights[leaderId] ?? (leaderNode?.term ? 210 : 120)
     const childLayouts = teamNodes.filter((node) => !node.leader).map((node) => map.get(node.id)!)
-    const childTop = childLayouts.length > 0 ? childLayouts[0].y : top
+    const childTop = childLayouts.length > 0 ? childLayouts[0].y : START_Y
     const childBottom =
       childLayouts.length > 0
         ? childLayouts[childLayouts.length - 1].y + childLayouts[childLayouts.length - 1].height
-        : top + leaderHeight
+        : START_Y + leaderHeight
+    const leaderY =
+      childLayouts.length > 0
+        ? Math.max(START_Y, (childTop + childBottom) / 2 - leaderHeight / 2)
+        : START_Y
     map.set(leaderId, {
       x: LEADER_X,
-      y: Math.max(top, (childTop + childBottom) / 2 - leaderHeight / 2),
+      y: Math.round(leaderY),
       height: leaderHeight
     })
+
+    // 3. 开始节点在最左列：与团长保持同一水平中线
+    const startHeight = cardHeights[START_NODE_ID] ?? FLOW_NODE_HEIGHT
+    const leaderCenterY = leaderY + leaderHeight / 2
+    const startY = leaderCenterY - startHeight / 2
+    map.set(START_NODE_ID, {
+      x: START_X,
+      y: Math.round(startY),
+      height: startHeight
+    })
+
     return map
   }, [teamNodes, leaderId, leaderNode?.term, cardHeights])
 
@@ -458,7 +590,7 @@ export function TeamRunner({
         return {
           id: node.id,
           kind: 'cli' as const,
-          x: item?.x ?? LEADER_X,
+          x: item?.x ?? START_X,
           y: item?.y ?? START_Y,
           width: FLOW_NODE_WIDTH,
           height: item?.height
@@ -559,42 +691,49 @@ export function TeamRunner({
   const selectedHistory = selectedItem?.history
   const selectedTerm = selectedItem?.term
 
-  /** 同一历史子节点可能留下多份结果：去重后默认展示最新一份 */
+  /** 同一历史子节点可能留下多份结果：默认展示该节点这一次派发的结果，其余按时间倒序 */
   const historyResults = useMemo(() => {
     if (!selectedHistory) return [] as string[]
     const seen = new Set<string>()
     const list: string[] = []
-    for (const child of historyChildren ?? []) {
+    const push = (file?: string): void => {
+      if (file && !seen.has(file)) {
+        seen.add(file)
+        list.push(file)
+      }
+    }
+    push(selectedHistory.resultFile)
+    // 画布节点保留的是最后一次派发，历史结果也按「新→旧」排，默认打开的那份才对得上节点
+    const all = historyChildren ?? []
+    for (let i = all.length - 1; i >= 0; i -= 1) {
+      const child = all[i]
       if (child.taskKind !== 'team') continue
       const same =
         child.termId === selectedHistory.termId ||
         (!!selectedHistory.nativeSessionId && child.nativeSessionId === selectedHistory.nativeSessionId)
-      if (!same || !child.resultFile || seen.has(child.resultFile)) continue
-      seen.add(child.resultFile)
-      list.push(child.resultFile)
-    }
-    if (selectedHistory.resultFile && !seen.has(selectedHistory.resultFile)) {
-      list.push(selectedHistory.resultFile)
+      if (!same) continue
+      push(child.resultFile)
     }
     return list
   }, [historyChildren, selectedHistory])
 
   const openOutput = useCallback(
     (file: string): void => {
-      if (!mainSession?.workDir) {
+      // 历史回放没有实时终端，但产出文件仍在会话目录里：目录按 leader 的记录解析
+      if (!leader?.workDir) {
         toastFail('缺少会话目录信息，无法打开产出文件')
         return
       }
       void window.clichilds
         .flowOpenOutput({
-          sessionId: mainSession.id,
-          workDir: mainSession.workDir,
-          workspaceSessionId: mainSession.workspaceSessionId,
+          sessionId: leader.id,
+          workDir: leader.workDir,
+          workspaceSessionId: leader.workspaceSessionId,
           path: file
         })
         .catch((err: unknown) => toastFail(`打开文件失败：${err instanceof Error ? err.message : String(err)}`))
     },
-    [mainSession]
+    [leader]
   )
 
   /** 框住全部节点时的缩放比例 */
@@ -719,10 +858,10 @@ export function TeamRunner({
             团队：{teamName || 'CLI 团队'}
           </span>
           <span className="flow-runner-sub">
-            {mainSession?.workDir || '工作目录未知'} · 已调用 {childCount} 个子 CLI
+            {leader?.workDir || '工作目录未知'} · 已调用 {childCount} 个子 CLI
             {childCount > 0 ? ` · 完成 ${doneCount}/${childCount}` : ''}
             {failedCount > 0 ? ` · 失败 ${failedCount}` : ''}
-            {mainSession ? ` · ${PHASE_LABEL[mainSession.runtime.phase] ?? mainSession.runtime.phase}` : ''}
+            {leader ? ` · ${PHASE_LABEL[leader.phase] ?? leader.phase}` : ''}
           </span>
         </div>
         <div className="flow-runner-header-actions">
@@ -737,6 +876,11 @@ export function TeamRunner({
           {onSwitchToTerminal && (
             <button type="button" className="flow-btn" onClick={onSwitchToTerminal} title="查看团长与子 CLI 的终端">
               查看终端
+            </button>
+          )}
+          {onShowTranscript && (
+            <button type="button" className="flow-btn" onClick={onShowTranscript} title="切换到对话正文">
+              查看对话
             </button>
           )}
         </div>
@@ -791,7 +935,9 @@ export function TeamRunner({
           </div>
 
           {childCount === 0 && (
-            <div className="flow-canvas-empty">团长正在拆解任务，调用子 CLI 后会在这里生成节点</div>
+            <div className="flow-canvas-empty">
+              {historyMain ? '这次团队会话没有记录到子 CLI' : '团长正在拆解任务，调用子 CLI 后会在这里生成节点'}
+            </div>
           )}
 
           <div
@@ -819,8 +965,8 @@ export function TeamRunner({
                 return (
                   <path
                     d={geometry.d}
-                    className={`flow-edge-path flow-run-edge ${mainSession ? 'is-done' : ''}`}
-                    markerEnd={`url(#${arrowId('team-run', mainSession ? 'ok' : 'default')})`}
+                    className={`flow-edge-path flow-run-edge ${leader ? 'is-done' : ''}`}
+                    markerEnd={`url(#${arrowId('team-run', leader ? 'ok' : 'default')})`}
                   />
                 )
               })()}
@@ -931,24 +1077,24 @@ export function TeamRunner({
                   <EntryPromptView
                     state={entry.state}
                     reload={entry.reload}
-                    title={mainSession?.flowTask || '团队启动提示'}
+                    title={leader?.flowTask || '团队启动提示'}
                     fallbackText={entryFallback}
                     fallbackNote="历史会话仅保留首问摘要"
                     emptyHint="未记录入口提示词"
                     preferFallbackOnError
-                    workDir={mainSession?.workDir}
+                    workDir={leader?.workDir}
                   />
                 </div>
                 <div className="flow-field-group">
                   <label className="flow-field-label">团队</label>
                   <div className="flow-field-static">{teamName || 'CLI 团队'}</div>
                   <div className="flow-field-static">
-                    {mainSession
-                      ? `${mainSession.profileLabel ?? mainSession.cli}${mainSession.model ? ` · ${mainSession.model}` : ''}`
+                    {leader
+                      ? `${leader.profileLabel ?? leader.cli ?? '主 CLI'}${leader.model ? ` · ${leader.model}` : ''}`
                       : '缺少主会话信息'}
                   </div>
                   <div className="flow-field-static">
-                    启动时间：{mainSession ? new Date(mainSession.startedAt).toLocaleString() : '—'}
+                    启动时间：{leader?.startedAt ? new Date(leader.startedAt).toLocaleString() : '—'}
                   </div>
                 </div>
                 <p className="flow-inspector-hint">
@@ -966,14 +1112,14 @@ export function TeamRunner({
                 <div className="flow-field-group">
                   <label className="flow-field-label">主 CLI 档案</label>
                   <div className="flow-field-static">{selectedNode.label}</div>
-                  <div className="flow-field-static">{mainSession?.model || '默认模型'}</div>
+                  <div className="flow-field-static">{leader?.model || '默认模型'}</div>
                 </div>
                 <div className="flow-field-group">
                   <label className="flow-field-label">任务</label>
                   <TaskDocText
                     className="flow-runner-node-msg"
-                    text={mainSession?.flowTask || mainSession?.initialQuery || '未记录启动任务'}
-                    workDir={mainSession?.workDir}
+                    text={leader?.flowTask || leader?.initialQuery || '未记录启动任务'}
+                    workDir={leader?.workDir}
                   />
                 </div>
                 <div className="flow-field-group">
@@ -982,29 +1128,29 @@ export function TeamRunner({
                     <span className={`flow-runner-node-badge status-${selectedNode.status}`}>
                       {selectedNode.statusLabel}
                     </span>
-                    {formatDuration(selectedNode.startedAt, selectedNode.endedAt) && (
+                    {formatDuration(selectedNode.startedAt, selectedNode.endedAt, selectedNode.status === 'running') && (
                       <span className="flow-runner-node-time">
-                        {formatDuration(selectedNode.startedAt, selectedNode.endedAt)}
+                        {formatDuration(selectedNode.startedAt, selectedNode.endedAt, selectedNode.status === 'running')}
                       </span>
                     )}
                   </div>
-                  {mainSession?.runtime.message && (
-                    <div className="flow-runner-node-msg">{mainSession.runtime.message}</div>
+                  {leader?.message && (
+                    <div className="flow-runner-node-msg">{leader.message}</div>
                   )}
                 </div>
                 <div className="flow-field-group">
                   <label className="flow-field-label">执行终端</label>
-                  {mainSession ? (
+                  {leaderTerm ? (
                     <button
                       type="button"
                       className="flow-runner-terminal"
-                      onClick={() => setDrawerTermId(mainSession.id)}
+                      onClick={() => setDrawerTermId(leaderTerm.id)}
                       title="打开团长终端"
                     >
-                      <span className={`status-dot ${mainSession.runtime.phase}`} />
+                      <span className={`status-dot ${leaderTerm.runtime.phase}`} />
                       <span className="flow-runner-terminal-name">打开主终端</span>
                       <span className="flow-runner-terminal-meta">
-                        {PHASE_LABEL[mainSession.runtime.phase] ?? mainSession.runtime.phase}
+                        {PHASE_LABEL[leaderTerm.runtime.phase] ?? leaderTerm.runtime.phase}
                       </span>
                     </button>
                   ) : (
@@ -1037,7 +1183,7 @@ export function TeamRunner({
                   <TaskDocText
                     className="flow-runner-node-msg"
                     text={selectedTerm?.initialQuery || selectedHistory?.initialQuery || selectedNode.detail}
-                    workDir={mainSession?.workDir}
+                    workDir={leader?.workDir}
                   />
                 </div>
                 <div className="flow-field-group">
@@ -1046,9 +1192,9 @@ export function TeamRunner({
                     <span className={`flow-runner-node-badge status-${selectedNode.status}`}>
                       {selectedNode.statusLabel}
                     </span>
-                    {formatDuration(selectedNode.startedAt, selectedNode.endedAt) && (
+                    {formatDuration(selectedNode.startedAt, selectedNode.endedAt, selectedNode.status === 'running') && (
                       <span className="flow-runner-node-time">
-                        {formatDuration(selectedNode.startedAt, selectedNode.endedAt)}
+                        {formatDuration(selectedNode.startedAt, selectedNode.endedAt, selectedNode.status === 'running')}
                       </span>
                     )}
                   </div>

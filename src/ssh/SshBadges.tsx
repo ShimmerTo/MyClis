@@ -1,34 +1,12 @@
+import { useMemo } from 'react'
+import type { DbRequestKey } from '@shared/database'
+import type { SshRequestKey } from '../../packages/ssh/src/contracts'
+import { requestKey, showDatabaseRequest, useDatabase } from '../database/store'
 import { setSshUi, useSshStore } from './store'
 import { sshRequestKey } from './ui'
 
-/** 图标形状：待审批沿用页卡上那枚「文档 + 时钟」，认证用钥匙，终端用窗口。 */
-export type SshBadgeKind = 'approval' | 'challenge' | 'terminal'
-
-const GLYPH: Record<SshBadgeKind, JSX.Element> = {
-  approval: (
-    <>
-      <path d="M7 14H3V2h7l3 3v2M9 2v4h4M5 5h1M5 8h2" />
-      <circle cx="11.5" cy="11.5" r="3.5" />
-      <path d="M11.5 9.5v2l1.3 1" />
-    </>
-  ),
-  challenge: (
-    <>
-      <circle cx="5.5" cy="8" r="3" />
-      <path d="M8.2 9.6 14 9.6M11.6 9.6v2.6M13.4 9.6v2.1" />
-    </>
-  ),
-  terminal: (
-    <>
-      <rect x="1.5" y="2.5" width="13" height="11" rx="1.6" />
-      <path d="M4.5 6.5l2.4 2-2.4 2M8.5 10.8h3.6" />
-    </>
-  )
-}
-
-/** 一枚可点击的 SSH 待办图标；count 为 0 时不渲染，避免卡片上出现空壳。 */
-export function SshBadge({ kind, count, title, onClick, className }: {
-  kind: SshBadgeKind
+/** 一枚可点击的 SSH 待办红点；count 为 0 时不渲染，避免卡片上出现空壳。 */
+export function SshBadge({ count, title, onClick, className }: {
   count: number
   title: string
   onClick: () => void
@@ -47,11 +25,67 @@ export function SshBadge({ kind, count, title, onClick, className }: {
         onClick()
       }}
     >
-      <svg viewBox="0 0 16 16" width="14" height="14" fill="none" stroke="currentColor" strokeWidth="1.4" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">
-        {GLYPH[kind]}
-      </svg>
-      {count > 1 && <span className="ssh-badge-count">{count}</span>}
+      <span className="ssh-badge-dot" aria-hidden="true" />
     </button>
+  )
+}
+
+/** SSH 与 Database 两路待审批请求；sessionId 为空表示全局口径。 */
+export interface PendingApprovalLists {
+  ssh: SshRequestKey[]
+  db: DbRequestKey[]
+}
+
+export function pendingApprovalCount({ ssh, db }: PendingApprovalLists): number {
+  return ssh.length + db.length
+}
+
+/** 唯一优先级：先 SSH 再 Database。右侧栏、窗口栏、终端标签三处入口共用，避免各写一套。 */
+export function openFirstPendingApproval({ ssh, db }: PendingApprovalLists): void {
+  if (ssh.length > 0) {
+    setSshUi({ approvalId: sshRequestKey(ssh[0]) })
+    return
+  }
+  if (db.length > 0) showDatabaseRequest(requestKey(db[0]))
+}
+
+/** 订阅两路审批队列并按会话收窄；没有 sessionId 时统计全部待审批。 */
+export function usePendingApprovalLists(sessionId?: string): PendingApprovalLists {
+  const { snapshot } = useSshStore()
+  const { snapshot: database } = useDatabase()
+  return useMemo(
+    () => ({
+      ssh: (snapshot?.requests ?? []).filter(
+        (request) => request.state === 'pending_approval' && (!sessionId || request.sessionId === sessionId)
+      ),
+      db: (database?.requests ?? []).filter(
+        (request) => request.state === 'pending_approval' && (!sessionId || request.sessionId === sessionId)
+      )
+    }),
+    [snapshot, database, sessionId]
+  )
+}
+
+/** SSH + Database 合并待审批徽章：计数为 0 时不渲染，点击按统一优先级打开对应审批。 */
+export function ApprovalPendingBadge({ sessionId, className, title, onActivate }: {
+  sessionId?: string
+  className?: string
+  title?: string
+  onActivate?: () => void
+}): JSX.Element | null {
+  const lists = usePendingApprovalLists(sessionId)
+  const count = pendingApprovalCount(lists)
+  if (count <= 0) return null
+  return (
+    <SshBadge
+      count={count}
+      className={className}
+      title={title ?? `SSH / Database 待审批 ${count} 条，点击处理`}
+      onClick={() => {
+        onActivate?.()
+        openFirstPendingApproval(lists)
+      }}
+    />
   )
 }
 
@@ -69,19 +103,16 @@ export function SshCardBadges({ sessionId, scopeId }: { sessionId?: string; scop
   return (
     <span className="ssh-card-badges">
       <SshBadge
-        kind="approval"
         count={approvals.length}
         title={`等你批准的命令 ${approvals.length} 条，点击处理`}
         onClick={() => setSshUi({ approvalId: sshRequestKey(approvals[0]) })}
       />
       <SshBadge
-        kind="challenge"
         count={challenges.length}
         title={`等你输密码或确认指纹 ${challenges.length} 件，点击处理`}
         onClick={() => setSshUi({ challengeId: challenges[0].id })}
       />
       <SshBadge
-        kind="terminal"
         count={terminals.length}
         title={`开着的终端 ${terminals.length} 个，点击显示`}
         onClick={() => setSshUi({ terminalId: terminals[0].id })}

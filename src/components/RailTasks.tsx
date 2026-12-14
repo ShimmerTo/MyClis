@@ -86,7 +86,7 @@ const WaitIcon = ({ s }: { s: SessionSummary }): JSX.Element => {
 }
 
 /**
- * 会话还在不在干活：停在等你操作时先画待选择/待审批，启动/投递/运行中转圈
+ * 会话还在不在干活：停在等你操作时先画待选择/待审批，启动/投递/运行中亮绿点
  * （工具执行时换成工具图标），就绪等待输入、已出结果、会话已结束都落成静态点 ——
  * pty 活着不等于在跑。
  */
@@ -110,7 +110,7 @@ const TaskIcon = ({ s, now }: { s: SessionSummary; now?: number }): JSX.Element 
   }
   if (s.runtime.hookApproval) return <WaitIcon s={s} />
   if (!busy) return <span className="rail-dot" aria-hidden="true" />
-  return <span className="rail-spin" aria-hidden="true" />
+  return <span className="rail-live" aria-hidden="true" />
 }
 
 /** 目录创建时间缓存（key 为 dirKey）：创建时间不会变，进程内查一次就够 */
@@ -317,12 +317,24 @@ export function RailTasks(): JSX.Element {
 
   const dirOrder = useRailDirOrder()
 
+  /** 只按当前配置里仍存在的工作目录分组：已移除目录的历史会话不再在左侧立一个组 */
+  const allowedDirs = useMemo(
+    () =>
+      new Set(
+        (cfg?.workDirs ?? [])
+          .filter((dir) => dir.trim() && !sameDir(dir, DEFAULT_NOTES_DIR))
+          .map(dirKey)
+      ),
+    [cfg?.workDirs]
+  )
+
   /** 各目录下的任务归组（不排序）：排序要等创建时间回来，拆成两步 */
   const built = useMemo<Group[]>(() => {
     const needle = query.trim().toLowerCase()
     const byDir = new Map<string, Group>()
-    const touch = (dir: string): Group => {
+    const touch = (dir: string): Group | null => {
       const key = dirKey(dir)
+      if (!allowedDirs.has(key)) return null
       const found = byDir.get(key)
       if (found) return found
       const group: Group = { dir, running: [], cards: [] }
@@ -335,7 +347,7 @@ export function RailTasks(): JSX.Element {
       const name = runningName(s)
       if (needle && !name.toLowerCase().includes(needle)) continue
       // 子项目目录下也列同一条会话：点开是同一个终端，不另起一个
-      for (const dir of [s.workDir, ...(s.extraWorkDirs ?? [])]) touch(dir).running.push(s)
+      for (const dir of [s.workDir, ...(s.extraWorkDirs ?? [])]) touch(dir)?.running.push(s)
     }
     for (const card of cards) {
       // 任务栏只列本应用记录的主会话：子任务会话从主会话的详情里看；
@@ -345,7 +357,7 @@ export function RailTasks(): JSX.Element {
       if (card.role !== 'main' || card.live) continue
       const name = cardName(card)
       if (needle && !name.toLowerCase().includes(needle)) continue
-      for (const dir of [card.cwd, ...(card.extraWorkDirs ?? [])]) touch(dir).cards.push(card)
+      for (const dir of [card.cwd, ...(card.extraWorkDirs ?? [])]) touch(dir)?.cards.push(card)
     }
     // 配置里的工作目录也各占一行：还没有任务的目录得能看到行尾的 + 才起新会话
     // （启动菜单撤掉后，这里就是这些目录的起会话入口）。搜索时不掺和，免得空目录把结果冲散
@@ -360,7 +372,7 @@ export function RailTasks(): JSX.Element {
       group.cards.sort((a, b) => b.startedAt - a.startedAt)
     }
     return list
-  }, [sessions, cards, query, cfg])
+  }, [sessions, cards, query, cfg, allowedDirs])
 
   const dirTimes = useDirBirthtimes(built.map((g) => g.dir))
 
@@ -472,6 +484,7 @@ export function RailTasks(): JSX.Element {
         </button>
       </div>
       {loadError ? <div className="rail-tasks-empty error">任务列表加载失败：{loadError}</div> : null}
+      <div className="rail-tasks-title">工作区</div>
       <div className="rail-tasks-body" ref={list}>
         {groups.length === 0 ? (
           <div className="rail-tasks-empty">
@@ -551,6 +564,20 @@ export function RailTasks(): JSX.Element {
                     aria-hidden="true"
                   >
                     <path d="m9 6 6 6-6 6" />
+                  </svg>
+                  <svg
+                    className="rail-dir-icon"
+                    width="15"
+                    height="15"
+                    viewBox="0 0 16 16"
+                    fill="none"
+                    stroke="currentColor"
+                    strokeWidth="1.5"
+                    strokeLinecap="round"
+                    strokeLinejoin="round"
+                    aria-hidden="true"
+                  >
+                    <path d="M2 4.5h4.2l1.3 1.5H14v7H2z" />
                   </svg>
                   <span className="rail-dir-name">{dirBase(group.dir)}</span>
                 </button>

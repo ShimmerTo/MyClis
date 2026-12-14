@@ -266,7 +266,6 @@ export function notesForDir(notes: Note[], workDir: string): Note[] {
 export function noteTitle(note: Note): string {
   const given = note.title?.trim()
   if (given) return given
-  if (note.kind === 'file') return note.content.replace(/[\\/]+$/, '').split(/[\\/]/).pop() || note.content
   const flat = note.content.replace(/\s+/g, ' ').trim()
   return flat.length > 20 ? `${flat.slice(0, 20)}…` : flat
 }
@@ -293,18 +292,9 @@ const TIME_OPTS: Intl.DateTimeFormatOptions = {
 /** 添加时间：列表里按本地时区展示 */
 export const noteStamp = (ts: number): string => new Date(ts).toLocaleString('zh-CN', TIME_OPTS)
 
-const KIND_LABEL: Record<NoteKind, string> = { text: '文本', file: '文件', url: '网址', remark: '备注' }
+const KIND_LABEL: Record<NoteKind, string> = { text: '文本', remark: '备注' }
 
 export const noteKindLabel = (kind: NoteKind): string => KIND_LABEL[kind]
-
-/** 便签占用的一行摘要：文件/网址便签在列表里显示路径，文本/备注便签显示正文首行 */
-export function noteSummary(note: Note): string {
-  if (note.kind === 'text' || note.kind === 'remark') {
-    const first = note.content.split('\n').find((line) => line.trim()) ?? ''
-    return first.length > 60 ? `${first.slice(0, 60)}…` : first
-  }
-  return note.content
-}
 
 /**
  * 注入新会话的总长上限。
@@ -351,7 +341,25 @@ export function buildNotesCopyText(notes: Note[]): string {
 export function markdownImagePath(path: string): string {
   const target = path.replace(/\\/g, '/')
   const name = (target.split('/').pop() ?? '图片').replace(/[[\]]/g, '')
-  return /\s/.test(target) ? `![${name}](<${target}>)` : `![${name}](${target})`
+  // 统一用 <> 包裹：路径带空格或括号（截图 (1).png / 副本(2).jpg）时不包裹会被 Markdown 截断
+  return `![${name}](<${target}>)`
+}
+
+/** 图片扩展名：附件写正文时图片走内嵌 Markdown，其余按路径行 */
+const INLINE_IMAGE_EXT = /\.(?:png|jpe?g|gif|webp|bmp|avif|svg)$/i
+
+/** 附件是否图片：决定预览时直接出图还是按文件信息展示 */
+export function isImagePath(path: string): boolean {
+  return INLINE_IMAGE_EXT.test(path)
+}
+
+/**
+ * 附件路径列表 -> 便签正文：一律写成绝对路径行。
+ * 图片的预览由 MarkdownView 的 inlineImages（promoteImagePaths）负责，正文保持干净路径，
+ * 投递给 CLI 的提示词里也不会多出 Markdown 图片语法。
+ */
+export function noteContentForPaths(paths: string[]): string {
+  return paths.join('\n')
 }
 
 /** 独占一行的本地图片路径：历史便签粘贴的是裸路径，渲染前补成 Markdown 图片 */

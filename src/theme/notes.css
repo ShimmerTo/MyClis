@@ -40,15 +40,34 @@ button.note-status:disabled,
 /* 行尾这一组（条数 + 状态筛选 + 四个图标）抱成一团再贴右：
    表头挤到换行时，散着的元素会掉到第二行的行首，整组有了 margin-left:auto 才永远贴着右边 */
 .notes-group-tail { display: inline-flex; align-items: center; gap: 8px; flex: 0 0 auto; margin-left: auto; }
-.notes-group { padding: 14px 18px 16px; border-radius: 12px; box-shadow: var(--shadow); }
-.notes-group-head { flex-wrap: wrap; padding: 0 0 10px; margin-bottom: 6px; background: transparent; }
+/* 分组本身不再是一层包裹卡：标题单独成块，便签各自成块，外层只负责排布 */
+.notes-group {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  padding: 0;
+  border: 0;
+  border-radius: 0;
+  background: transparent;
+  box-shadow: none;
+  overflow: visible;
+}
+.notes-group-head {
+  flex-wrap: wrap;
+  padding: 8px 12px;
+  margin: 0;
+  border: 1px solid var(--border);
+  border-radius: var(--radius-card);
+  background: var(--bg-rail);
+}
 .notes-group-head h2 { font-size: 14px; font-weight: 650; }
-.notes-group .note-item { margin: 6px 0; }
+.notes-group .note-item { margin: 0; }
 .note-body[role='button'] { cursor: text; min-height: 32px; }
 .note-body[role='button']:focus-visible { outline: 1px solid var(--accent); }
 .notes-group-actions { display: inline-flex; align-items: center; gap: 5px; flex-shrink: 0; margin-left: auto; }
 .notes-group-path { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
-.notes-group.dragging { outline: 1px solid var(--accent); }
+/* 分组没有外层卡以后，高亮落在标题块上，别围着整组便签画一个空框 */
+.notes-group.dragging .notes-group-head { outline: 1px solid var(--accent); outline-offset: -1px; }
 .notes-group:focus-visible { outline: none; }
 /* 目录分组的拖动排序：把手叠一行同位。
    高度不写死——行内还有状态筛选、图标组这些兄弟（状态按钮带边框时实际高度就比对得过的 22px 高一档），
@@ -104,7 +123,7 @@ button.notes-status-btn {
   border-radius: 0;
   background: transparent;
   color: var(--text-dim);
-  font-size: 11px;
+  font-size: 12px;
   white-space: nowrap;
 }
 .notes-status-btn:hover:not(:disabled),
@@ -170,10 +189,10 @@ button.note-drag:focus-visible {
   box-shadow: none;
   border-color: transparent;
 }
-.note-execution { border: 0; background: transparent; color: var(--accent); font-size: 10px; max-width: 200px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; padding: 0 3px; }
-.cli-management { display: flex; flex-wrap: wrap; gap: 6px; align-items: center; margin-top: 8px; font-size: 11px; }
+.note-execution { border: 0; background: transparent; color: var(--accent); font-size: 12px; max-width: 200px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; padding: 0 3px; }
+.cli-management { display: flex; flex-wrap: wrap; gap: 6px; align-items: center; margin-top: 8px; font-size: 12px; }
 .cli-management .error { flex-basis: 100%; white-space: normal; }
-button.cli-action { display: inline-flex; align-items: center; justify-content: center; min-width: 28px; height: 20px; padding: 0 3px; font-size: 11px; }
+button.cli-action { display: inline-flex; align-items: center; justify-content: center; min-width: 28px; height: 20px; padding: 0 3px; font-size: 12px; }
 .cli-action-spinner { display: inline-block; width: 12px; height: 12px; border: 1.5px solid currentColor; border-right-color: transparent; border-radius: 50%; animation: cli-action-spin .7s linear infinite; }
 @keyframes cli-action-spin { to { transform: rotate(360deg); } }
 img.brand-mark { background: #17181a; object-fit: contain; }
@@ -181,3 +200,479 @@ img.brand-mark { background: #17181a; object-fit: contain; }
 .url-preview iframe { flex: 1; width: 100%; min-height: 240px; border: 0; background: white; }
 .url-preview-tools { display: flex; align-items: center; gap: 8px; padding: 5px 8px; }
 .url-preview-tools button { margin-left: auto; flex-shrink: 0; }
+
+/* ============================================================================
+   便签页 Octop 视觉改版 · 卡片网格（本轮）
+   ----------------------------------------------------------------------------
+   只作用于 .notes-page（管理页）与 .note-window（独立编辑窗口）：
+   浮窗 .notes-panel / 停靠面板 .notes-dock 共用 NoteItem，但它们不传 variant=card，
+   仍走原有行形态，本段选择器一律不会命中它们。
+   全部引用第一批已落地的主题变量，深浅皮肤与 8 套 data-palette 自动联动，
+   不写死任何品牌色值。
+   ============================================================================ */
+
+/* 与长期记忆页同口径：放开 .shell-pane > * 的 80% 居中限宽，让便签内容铺满主区 */
+.shell-pane > .notes-page { max-width: none; margin: 0; }
+/* 便签页自身是滚动容器（overflow:auto），gutter 只能加在它自己身上才生效；
+   记忆页由 .shell-pane 滚动，故那边加在 .shell-pane —— 两边滚动层不同，不共用一条规则 */
+.notes-page { scrollbar-gutter: stable; }
+
+/* ---------- 顶栏操作按钮 ---------- */
+.notes-head-actions { display: flex; align-items: center; gap: 7px; }
+button.notes-head-btn {
+  display: inline-flex; align-items: center; justify-content: center; gap: 6px;
+  height: auto; min-height: 30px; padding: 0 12px;
+  border: 1px solid var(--border); border-radius: var(--radius-ctl);
+  background: var(--bg-input); color: var(--text); font-size: 12px; white-space: nowrap;
+  transition: background var(--t-fast), border-color var(--t-fast), color var(--t-fast);
+}
+button.notes-head-btn:hover:not(:disabled) { background: var(--bg-hover); border-color: var(--fg-3); }
+button.notes-head-btn.primary {
+  background: var(--accent); color: var(--accent-text); border-color: var(--accent);
+  box-shadow: var(--brand-glow);
+}
+button.notes-head-btn.primary:hover:not(:disabled) {
+  background: var(--accent-hover); border-color: var(--accent-hover); color: var(--accent-text);
+}
+.notes-head-btn svg { width: 14px; height: 14px; }
+
+/* ---------- 工具条：搜索 / 状态胶囊 / 视图分段 ---------- */
+.notes-page .notes-toolbar { flex-wrap: wrap; }
+.notes-toolbar-search {
+  display: flex; align-items: center; gap: 8px;
+  flex: 1 1 220px; min-width: 180px; color: var(--fg-3);
+}
+.notes-toolbar-search .notes-search {
+  flex: 1; width: 100%; max-width: none;
+  border: 0; background: transparent; box-shadow: none; border-radius: 0;
+  padding: 4px 2px; color: var(--text);
+}
+.notes-toolbar-search .notes-search:focus { outline: none; }
+.notes-toolbar-vdiv {
+  width: 1px; align-self: stretch; min-height: 20px; flex: 0 0 auto;
+  background: var(--border-soft); margin: 0 2px;
+}
+
+.notes-status-pills { display: flex; align-items: center; gap: 7px; flex-wrap: wrap; }
+button.notes-status-pill {
+  height: 28px; padding: 0 14px; flex: 0 0 auto;
+  border: 1px solid var(--border); border-radius: var(--radius-pill);
+  background: var(--bg-input); color: var(--text-dim); font-size: 12px; white-space: nowrap;
+  transition: background var(--t-fast), border-color var(--t-fast), color var(--t-fast), box-shadow var(--t-fast);
+}
+button.notes-status-pill:hover:not(:disabled) { background: var(--bg-hover); color: var(--text); }
+button.notes-status-pill.on {
+  background: var(--accent); color: var(--accent-text); border-color: var(--accent);
+  box-shadow: var(--brand-glow); font-weight: 600;
+}
+button.notes-status-pill.on:hover:not(:disabled) {
+  background: var(--accent-hover); border-color: var(--accent-hover); color: var(--accent-text);
+}
+
+.notes-view-seg {
+  display: inline-flex; align-items: center; gap: 2px; flex: 0 0 auto;
+  padding: 3px; background: var(--bg-hover);
+  border: 1px solid var(--border-soft); border-radius: var(--radius-ctl);
+}
+.notes-view-seg button {
+  display: inline-flex; align-items: center; gap: 5px;
+  height: 26px; padding: 0 12px; border: 0; border-radius: 7px;
+  background: transparent; color: var(--text-dim); font-size: 12px; white-space: nowrap;
+  transition: background var(--t-fast), color var(--t-fast);
+}
+.notes-view-seg button:hover:not(:disabled) { background: var(--bg-hover); color: var(--text); }
+.notes-view-seg button.on {
+  background: var(--bg-panel); color: var(--accent-ink); font-weight: 600;
+  box-shadow: var(--fn-shadow-xs);
+}
+.notes-view-seg svg { width: 13px; height: 13px; }
+
+/* ---------- 3 列卡片网格 ---------- */
+.notes-card-grid {
+  display: grid; grid-template-columns: repeat(3, minmax(0, 1fr));
+  gap: 14px; align-items: start;
+}
+.notes-card-grid.as-list { display: flex; flex-direction: column; align-items: stretch; gap: 6px; }
+.notes-card-grid > .note-sort-row.card { min-width: 0; display: flex; }
+.notes-card-grid > .note-sort-row.card > .note-item { width: 100%; }
+/* 展开/编辑的卡片跨满整行：窄卡里塞 Markdown、图片、iframe 会被压坏 */
+.notes-card-grid > .note-sort-row.card:has(> .note-item.open),
+.notes-card-grid > .note-sort-row.card:has(> .note-item.editing) { grid-column: 1 / -1; }
+
+.notes-page .note-item.note-card {
+  display: flex; flex-direction: column;
+  /* theme.css 的 .notes-group .note-item { margin: 6px 8px } 会命中卡片，
+     与 width:100% 叠加后超出网格列宽；卡片间距统一交给 grid gap，这里清零 */
+  margin: 0;
+  border: 1px solid var(--border); border-radius: var(--radius-card);
+  background: var(--bg-panel); box-shadow: var(--shadow-card);
+  transition: border-color var(--t);
+}
+.notes-page .note-item.note-card:hover:not(.open):not(.editing) {
+  border-color: var(--fg-3);
+}
+.notes-page .note-item.note-card.editing { border-color: var(--accent); }
+
+/* 首行：勾选/拖拽与标题同排；大图标占位区已去掉，leading 不再浮在渐变块上 */
+.note-card-headline { display: flex; align-items: center; gap: 6px; min-width: 0; }
+.note-card-leading { display: inline-flex; align-items: center; gap: 2px; flex: 0 0 auto; }
+/* 勾选框的基础规则挂在 .note-head 上（notes.css 142-143），card 分支没有这一层，这里补齐同口径 */
+.note-card-leading input.note-select { flex: 0 0 auto; margin: 0; cursor: pointer; }
+.note-card-leading input.note-select:disabled { cursor: default; }
+.note-card-leading .note-drag { height: 20px; }
+
+.note-card-body {
+  flex: 1 1 auto; min-width: 0;
+  padding: 12px 14px 10px; display: flex; flex-direction: column; gap: 6px;
+}
+/* 标题吃掉首行剩余宽度：与 leading 同排，不再整行独占 */
+.note-card-title { flex: 1 1 auto; min-width: 0; }
+.note-card-title .note-title { font-size: 13px; font-weight: 600; }
+/* 折叠态正文预览：紧跟标题、限高裁切；hover 只给淡边框，不位移不变大小 */
+.note-card-preview {
+  max-height: 6.2em; overflow: hidden; cursor: pointer;
+  font-size: 12px; line-height: 1.55; color: var(--text-dim);
+  border: 1px solid transparent; border-radius: 6px;
+  padding: 2px 4px; margin: -2px -4px;
+  transition: border-color var(--t);
+}
+.note-card-preview:hover { border-color: var(--fg-3); }
+/* 折叠预览文字跟随状态文字颜色：四档与 .note-status.X 用同一套变量，后代一并继承 */
+.note-item.status-todo .note-card-preview,
+.note-item.status-todo .note-card-preview * { color: var(--text-dim); }
+.note-item.status-doing .note-card-preview,
+.note-item.status-doing .note-card-preview * { color: var(--note-doing); }
+.note-item.status-testing .note-card-preview,
+.note-item.status-testing .note-card-preview * { color: var(--warn); }
+.note-item.status-done .note-card-preview,
+.note-item.status-done .note-card-preview * { color: var(--note-done); }
+.note-card-tags { display: flex; align-items: center; gap: 6px; flex-wrap: wrap; min-width: 0; }
+.note-card-tags .note-execution { max-width: 100%; }
+
+.note-card-foot {
+  flex: 0 0 auto; display: flex; align-items: center; gap: 6px;
+  padding: 8px 12px; border-top: 1px solid var(--border-soft);
+}
+.note-card-foot .note-date { font-size: 12px; color: var(--fg-3); }
+/* 状态切换落在底部操作栏：与时间同排、图标组之前，不被 flex 压扁 */
+.note-card-foot > .note-status { flex: 0 0 auto; align-self: center; }
+.note-card-foot .note-actions { flex-wrap: wrap; justify-content: flex-end; }
+
+/* 卡片正文区紧跟标题：预览 / 展开 / 编辑都在 note-card-body 内，不再沉到卡片底部 */
+.notes-page .note-item.note-card .note-card-body > .note-body {
+  max-height: 60vh; margin: 0; padding: 0;
+  font-family: inherit; font-size: 12px; white-space: normal;
+}
+.notes-page .note-item.note-card .note-card-body > .note-edit { padding: 0; }
+.notes-page .note-item.note-card > .note-remark-link { border-top: 1px solid var(--border-soft); }
+.note-card-preview .md-preview { margin: 0; font-size: 12px; }
+
+/* 窄窗口降列，避免卡片被压破版 */
+@media (max-width: 1180px) {
+  .notes-card-grid { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+}
+@media (max-width: 780px) {
+  .notes-card-grid { grid-template-columns: minmax(0, 1fr); }
+}
+
+/* ---------- 空态（设计稿 02-empty-notes） ---------- */
+.notes-empty {
+  display: flex; flex-direction: column; align-items: center; justify-content: center;
+  gap: 8px; padding: 40px 16px; text-align: center;
+  border: 1px dashed var(--border); border-radius: var(--radius-card);
+  color: var(--fg-3); font-size: 12px;
+}
+.notes-empty-icon { color: var(--fg-3); opacity: .55; }
+.notes-empty-title { font-weight: 600; color: var(--text); font-size: 13px; }
+.notes-empty-desc { max-width: 420px; line-height: 1.6; }
+.notes-empty-btn {
+  display: inline-flex; align-items: center; gap: 6px;
+  height: auto; min-height: 28px; padding: 0 14px; margin-top: 6px;
+  background: var(--accent); color: var(--accent-text);
+  border: 1px solid var(--accent); border-radius: var(--radius-ctl);
+  font-size: 12px; box-shadow: var(--brand-glow);
+}
+.notes-empty-btn:hover:not(:disabled) { background: var(--accent-hover); border-color: var(--accent-hover); }
+.notes-empty-btn svg { width: 13px; height: 13px; }
+
+/* ============================================================================
+   便签编辑独立窗口（设计稿 05-note-editor）
+   只重排外观：保存、发送、置顶、预览、Ctrl+S、草稿接收等逻辑全部保留。
+   ============================================================================ */
+.note-window { padding: 0; gap: 0; }
+.note-window .note-winbar {
+  display: flex; align-items: center; gap: 9px; flex: 0 0 auto;
+  height: 42px; padding: 0 12px;
+  background: var(--bg-hover); border-bottom: 1px solid var(--border);
+}
+.note-winbar-icon {
+  width: 26px; height: 26px; border-radius: 8px; flex-shrink: 0;
+  display: grid; place-items: center;
+  background: var(--accent-soft); color: var(--accent-ink);
+}
+.note-winbar-name {
+  font-size: 12.5px; font-weight: 600; color: var(--text);
+  min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap;
+}
+.note-winbar-chip {
+  height: 22px; padding: 0 9px; border-radius: var(--radius-pill); flex-shrink: 0;
+  background: var(--accent-soft); color: var(--accent-ink); font-size: 12px;
+  display: inline-flex; align-items: center;
+}
+.note-winbar-pin {
+  display: inline-flex; align-items: center; gap: 8px; flex: 0 0 auto;
+  font-size: 12px; color: var(--text-dim); cursor: pointer; user-select: none;
+}
+.note-winbar-pin input { position: absolute; opacity: 0; width: 0; height: 0; }
+.note-win-switch {
+  position: relative; width: 34px; height: 19px; flex-shrink: 0;
+  border-radius: var(--radius-pill); background: var(--border);
+  transition: background var(--t);
+}
+.note-win-switch::after {
+  content: ''; position: absolute; top: 2px; left: 2px; width: 15px; height: 15px;
+  border-radius: 50%; background: #fff; box-shadow: 0 1px 2px rgba(0, 0, 0, .2);
+  transition: transform var(--t);
+}
+.note-winbar-pin input:checked + .note-win-switch { background: var(--accent); }
+.note-winbar-pin input:checked + .note-win-switch::after { transform: translateX(15px); }
+.note-winbar-pin input:focus-visible + .note-win-switch { outline: 2px solid var(--accent-ink); outline-offset: 2px; }
+
+.note-window .note-wintoolbar {
+  display: flex; align-items: center; gap: 8px; flex: 0 0 auto; flex-wrap: wrap;
+  padding: 8px 14px; background: var(--bg-panel); border-bottom: 1px solid var(--border-soft);
+}
+.note-wintoolbar-vdiv {
+  width: 1px; align-self: stretch; min-height: 20px;
+  background: var(--border-soft); margin: 0 2px;
+}
+.note-window .note-wintoolbar .field { flex: 0 0 auto; }
+.note-window .note-window-view {
+  display: inline-flex; align-items: center; gap: 2px; flex: 0 0 auto;
+  padding: 3px; background: var(--bg-hover);
+  border: 1px solid var(--border-soft); border-radius: var(--radius-ctl);
+  overflow: visible;
+}
+.note-window .note-window-view button {
+  height: 26px; padding: 0 14px; border: 0; border-radius: 7px;
+  background: transparent; color: var(--text-dim); font-size: 12px;
+  transition: background var(--t-fast), color var(--t-fast);
+}
+.note-window .note-window-view button:hover:not(:disabled) { background: var(--bg-hover); color: var(--text); }
+.note-window .note-window-view button.on {
+  background: var(--bg-panel); color: var(--accent-ink); font-weight: 600;
+  box-shadow: var(--fn-shadow-xs);
+}
+
+.note-win-title-row { flex: 0 0 auto; padding: 14px 22px 4px; }
+input.note-win-title {
+  width: 100%; font-size: 19px; font-weight: 650; color: var(--text);
+  border: 0; background: transparent; box-shadow: none; padding: 0; outline: none;
+}
+input.note-win-title::placeholder { color: var(--fg-3); }
+.note-window .note-window-body {
+  flex: 1 1 auto; min-height: 0; margin: 0; padding: 6px 22px 14px;
+  border: 0; background: transparent; box-shadow: none;
+  font-size: 13.5px; line-height: 1.6;
+}
+.note-window .note-window-preview {
+  flex: 1 1 auto; min-height: 0; margin: 6px 22px 14px;
+  padding: 14px 16px; overflow: auto;
+}
+.note-window .note-window-foot {
+  flex: 0 0 auto; display: flex; align-items: center; gap: 8px; flex-wrap: wrap;
+  padding: 10px 16px; border-top: 1px solid var(--border-soft);
+}
+.note-win-saved { font-size: 12px; color: var(--fg-3); white-space: nowrap; }
+
+/* ============================================================================
+   便签页 · 分组内文件夹 tab（左侧竖排，与命令管理分区导航同款）
+   ----------------------------------------------------------------------------
+   分组 tab 仍在上方按「全部 / 各分组 / 未分组」切换；这一层只决定当前分组里
+   显示哪个文件夹。日历/长路径在这里一律省略号，避免把左栏撑宽。
+   ============================================================================ */
+.notes-split { align-items: flex-start; }
+.notes-dir-nav {
+  width: 184px; flex: 0 0 184px;
+  max-height: calc(100vh - 220px); overflow: auto;
+  /* 不写 scrollbar-width: thin：与全站 *::-webkit-scrollbar 混写会退回系统原生粗滚动条 */
+  gap: 3px;
+}
+.notes-dir-nav button {
+  display: flex; align-items: center; gap: 8px;
+  min-width: 0; height: 34px;
+  /* 目录多时按钮作为竖向 flex 子项会被压矮，行高设置形同虚设；固定不收缩，改由导航自身滚动 */
+  flex: 0 0 auto;
+}
+/* 选中态沿用设置页左栏 tab 的底色与文字色，但保持常规字重（不加粗） */
+.notes-dir-nav button.on { font-weight: 400; }
+.notes-dir-name {
+  flex: 1 1 auto; min-width: 0;
+  overflow: hidden; text-overflow: ellipsis; white-space: nowrap;
+  text-align: left;
+}
+.notes-dir-nav .dir-group-count { flex: 0 0 auto; }
+/* 便签拖到文件夹 tab 上：整行亮成品牌色，表示「松手就归到这个目录」 */
+.notes-dir-nav button.drop-target,
+.notes-dir-nav button.drop-target:hover:not(:disabled) {
+  background: var(--accent-tint);
+  color: var(--accent-ink);
+  box-shadow: inset 0 0 0 1px var(--accent);
+}
+
+/* 便签正文/预览里可能出现没有空格的长串（路径、URL、连写中文）：
+   容器一律允许在任意位置断行，不许把卡片撑宽、把文字挤到卡片外面去 */
+.notes-page .note-item,
+.notes-page .note-item .note-head,
+.notes-page .note-item .note-card-body,
+.notes-page .note-item .note-body,
+.notes-page .note-item .note-card-preview,
+.notes-page .note-item .md-preview,
+.notes-page .note-item .md-preview p,
+.notes-page .note-item .md-preview li {
+  min-width: 0;
+  max-width: 100%;
+}
+.notes-page .note-item .note-body,
+.notes-page .note-item .note-card-preview,
+.notes-page .note-item .md-preview,
+.notes-page .note-item .md-preview p,
+.notes-page .note-item .md-preview li {
+  overflow-wrap: anywhere;
+  word-break: break-word;
+}
+.notes-page .note-item .note-body { overflow-x: hidden; }
+.notes-page .note-item .note-card-preview { overflow: hidden; }
+/* 启动页便签预览弹窗不在 .notes-page 里：同一套断行口径补一份，长路径/URL 直接换行 */
+.note-preview-body .md-preview,
+.note-preview-body .md-preview p,
+.note-preview-body .md-preview li,
+.note-preview-body .md-preview td,
+.note-preview-body .md-preview th {
+  min-width: 0;
+  max-width: 100%;
+  overflow-wrap: anywhere;
+  word-break: break-word;
+}
+
+@media (max-width: 1180px) {
+  .notes-split { flex-direction: column; }
+  .notes-dir-nav {
+    position: static; width: 100%; flex: 0 0 auto;
+    flex-direction: row; flex-wrap: wrap; max-height: none;
+  }
+  .notes-dir-nav button { width: auto; max-width: 100%; }
+}
+
+/* ============================================================================
+   启动页 · 附件条与便签/附件预览弹窗
+   ----------------------------------------------------------------------------
+   附件都挂在同一条草稿便签上：条子在输入框下方按胶囊展示，点名字看预览，
+   ✕ 从便签正文里移除。预览弹窗复用 picker-overlay / picker-panel 结构。
+   ============================================================================ */
+.launch-attach-strip {
+  display: flex; flex-wrap: wrap; gap: 6px;
+  padding: 0 18px 8px;
+}
+.launch-attach {
+  display: inline-flex; align-items: center; gap: 2px;
+  max-width: 260px; height: 26px; padding: 0 4px 0 9px;
+  border: 1px solid var(--border); border-radius: var(--radius-pill);
+  background: var(--bg-input);
+}
+.launch-attach-main {
+  display: inline-flex; align-items: center; gap: 5px;
+  min-width: 0; height: 100%; padding: 0;
+  border: 0; background: transparent; box-shadow: none;
+  color: var(--text-dim); font-size: 12px; cursor: pointer;
+}
+.launch-attach-main:hover:not(:disabled) {
+  border: 0; background: transparent; color: var(--text);
+}
+.launch-attach-icon { display: inline-flex; flex: 0 0 auto; color: var(--accent-ink); }
+.launch-attach-name {
+  min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap;
+}
+.launch-attach-remove {
+  display: inline-flex; align-items: center; justify-content: center;
+  flex: 0 0 auto; width: 18px; height: 18px; padding: 0;
+  border: 0; border-radius: 50%; background: transparent;
+  color: var(--text-dim); font-size: 10px; line-height: 1;
+}
+.launch-attach-remove:hover:not(:disabled) {
+  border: 0; background: var(--bg-hover); color: var(--err);
+}
+
+/* 便签勾选行：标题改成可点预览的按钮，行尾补一个编辑入口 */
+.launch-popover .notes-pick-title {
+  padding: 0; border: 0; background: transparent; box-shadow: none;
+  color: inherit; font-size: 12px; text-align: left; cursor: pointer;
+}
+.launch-popover .notes-pick-title:hover:not(:disabled) {
+  border: 0; background: transparent; color: var(--accent-ink);
+}
+.launch-popover .notes-pick-edit {
+  display: inline-flex; align-items: center; justify-content: center;
+  flex: 0 0 auto; width: 22px; height: 22px; padding: 0;
+  border: 0; border-radius: 6px; background: transparent;
+  color: var(--text-dim);
+  transition: background var(--t-fast), color var(--t-fast);
+}
+.launch-popover .notes-pick-edit:hover:not(:disabled) {
+  border: 0; background: var(--bg-hover); color: var(--text);
+}
+
+/* 便签预览：完整 Markdown（图片、代码块照常渲染），底部给复制 / 编辑 */
+.note-preview-modal,
+.attach-preview-modal {
+  display: flex; flex-direction: column;
+  width: min(760px, 92vw); max-width: 760px; max-height: 82vh;
+}
+.attach-preview-modal { width: min(680px, 92vw); max-width: 680px; }
+.note-preview-meta {
+  display: flex; align-items: center; gap: 10px;
+  padding: 8px 16px; border-bottom: 1px solid var(--border-soft);
+}
+.note-preview-body {
+  flex: 1 1 auto; min-height: 0; overflow: auto;
+  padding: 14px 18px;
+  font-size: 13px; line-height: 1.65;
+}
+.attach-preview-body {
+  flex: 1 1 auto; min-height: 0; overflow: auto;
+  padding: 14px 18px; display: flex; justify-content: center;
+}
+.attach-preview-body img {
+  max-width: 100%; max-height: 60vh; object-fit: contain;
+  border: 1px solid var(--border); border-radius: 8px;
+}
+.attach-preview-file { display: flex; flex-direction: column; gap: 8px; width: 100%; }
+.attach-preview-file-name { font-size: 14px; font-weight: 600; color: var(--text); word-break: break-all; }
+.attach-preview-file-path {
+  font-family: var(--font-mono); font-size: 12px; color: var(--text-dim);
+  word-break: break-all;
+}
+
+/* ============================================================================
+   便签页 · 左侧文件夹列表整块包裹；数字不再画圆圈
+   ----------------------------------------------------------------------------
+   列表本身是一块面板（圆角 + 边框 + 面板底色），条目仍是原有 hover/选中态；
+   右侧计数只保留文字，不再用胶囊底。窄屏折行时同一块面板继续生效。
+   ============================================================================ */
+.notes-dir-nav {
+  padding: 8px;
+  border: 1px solid var(--border);
+  border-radius: var(--radius-card);
+  background: var(--bg-panel);
+  box-shadow: var(--shadow-card);
+}
+.notes-dir-nav .dir-group-count {
+  min-width: 0;
+  padding: 0;
+  border: 0;
+  border-radius: 0;
+  background: transparent;
+  color: var(--fg-3);
+  line-height: inherit;
+}
+.notes-dir-nav button.on .dir-group-count { color: var(--accent-ink); }

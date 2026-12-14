@@ -1,4 +1,4 @@
-import { mkdirSync, readFileSync, writeFileSync } from 'fs'
+import { mkdirSync, readFileSync, renameSync, rmSync, writeFileSync } from 'fs'
 import { join } from 'path'
 import { getDataDirectory } from './dataDirectory'
 import type { AppConfig } from '../../shared/types'
@@ -24,7 +24,19 @@ export function loadConfig(): AppConfig {
 export function saveConfig(cfg: AppConfig): AppConfig {
   const p = configPath()
   mkdirSync(join(p, '..'), { recursive: true })
-  writeFileSync(p, JSON.stringify(cfg, null, 2), 'utf-8')
+  // 先写同目录临时文件再 rename 覆盖：进程中途被杀或磁盘写失败时，不会留下半截 JSON 把配置整体读坏
+  const tmp = p + '.tmp'
+  try {
+    writeFileSync(tmp, JSON.stringify(cfg, null, 2), 'utf-8')
+    renameSync(tmp, p)
+  } catch (error) {
+    try {
+      rmSync(tmp, { force: true })
+    } catch {
+      // 临时文件清理失败不能覆盖原始写入错误
+    }
+    throw error
+  }
   cache = cfg
   return cfg
 }

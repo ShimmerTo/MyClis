@@ -3,3 +3,4 @@ export { ApprovalContent, ApprovalView, formatLocalDate, isExpired, useApprovalC
 export type { ApprovalContentProps, ApprovalViewModel } from './ApprovalContent'
 export { ApprovalDialog, ModalFrame } from './ApprovalDialog'
 export { ApprovalHost } from './ApprovalHost'
+export { ApprovalFloatBanner } from './ApprovalFloatBanner'

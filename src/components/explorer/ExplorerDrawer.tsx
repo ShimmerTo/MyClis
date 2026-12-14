@@ -225,22 +225,9 @@ export function ExplorerDrawer({ workDir, session }: Props): JSX.Element | null 
   )
 }
 
-/**
- * 资源管理器右侧停靠面板内容组件：
- * 将文件树与代码预览直接嵌入右侧面板，支持内部拖拽调宽左右比例、快速文件定位与整屏铺满查看。
- */
-export function ExplorerDockContent({
-  workDir,
-  session,
-  onClose
-}: {
-  workDir: string
-  session: ReturnType<typeof useExplorer>
-  onClose: () => void
-}): JSX.Element {
+/** 目录树 + 分隔条 + 预览：停靠态与整屏态共用同一套内部布局 */
+function ExplorerMain({ workDir, session }: Props): JSX.Element {
   const {
-    maximized,
-    setMaximized,
     selectedPath,
     content,
     isLoadingContent,
@@ -257,9 +244,7 @@ export function ExplorerDockContent({
     locateAndSelect,
     refreshTree
   } = session
-
   const activeRoot = rootDir || workDir
-  const rootName = dirBaseName(activeRoot)
 
   const startSplitResize = (e: ReactPointerEvent<HTMLDivElement>): void => {
     e.preventDefault()
@@ -278,7 +263,59 @@ export function ExplorerDockContent({
   }
 
   return (
-    <div className={`dock-content explorer-dock${maximized ? ' is-maximized' : ''}`}>
+    <div className="explorer-dock-body">
+      <div className="explorer-left-tree" style={{ width: `${treeWidth}px` }}>
+        <ExplorerTree
+          treeData={treeData}
+          expandedDirs={expandedDirs}
+          selectedPath={selectedPath}
+          revealPath={reveal.path}
+          revealSeq={reveal.seq}
+          filterKeyword={filterKeyword}
+          onFilterChange={setFilterKeyword}
+          onToggleExpand={toggleExpand}
+          onSelectFile={selectFile}
+          onRefresh={refreshTree}
+        />
+      </div>
+      <div
+        className="explorer-split-resizer"
+        onPointerDown={startSplitResize}
+        title="拖动调整树与预览宽度"
+      />
+      <div className="explorer-right-preview">
+        <ExplorerPreview
+          workDir={activeRoot}
+          filePath={selectedPath}
+          content={content}
+          isLoading={isLoadingContent}
+          onNavigateFile={(target) => void locateAndSelect(target)}
+        />
+      </div>
+    </div>
+  )
+}
+
+/**
+ * 资源管理器右侧停靠面板内容组件：
+ * 文件树与预览嵌入右侧面板，整屏查看由工作台层级的 ExplorerMaxDrawer 负责。
+ */
+export function ExplorerDockContent({
+  workDir,
+  session,
+  onClose
+}: {
+  workDir: string
+  session: ReturnType<typeof useExplorer>
+  onClose: () => void
+}): JSX.Element {
+  const { setMaximized, selectedPath, rootDir } = session
+
+  const activeRoot = rootDir || workDir
+  const rootName = dirBaseName(activeRoot)
+
+  return (
+    <div className="dock-content explorer-dock">
       <header className="dock-head explorer-dock-head">
         <div className="dock-head-title explorer-dock-title">
           <svg className="explorer-title-icon" width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.8">
@@ -293,24 +330,15 @@ export function ExplorerDockContent({
         <button
           type="button"
           className="dock-tool-btn"
-          title={maximized ? '还原浮窗宽度' : '最大化铺满'}
-          onClick={() => setMaximized(!maximized)}
+          title="整屏查看"
+          onClick={() => setMaximized(true)}
         >
-          {maximized ? (
-            <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2">
-              <polyline points="4 14 10 14 10 20" />
-              <polyline points="20 10 14 10 14 4" />
-              <line x1="14" y1="10" x2="21" y2="3" />
-              <line x1="3" y1="21" x2="10" y2="14" />
-            </svg>
-          ) : (
-            <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2">
-              <polyline points="15 3 21 3 21 9" />
-              <polyline points="9 21 3 21 3 15" />
-              <line x1="21" y1="3" x2="14" y2="10" />
-              <line x1="3" y1="21" x2="10" y2="14" />
-            </svg>
-          )}
+          <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2">
+            <polyline points="15 3 21 3 21 9" />
+            <polyline points="9 21 3 21 3 15" />
+            <line x1="21" y1="3" x2="14" y2="10" />
+            <line x1="3" y1="21" x2="10" y2="14" />
+          </svg>
         </button>
         <button
           type="button"
@@ -321,36 +349,67 @@ export function ExplorerDockContent({
           ✕
         </button>
       </header>
-      <div className="dock-body explorer-dock-body">
-        <div className="explorer-left-tree" style={{ width: `${treeWidth}px` }}>
-          <ExplorerTree
-            treeData={treeData}
-            expandedDirs={expandedDirs}
-            selectedPath={selectedPath}
-            revealPath={reveal.path}
-            revealSeq={reveal.seq}
-            filterKeyword={filterKeyword}
-            onFilterChange={setFilterKeyword}
-            onToggleExpand={toggleExpand}
-            onSelectFile={selectFile}
-            onRefresh={refreshTree}
-          />
-        </div>
-        <div
-          className="explorer-split-resizer"
-          onPointerDown={startSplitResize}
-          title="拖动调整树与预览宽度"
-        />
-        <div className="explorer-right-preview">
-          <ExplorerPreview
-            workDir={activeRoot}
-            filePath={selectedPath}
-            content={content}
-            isLoading={isLoadingContent}
-            onNavigateFile={(target) => void locateAndSelect(target)}
-          />
-        </div>
-      </div>
+      <ExplorerMain workDir={workDir} session={session} />
     </div>
+  )
+}
+
+/**
+ * 资源管理器整屏面板：渲染在工作台层级（与输出/变更整屏同一口径），
+ * 由 .workbench 这个定位祖先天生让开左侧主菜单。
+ */
+export function ExplorerMaxDrawer({
+  workDir,
+  session,
+  onClose
+}: {
+  workDir: string
+  session: ReturnType<typeof useExplorer>
+  /** 整体关闭：清掉整屏态与打开态，停靠面板一并收起 */
+  onClose: () => void
+}): JSX.Element | null {
+  const { open, maximized, setMaximized, selectedPath, rootDir } = session
+  if (!open || !maximized) return null
+
+  const activeRoot = rootDir || workDir
+  const rootName = dirBaseName(activeRoot)
+
+  return (
+    <section className="explorer-max">
+      <header className="dock-head explorer-max-head">
+        <div className="dock-head-title explorer-dock-title">
+          <svg className="explorer-title-icon" width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.8">
+            <path d="M22 19a2 2 0 0 1-2 2H4a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h5l2 3h9a2 2 0 0 1 2 2z" />
+          </svg>
+          <b>资源管理器</b>
+          <span className="hint" title={activeRoot}>
+            / {rootName}{selectedPath ? ` / ${selectedPath}` : ''}
+          </span>
+        </div>
+        <span className="spacer" />
+        <button
+          type="button"
+          className="dock-tool-btn"
+          title="还原到右侧面板"
+          onClick={() => setMaximized(false)}
+        >
+          <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2">
+            <polyline points="4 14 10 14 10 20" />
+            <polyline points="20 10 14 10 14 4" />
+            <line x1="14" y1="10" x2="21" y2="3" />
+            <line x1="3" y1="21" x2="10" y2="14" />
+          </svg>
+        </button>
+        <button
+          type="button"
+          className="dock-tool-btn close"
+          title="关闭资源管理器"
+          onClick={onClose}
+        >
+          ✕
+        </button>
+      </header>
+      <ExplorerMain workDir={workDir} session={session} />
+    </section>
   )
 }

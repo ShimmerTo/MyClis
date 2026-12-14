@@ -1,4 +1,5 @@
-import { useEffect, useMemo, useState } from 'react'
+import { useEffect, useMemo, useRef, useState } from 'react'
+import type { ComponentPropsWithoutRef } from 'react'
 import ReactMarkdown, { defaultUrlTransform } from 'react-markdown'
 import remarkGfm from 'remark-gfm'
 import type { Components } from 'react-markdown'
@@ -111,6 +112,81 @@ function MarkdownImage({ src, alt, resolve, onZoom }: MarkdownImageProps): JSX.E
   )
 }
 
+interface MarkdownPreProps extends ComponentPropsWithoutRef<'pre'> {
+  node?: unknown
+}
+
+function MarkdownPre({ children, className, node: _node, ...rest }: MarkdownPreProps): JSX.Element {
+  const preRef = useRef<HTMLPreElement>(null)
+  const [copied, setCopied] = useState(false)
+  const timerRef = useRef<number | null>(null)
+  const mountedRef = useRef(true)
+
+  useEffect(() => {
+    mountedRef.current = true
+    return () => {
+      mountedRef.current = false
+      if (timerRef.current !== null) window.clearTimeout(timerRef.current)
+    }
+  }, [])
+
+  const handleCopy = (event: React.MouseEvent): void => {
+    // 拦截冒泡，避免外层（如便签正文点击进编辑、图片点击等）响应
+    event.stopPropagation()
+    const text = preRef.current?.querySelector('code')?.innerText ?? preRef.current?.innerText ?? ''
+    if (!text || !navigator.clipboard?.writeText) return
+    navigator.clipboard
+      .writeText(text)
+      .then(() => {
+        if (!mountedRef.current) return
+        setCopied(true)
+        if (timerRef.current !== null) window.clearTimeout(timerRef.current)
+        timerRef.current = window.setTimeout(() => {
+          if (mountedRef.current) setCopied(false)
+        }, 2000)
+      })
+      .catch(() => {
+        // 剪贴板异常时不抛出未捕获错误
+      })
+  }
+
+  return (
+    <div className="md-code-wrap">
+      <button
+        type="button"
+        className={`md-code-copy-btn ${copied ? 'is-copied' : ''}`}
+        onClick={handleCopy}
+        onKeyDown={(event) => {
+          // 拦截键盘冒泡，防触发父级 role="button" 的回车/空格
+          event.stopPropagation()
+        }}
+        title={copied ? '已复制到剪贴板' : '复制代码'}
+        aria-label={copied ? '已复制' : '复制代码'}
+      >
+        {copied ? (
+          <>
+            <svg viewBox="0 0 24 24" width="12" height="12" fill="none" stroke="currentColor" strokeWidth="2.5" strokeLinecap="round" strokeLinejoin="round">
+              <polyline points="20 6 9 17 4 12" />
+            </svg>
+            <span className="md-code-copy-text">已复制</span>
+          </>
+        ) : (
+          <>
+            <svg viewBox="0 0 24 24" width="12" height="12" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round">
+              <rect x="9" y="9" width="13" height="13" rx="2" ry="2" />
+              <path d="M5 15H4a2 2 0 0 1-2-2V4a2 2 0 0 1 2-2h9a2 2 0 0 1 2 2v1" />
+            </svg>
+            <span className="md-code-copy-text">复制</span>
+          </>
+        )}
+      </button>
+      <pre ref={preRef} className={className} {...rest}>
+        {children}
+      </pre>
+    </div>
+  )
+}
+
 /** 正文属于用户或 CLI 内容：只放行 http(s) 外链，其余链接点击无效 */
 function buildComponents(
   resolveImage?: (src: string) => Promise<string | undefined>,
@@ -130,7 +206,11 @@ function buildComponents(
       </a>
     ),
     // 本地图片只能经主进程读成 dataUrl；没有解析能力时保留占位
-    img: ({ src, alt }) => <MarkdownImage src={src} alt={alt} resolve={resolveImage} onZoom={onZoom} />
+    img: ({ src, alt }) => <MarkdownImage src={src} alt={alt} resolve={resolveImage} onZoom={onZoom} />,
+    // 代码块：右上角浮动紧凑复制按钮，支持悬停显示与一键复制。
+    // 直接传组件引用而不是内联箭头函数：components 重建时不会产生新的组件类型，
+    // 避免每个代码块被整体重挂载（复制态被重置、effect 重复执行）。
+    pre: MarkdownPre
   }
 }
 

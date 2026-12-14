@@ -17,37 +17,19 @@
   position: relative;
 }
 
-.approval-slot {
-  position: absolute;
-  z-index: 20;
-  bottom: 12px;
-  left: 12px;
-  right: 12px;
-  max-height: calc(100% - 24px);
-  display: flex;
-  justify-content: center;
-  align-items: flex-end;
-  gap: 12px;
-  pointer-events: none;
-}
-
-.approval-slot > * {
-  pointer-events: auto;
-}
-
-/* SSH 待办图标：卡片右上角那几枚，0 条不渲染 */
+/* SSH 待办红点：卡片右上角那几枚，0 条不渲染。按钮本身只留点击热区，红点由 .ssh-badge-dot 画 */
 .ssh-badge,
 .wb-tab-approval {
   flex: 0 0 auto;
   display: inline-flex;
   align-items: center;
-  gap: 2px;
-  height: 18px;
-  padding: 0 3px;
+  justify-content: center;
+  width: 14px;
+  height: 14px;
+  padding: 0;
   border: 0;
-  border-radius: 4px;
+  border-radius: 50%;
   background: transparent;
-  color: var(--warn);
   -webkit-app-region: no-drag;
 }
 
@@ -57,9 +39,11 @@
   border: 0;
 }
 
-.ssh-badge-count {
-  font-size: 10px;
-  line-height: 1;
+.ssh-badge-dot {
+  width: 7px;
+  height: 7px;
+  border-radius: 50%;
+  background: var(--danger, #d94a4a);
 }
 
 .ssh-card-badges {
@@ -67,4 +51,19 @@
   align-items: center;
   gap: 2px;
   margin-left: auto;
+}
+
+/* 窗口栏终端按钮：左下角叠加 SSH + Database 合并待审批红点（0 条时组件不渲染） */
+.window-control-term-wrap {
+  position: relative;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  height: 100%;
+}
+
+.window-control-term-wrap .window-control-approval {
+  position: absolute;
+  left: 0;
+  bottom: 2px;
 }

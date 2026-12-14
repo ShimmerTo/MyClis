@@ -18,7 +18,13 @@ import {
   REVIEWER_WIDTH_MAX,
   DOCK_WIDTH_MIN,
   DOCK_WIDTH_MAX,
-  DOCK_WIDTH_DEFAULT
+  DOCK_WIDTH_DEFAULT,
+  UI_ZOOM_MIN,
+  UI_ZOOM_MAX,
+  UI_ZOOM_DEFAULT,
+  CONTEXT_WINDOW_MIN,
+  CONTEXT_WINDOW_MAX,
+  PALETTES
 } from '../../shared/types'
 import type {
   AppConfig,
@@ -38,9 +44,16 @@ import type {
   LaunchConfig,
   MemoryConfig,
   MemoryFeedbackConfig,
+  MemoryPromptConfig,
+  MobileConfig,
+  MobileTunnelConfig,
+  NotificationConfig,
+  NotifyLastTarget,
+  NotifyRobotConfig,
   ReviewerLayout,
   ReviewerSizeMode,
   SkillPrompts,
+  ThemePalette,
   UiConfig,
   WorkDirGroup
 } from '../../shared/types'
@@ -48,18 +61,34 @@ import { DEFAULT_COMMANDS, DEFAULT_INJECTIONS } from '../../shared/skillPrompts'
 import { normalizePromptRefList } from '../../shared/flow'
 
 /** 可配置模型清单的 CLI 类型（也是 CliModelLists 的全部键） */
-export const CLI_IDS: CliId[] = ['codex', 'qoder', 'codebuddy', 'pi', 'agy']
+export const CLI_IDS: CliId[] = ['codex', 'qoder', 'qodercn', 'codebuddy', 'pi', 'agy']
 const CLI_ID_SET = new Set<CliId>(CLI_IDS)
 
 /** 单个 CLI 类型的模型清单上限，挡住粘贴整份目录之类的误操作 */
 const MODELS_PER_CLI = 100
 const MODEL_LENGTH = 120
+/** 记忆提示词模板的单段长度上限：留空 = 内置正文，超限视为误粘贴 */
+const MEMORY_PROMPT_MAX_CHARS = 20000
 
-const EMPTY_MODELS: CliModelLists = { codex: [], qoder: [], codebuddy: [], pi: [], agy: [] }
+const EMPTY_MODELS: CliModelLists = { codex: [], qoder: [], qodercn: [], codebuddy: [], pi: [], agy: [] }
 
 /** 每个 CLI 的工具审批缺省都允许放行 */
-const HOOK_APPROVE_ALL: Record<CliId, boolean> = { codex: true, qoder: true, codebuddy: true, pi: true, agy: true }
-const HOOK_APPROVE_NONE: Record<CliId, boolean> = { codex: false, qoder: false, codebuddy: false, pi: false, agy: false }
+const HOOK_APPROVE_ALL: Record<CliId, boolean> = {
+  codex: true,
+  qoder: true,
+  qodercn: true,
+  codebuddy: true,
+  pi: true,
+  agy: true
+}
+const HOOK_APPROVE_NONE: Record<CliId, boolean> = {
+  codex: false,
+  qoder: false,
+  qodercn: false,
+  codebuddy: false,
+  pi: false,
+  agy: false
+}
 
 /**
  * 内置默认模型清单：命令行里真正认的 model id，不是面板上的显示名。
@@ -69,6 +98,7 @@ const HOOK_APPROVE_NONE: Record<CliId, boolean> = { codex: false, qoder: false, 
 const DEFAULT_MODELS: CliModelLists = {
   codex: [],
   qoder: [],
+  qodercn: [],
   pi: [],
   agy: [
     'gemini-3.8-flash-high',
@@ -97,6 +127,9 @@ const DEFAULT_MODELS: CliModelLists = {
   ]
 }
 
+/** 品牌色默认值：取 PALETTES 的第一套（rose），避免字面量在两处各写一遍 */
+const DEFAULT_PALETTE: ThemePalette = PALETTES[0].id
+
 export const DEFAULT_CONFIG: AppConfig = {
   workDirs: [],
   workDirGroups: [],
@@ -120,6 +153,7 @@ export const DEFAULT_CONFIG: AppConfig = {
     flowNodeTimeoutMinutes: DEFAULT_FLOW_NODE_TIMEOUT_MINUTES
   },
   theme: 'dark',
+  palette: DEFAULT_PALETTE,
   ui: {
     reviewerLayout: 'pane',
     horizontalWidthMode: 'fixed',
@@ -137,10 +171,20 @@ export const DEFAULT_CONFIG: AppConfig = {
     diffMode: 'unified',
     statusBarMode: 'always',
     // 缺省开：CLI 产出文档时自动展开输出抽屉并定位到它
-    autoOpenOutput: true
+    autoOpenOutput: true,
+    // 缺省不最大化：浮窗默认停靠/底部抽屉，用户最大化过才记住
+    floatMaximized: false,
+    // 界面缩放缺省 100%：与 Chromium 原始大小一致
+    zoom: UI_ZOOM_DEFAULT
   },
   notes: { panelMode: 'pinned', selectionCaptureEnabled: false, windowPinned: false },
-  notifications: { cliIdle: true },
+  notifications: {
+    cliIdle: true,
+    taskStart: true,
+    taskEnd: true,
+    dingtalk: { enabled: false, appId: '', appSecret: '', target: '', targetType: 'group' },
+    feishu: { enabled: false, appId: '', appSecret: '', target: '', targetType: 'group' }
+  },
   preventSleep: true,
   // 缺省开：托管 hook 只往 CLI 用户配置里追加指向本应用脚本的条目，卸载按同一标记摘干净；
   // 每个 CLI 的工具审批缺省都自动同意（认不到裁决的那几家由运行时拦下）
@@ -152,7 +196,10 @@ export const DEFAULT_CONFIG: AppConfig = {
   // CLI 编排画布：默认一张都没有，用户在设置页新建
   flows: [],
   // CLI 团队：默认一个都没有，用户在设置页新建
-  teams: []
+  teams: [],
+  // 手机端独立服务：默认开、固定端口、口令首次启动生成后落盘
+  // 内网穿透缺省关：只有用户点了「安装」并在设置页勾选随应用启动才会自动跑
+  mobile: { port: 8788, host: '', token: '', enabled: true, tunnel: { enabled: false } }
 }
 
 /** 保存前的结构校验；返回错误消息列表（空 = 通过） */
@@ -243,6 +290,22 @@ export function validateAppConfig(cfg: AppConfig): string[] {
     ids.add(item.id)
     if (!CLI_ID_SET.has(item.cli)) errors.push(`CLI 设置第 ${i + 1} 项类型无效`)
     if (!item.permissionMode?.trim()) errors.push(`CLI 设置第 ${i + 1} 项未选择运行权限`)
+    if (item.reasoningEffort !== undefined) {
+      if (typeof item.reasoningEffort !== 'string' || !item.reasoningEffort.trim()) {
+        errors.push(`CLI 设置第 ${i + 1} 项的思考强度为空`)
+      } else if (item.reasoningEffort.length > 32) {
+        errors.push(`CLI 设置第 ${i + 1} 项的思考强度超过 32 字符`)
+      }
+    }
+    if (item.contextWindow !== undefined) {
+      if (!Number.isSafeInteger(item.contextWindow) ||
+        item.contextWindow < CONTEXT_WINDOW_MIN ||
+        item.contextWindow > CONTEXT_WINDOW_MAX) {
+        errors.push(
+          `CLI 设置第 ${i + 1} 项的上下文长度必须是 ${CONTEXT_WINDOW_MIN}~${CONTEXT_WINDOW_MAX} 之间的整数`
+        )
+      }
+    }
   }
 
   const checkRefs = (refs: string[], label: string): void => {
@@ -321,9 +384,27 @@ export function validateAppConfig(cfg: AppConfig): string[] {
   }
   if (!injectionKinds.has('present')) errors.push('缺少内置默认注入：present')
 
-  // AI 自主评价只剩开关：评价内容由 AI 在任务结束时列出本轮用到的踩坑条目，不再逐项打分
+  // AI 自主总结与评价是两个独立开关；旧配置缺 autoSummary 时按默认开启，不因此判为无效
   if (typeof cfg.memory?.feedback?.enabled !== 'boolean') {
     errors.push('AI 自主评价开关无效')
+  }
+  const feedbackAutoSummary = cfg.memory?.feedback?.autoSummary
+  if (feedbackAutoSummary !== undefined && typeof feedbackAutoSummary !== 'boolean') {
+    errors.push('AI 自主总结开关无效')
+  }
+  // 记忆提示词模板：留空表示用内置正文；超长上限挡住误粘贴整份文档
+  const promptChecks: Array<[keyof MemoryPromptConfig, string]> = [
+    ['write', '记忆写入引导'],
+    ['autoSummary', 'AI 自主总结协议'],
+    ['feedback', 'AI 自主评价协议']
+  ]
+  for (const [key, label] of promptChecks) {
+    const value = cfg.memory?.prompts?.[key]
+    if (value !== undefined && typeof value !== 'string') {
+      errors.push(`${label}提示词无效`)
+    } else if (typeof value === 'string' && value.length > MEMORY_PROMPT_MAX_CHARS) {
+      errors.push(`${label}提示词不能超过 ${MEMORY_PROMPT_MAX_CHARS} 字`)
+    }
   }
 
   const timeout = cfg.review?.childTimeoutMinutes
@@ -383,6 +464,21 @@ export function validateAppConfig(cfg: AppConfig): string[] {
     errors.push('终端侧边栏展开方式无效')
   }
   if (typeof cfg.ui?.autoOpenOutput !== 'boolean') errors.push('产出自动弹窗开关无效')
+  if (typeof cfg.ui?.floatMaximized !== 'boolean') errors.push('浮窗最大化默认值无效')
+  const zoom = cfg.ui?.zoom
+  if (!Number.isInteger(zoom) || zoom < UI_ZOOM_MIN || zoom > UI_ZOOM_MAX) {
+    errors.push(`界面缩放需为 ${UI_ZOOM_MIN} ~ ${UI_ZOOM_MAX} 的整数（%）`)
+  }
+
+  // 手机端服务：端口/开关类型要挡住；自定义域名带 scheme 或端口时由 normalizeMobile 清空，不在此重复拦
+  const mobile = cfg.mobile
+  if (!Number.isInteger(mobile?.port) || (mobile?.port ?? 0) < 1024 || (mobile?.port ?? 0) > 65535) {
+    errors.push('手机端端口需在 1024 ~ 65535 之间')
+  }
+  if (typeof mobile?.host !== 'string') errors.push('手机端自定义域名无效')
+  if (typeof mobile?.token !== 'string') errors.push('手机端访问口令无效')
+  if (typeof mobile?.enabled !== 'boolean') errors.push('手机端服务开关无效')
+  if (typeof mobile?.tunnel?.enabled !== 'boolean') errors.push('内网穿透自动运行开关无效')
 
   if (cfg.notes?.panelMode !== 'pinned' && cfg.notes?.panelMode !== 'blur') {
     errors.push('便签浮窗行为无效')
@@ -496,6 +592,12 @@ function normalizeDockWidth(value: unknown): number {
   return Math.round(Math.min(DOCK_WIDTH_MAX, Math.max(DOCK_WIDTH_MIN, value)))
 }
 
+/** 界面缩放（%）：缺省或不合法回落到 100，越界夹回区间（运行时换算也走这一套口径） */
+export function normalizeUiZoom(value: unknown): number {
+  if (typeof value !== 'number' || !Number.isFinite(value)) return UI_ZOOM_DEFAULT
+  return Math.round(Math.min(UI_ZOOM_MAX, Math.max(UI_ZOOM_MIN, value)))
+}
+
 /** 停靠面板展开项：只认白名单键 */
 function normalizeDockPanel(value: unknown): DockPanelKey | null {
   if (
@@ -509,6 +611,11 @@ function normalizeDockPanel(value: unknown): DockPanelKey | null {
     return value
   }
   return null
+}
+
+/** 品牌色归一化：只认白名单里的 id，非法/缺失/旧配置没有该字段一律回落到默认 rose */
+function normalizePalette(value: unknown): ThemePalette {
+  return PALETTES.some((p) => p.id === value) ? (value as ThemePalette) : DEFAULT_PALETTE
 }
 
 /** 界面配置：旧配置缺字段按默认值补，越界的尺寸夹回区间，不把坏值写回磁盘 */
@@ -545,7 +652,31 @@ function normalizeUi(raw: Partial<UiConfig> | undefined): UiConfig {
     // 旧配置没有这个字段：缺省常驻（与改动前的行为一致）
     statusBarMode: src.statusBarMode === 'hidden' || src.statusBarMode === 'hover' ? src.statusBarMode : 'always',
     // 旧配置没有这个字段：缺省自动弹出输出抽屉
-    autoOpenOutput: src.autoOpenOutput !== false
+    autoOpenOutput: src.autoOpenOutput !== false,
+    // 旧配置没有这个字段：缺省浮窗不最大化，与改动前一致
+    floatMaximized: src.floatMaximized === true,
+    // 旧配置没有这个字段：缺省 100%（改动前固定 110%，此处按需求调回原始大小）
+    zoom: normalizeUiZoom(src.zoom)
+  }
+}
+
+/** 手机端服务配置归一化：端口夹到合法区间，host 去掉非法字符，token 原样保留（不在这里生成） */
+function normalizeMobile(raw: Partial<MobileConfig> | undefined): MobileConfig {
+  const source = raw ?? {}
+  const port = typeof source.port === 'number' && Number.isFinite(source.port)
+    ? Math.round(Math.min(65535, Math.max(1024, source.port)))
+    : DEFAULT_CONFIG.mobile.port
+  // 自定义域名只作为链接文案：拒绝 scheme、端口、路径、空格与引号反斜杠百分号，避免拼出非法 URL
+  let host = typeof source.host === 'string' ? source.host.trim() : ''
+  if (/[/\\'"%:\s]/.test(host) || host.length > 253) host = ''
+  // 旧配置没有 tunnel 段：缺省不自动运行，避免升级后静默把服务暴露到公网
+  const tunnel = source.tunnel as Partial<MobileTunnelConfig> | undefined
+  return {
+    port,
+    host,
+    token: typeof source.token === 'string' ? source.token : '',
+    enabled: source.enabled !== false,
+    tunnel: { enabled: tunnel?.enabled === true }
   }
 }
 
@@ -567,18 +698,74 @@ function normalizeComputer(raw: Partial<ComputerConfig> | undefined): ComputerCo
   }
 }
 
+/** 最近收到的会话归一：id/type 不合法或 at 非有限数字时整条丢弃 */
+function normalizeLastTarget(raw: unknown): NotifyLastTarget | undefined {
+  if (typeof raw !== 'object' || raw === null) return undefined
+  const source = raw as Partial<NotifyLastTarget>
+  const id = typeof source.id === 'string' ? source.id.trim() : ''
+  if (!id) return undefined
+  if (source.type !== 'group' && source.type !== 'user') return undefined
+  if (typeof source.at !== 'number' || !Number.isFinite(source.at)) return undefined
+  const title = typeof source.title === 'string' ? source.title.trim() : ''
+  return {
+    id,
+    type: source.type,
+    title: title || undefined,
+    at: source.at
+  }
+}
+
+/** 单个机器人凭证与接收目标归一化；缺字段一律回落默认值 */
+function normalizeRobot(raw: unknown): NotifyRobotConfig {
+  const source = typeof raw === 'object' && raw !== null ? (raw as Partial<NotifyRobotConfig>) : {}
+  const text = (v: unknown): string => (typeof v === 'string' ? v.trim() : '')
+  return {
+    enabled: source.enabled === true,
+    appId: text(source.appId),
+    appSecret: text(source.appSecret),
+    target: text(source.target),
+    targetType: source.targetType === 'user' ? 'user' : 'group',
+    lastTarget: normalizeLastTarget(source.lastTarget)
+  }
+}
+
+/** 通知配置归一：读取配置与保存前共用，防止磁盘旧值或畸形 IPC 载荷落盘 */
+export function normalizeNotifications(raw: unknown): NotificationConfig {
+  const source = typeof raw === 'object' && raw !== null ? (raw as Partial<NotificationConfig>) : {}
+  return {
+    cliIdle: source.cliIdle !== false,
+    taskStart: source.taskStart !== false,
+    taskEnd: source.taskEnd !== false,
+    dingtalk: normalizeRobot(source.dingtalk),
+    feishu: normalizeRobot(source.feishu)
+  }
+}
+
 function normalizeMemory(raw?: unknown): MemoryConfig {
   const source = typeof raw === 'object' && raw !== null ? (raw as Partial<MemoryConfig>) : {}
   const feedback =
     typeof source.feedback === 'object' && source.feedback !== null
       ? (source.feedback as Partial<MemoryFeedbackConfig>)
       : {}
+  const prompts =
+    typeof source.prompts === 'object' && source.prompts !== null
+      ? (source.prompts as Partial<MemoryPromptConfig>)
+      : {}
+  // 注入正文按用户输入的原始排版保存，渲染注入时再压成单行（保留换行便于编辑）
+  const cleanPrompt = (value: unknown): string => (typeof value === 'string' ? value.trim() : '')
   return {
     enabled: source.enabled === true,
     globalDir: typeof source.globalDir === 'string' ? source.globalDir.trim() : '',
     projectRootDir: typeof source.projectRootDir === 'string' ? source.projectRootDir.trim() : '',
     feedback: {
-      enabled: feedback.enabled === true
+      enabled: feedback.enabled === true,
+      // 旧配置没有这一项：默认开启，避免升级后所有会话都停在待总结
+      autoSummary: feedback.autoSummary !== false
+    },
+    prompts: {
+      write: cleanPrompt(prompts.write),
+      autoSummary: cleanPrompt(prompts.autoSummary),
+      feedback: cleanPrompt(prompts.feedback)
     }
   }
 }
@@ -643,12 +830,19 @@ function normalizeFlows(value: unknown): FlowConfig[] {
           .map((target) => {
             const outputFile = typeof target.outputFile === 'string' ? target.outputFile.trim() : ''
             const promptRefs = normalizePromptRefList(target.promptRefs)
+            const contextWindow = typeof target.contextWindow === 'number' &&
+              Number.isSafeInteger(target.contextWindow) &&
+              target.contextWindow >= CONTEXT_WINDOW_MIN &&
+              target.contextWindow <= CONTEXT_WINDOW_MAX
+              ? target.contextWindow
+              : undefined
             return {
               id: target.id,
               profileId: target.profileId,
               prompt: typeof target.prompt === 'string' ? target.prompt : '',
               ...(outputFile ? { outputFile } : {}),
-              ...(promptRefs.length > 0 ? { promptRefs } : {})
+              ...(promptRefs.length > 0 ? { promptRefs } : {}),
+              ...(contextWindow !== undefined ? { contextWindow } : {})
             }
           })
         const { references, legacyRefs } = normalizeReferences(node.cli?.references)
@@ -816,7 +1010,16 @@ export function mergeConfig(raw: LegacyConfig | null): AppConfig {
     ...item,
     alias: typeof item.alias === 'string' ? item.alias : '',
     model: item.model ?? '',
-    permissionMode: item.permissionMode || 'default'
+    permissionMode: item.permissionMode || 'default',
+    reasoningEffort: typeof item.reasoningEffort === 'string' && item.reasoningEffort.trim()
+      ? item.reasoningEffort.trim()
+      : undefined,
+    contextWindow: typeof item.contextWindow === 'number' &&
+      Number.isSafeInteger(item.contextWindow) &&
+      item.contextWindow >= CONTEXT_WINDOW_MIN &&
+      item.contextWindow <= CONTEXT_WINDOW_MAX
+      ? item.contextWindow
+      : undefined
   }))
   const validIds = new Set(cliConfigs.map((x) => x.id))
   const workDirs = Array.isArray(raw.workDirs) ? raw.workDirs : []
@@ -850,17 +1053,26 @@ export function mergeConfig(raw: LegacyConfig | null): AppConfig {
   }
   const flows = normalizeFlows(raw.flows)
   const teams = normalizeTeams(raw.teams)
-  // 上次选中的编排 / 团队被删掉后清空，启动页自动回到普通会话；
-  // 两者互斥，编排优先，避免旧配置同时带两个值导致启动面板选中两种模式
+  // 上次选中的编排 / 团队被删掉后清空；两者可以共存，由 lastMode 决定启动页回填哪个
   const lastFlowId = typeof source.lastFlowId === 'string' &&
     flows.some((flow) => flow.id === source.lastFlowId)
     ? source.lastFlowId
     : undefined
-  const lastTeamId = !lastFlowId &&
-    typeof source.lastTeamId === 'string' &&
+  const lastTeamId = typeof source.lastTeamId === 'string' &&
     teams.some((team) => team.id === source.lastTeamId)
     ? source.lastTeamId
     : undefined
+  // 旧配置没有 lastMode：按原逻辑推断（有编排选编排，否则有团队选团队）
+  const savedMode = source.lastMode === 'normal' || source.lastMode === 'flow' || source.lastMode === 'team'
+    ? source.lastMode
+    : lastFlowId ? 'flow' : lastTeamId ? 'team' : 'normal'
+  // 选中的编排 / 团队已被删掉时，回落到仍可用的模式，避免启动页停在不可用的选项上
+  const lastMode: NonNullable<LaunchConfig['lastMode']> = savedMode === 'flow' && !lastFlowId
+    ? (lastTeamId ? 'team' : 'normal')
+    : savedMode === 'team' && !lastTeamId
+      ? (lastFlowId ? 'flow' : 'normal')
+      : savedMode
+  launch.lastMode = lastMode
   if (lastFlowId) launch.lastFlowId = lastFlowId
   if (lastTeamId) launch.lastTeamId = lastTeamId
   const legacyPrompts = raw.skillPrompts ?? {}
@@ -936,6 +1148,7 @@ export function mergeConfig(raw: LegacyConfig | null): AppConfig {
       flowNodeTimeoutMinutes: flowNodeTimeoutMinutes(raw.review?.flowNodeTimeoutMinutes)
     },
     theme: raw.theme ?? DEFAULT_CONFIG.theme,
+    palette: normalizePalette(raw.palette),
     ui: normalizeUi(raw.ui),
     notes: {
       panelMode: raw.notes?.panelMode === 'blur' ? 'blur' : 'pinned',
@@ -944,11 +1157,7 @@ export function mergeConfig(raw: LegacyConfig | null): AppConfig {
       selectionCaptureEnabled: false,
       windowPinned: raw.notes?.windowPinned === true
     },
-    notifications: {
-      ...DEFAULT_CONFIG.notifications,
-      ...(raw.notifications ?? {}),
-      cliIdle: raw.notifications?.cliIdle !== false
-    },
+    notifications: normalizeNotifications(raw.notifications),
     // 缺省 = 有任务在跑时不让系统睡
     preventSleep: raw.preventSleep !== false,
     agentHooks: normalizeAgentHooks(raw.agentHooks),
@@ -961,6 +1170,8 @@ export function mergeConfig(raw: LegacyConfig | null): AppConfig {
     computer: normalizeComputer(raw.computer),
     memory: normalizeMemory(raw.memory),
     flows,
-    teams
+    teams,
+    // 顶层新增段必须显式补：漏了应用重启后 loadConfig 会把手机端端口/口令/域名整段丢掉
+    mobile: normalizeMobile(raw.mobile)
   }
 }

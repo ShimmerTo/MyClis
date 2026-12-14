@@ -1,8 +1,9 @@
 import { useState } from 'react'
 import { TERMINALS, THEMES } from '@shared/types'
-import type { AppConfig, CliId, TerminalKind, ThemeKind } from '@shared/types'
+import type { AppConfig, CliId, TerminalKind, ThemeKind, ThemePalette } from '@shared/types'
 import { applyTheme, installedClis, saveConfig, useSettings } from '../store'
 import { SelectCombo } from '../components/SelectCombo'
+import { PalettePicker } from '../components/SettingsSections'
 
 interface Props {
   /** 引导完成：进入启动页 */
@@ -18,6 +19,7 @@ export default function WelcomePage({ onDone, onSettings }: Props): JSX.Element 
   const [cli, setCli] = useState<CliId | ''>('')
   const [shell, setShell] = useState<TerminalKind | ''>('')
   const [theme, setTheme] = useState<ThemeKind | ''>('')
+  const [palette, setPalette] = useState<ThemePalette | ''>('')
   const [err, setErr] = useState('')
   const [busy, setBusy] = useState(false)
 
@@ -30,6 +32,7 @@ export default function WelcomePage({ onDone, onSettings }: Props): JSX.Element 
   const pickCli = (cli || configuredMain?.cli || installed[0]?.id || 'qoder') as CliId
   const pickShell = shell || cfg.terminal
   const pickTheme = theme || cfg.theme
+  const pickPalette = palette || cfg.palette
   const ready = !!workDir && installed.some((c) => c.id === pickCli)
 
   const pickDir = async (create: boolean): Promise<void> => {
@@ -39,7 +42,12 @@ export default function WelcomePage({ onDone, onSettings }: Props): JSX.Element 
 
   const changeTheme = (t: ThemeKind): void => {
     setTheme(t)
-    applyTheme(t)
+    applyTheme(t, palette || cfg.palette)
+  }
+
+  const changePalette = (p: ThemePalette): void => {
+    setPalette(p)
+    applyTheme(pickTheme, p)
   }
 
   const finish = async (): Promise<void> => {
@@ -53,6 +61,7 @@ export default function WelcomePage({ onDone, onSettings }: Props): JSX.Element 
         workDirs: [workDir],
         terminal: pickShell,
         theme: pickTheme,
+        palette: pickPalette,
         cliConfigs: [{ id: profileId, cli: pickCli, alias: '', model: '', permissionMode: 'default' }],
         // 引导页建的第一个目录直接作为已选项目：进启动页就能启动，不用再点一次
         launch: { ...cfg.launch, mainCliId: profileId, workDirs: [workDir], workDir: workDir }
@@ -123,7 +132,7 @@ export default function WelcomePage({ onDone, onSettings }: Props): JSX.Element 
             ))}
           </div>
           {installed.length === 0 && (
-            <div className="empty">本机还没检测到可用的 CLI —— 先安装 codex / qoder / codebuddy / pi 任一，再点「重新检测」。</div>
+            <div className="empty">本机还没检测到可用的 CLI —— 先安装 codex / qoder / qoderclicn / codebuddy / pi 任一，再点「重新检测」。</div>
           )}
         </div>
 
@@ -146,6 +155,10 @@ export default function WelcomePage({ onDone, onSettings }: Props): JSX.Element 
               onChange={(val) => changeTheme(val as ThemeKind)}
               options={THEMES.map((t) => ({ value: t.id, label: t.label }))}
             />
+          </div>
+          <div className="row palette-row">
+            <label className="field">主题色</label>
+            <PalettePicker compact value={pickPalette} onChange={changePalette} />
           </div>
         </div>
 

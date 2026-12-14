@@ -65,7 +65,9 @@ function readTask(raw: unknown): ScheduledTask | null {
       ? (item.lastStatus as ScheduleRunStatus)
       : undefined,
     lastError: typeof item.lastError === 'string' ? item.lastError : undefined,
-    lastSessionId: typeof item.lastSessionId === 'string' ? item.lastSessionId : undefined
+    lastSessionId: typeof item.lastSessionId === 'string' ? item.lastSessionId : undefined,
+    // 旧数据没有这个字段：默认开，不改变原有任务「会话进待总结清单」的行为
+    memoryEnabled: item.memoryEnabled !== false
   }
 }
 
@@ -177,7 +179,8 @@ export class ScheduledTaskService {
       lastRunAt: existing?.lastRunAt,
       lastStatus: existing?.lastStatus,
       lastError: existing?.lastError,
-      lastSessionId: existing?.lastSessionId
+      lastSessionId: existing?.lastSessionId,
+      memoryEnabled: input.memoryEnabled !== false
     }
     if (task.enabled) {
       task.nextRunAt = nextRunAt(task, now)

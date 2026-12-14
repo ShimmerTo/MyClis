@@ -23,7 +23,6 @@ export interface MemorySnapshot {
   chars: number
   /** 是否因超过 SNAPSHOT_MAX_CHARS 被截断 */
   truncated: boolean
-  globalChars: number
   projectChars: number
 }
 
@@ -98,21 +97,20 @@ function loadEntries(
 /**
  * 构造启动快照。
  *
- * @param scope full = 全局 + 当前项目；global = 只注入全局层
+ * @param scope full = 用户画像 + 当前项目规则；user = 只注入用户画像
  *   （agy 的 rules 文件对该 CLI 所有会话生效，写入项目规则会污染其它项目）
  * @param preloaded 调用方已经读到的条目；传入时不再查库，页面概览一次读取即可复用
  */
 export function buildMemorySnapshot(
   cfg: AppConfig,
   workDir: string,
-  scope: 'full' | 'global' = 'full',
+  scope: 'full' | 'user' = 'full',
   preloaded?: MemoryEntry[]
 ): MemorySnapshot {
   const globalDir = resolveGlobalMemoryDir(cfg)
   const projectDir = scope === 'full' && workDir ? resolveProjectMemoryDir(cfg, workDir) : ''
   const entries = preloaded ?? loadEntries(cfg, globalDir, projectDir, workDir)
 
-  const globalText = entriesToText(entries.filter((entry) => entry.scope === 'global' && entry.kind === 'pitfall'))
   const projectText = projectDir
     ? entriesToText(entries.filter((entry) => entry.scope === 'project' && entry.kind === 'pitfall'))
     : ''
@@ -127,15 +125,14 @@ export function buildMemorySnapshot(
         : userTextRaw)
     : ''
 
-  if (!userText && !globalText && !projectText) {
-    return { text: '', chars: 0, truncated: false, globalChars: 0, projectChars: 0 }
+  if (!userText && !projectText) {
+    return { text: '', chars: 0, truncated: false, projectChars: 0 }
   }
 
   const sections = [SNAPSHOT_HEADER]
   if (userText) sections.push(`【用户画像】${userText}`)
-  if (globalText) sections.push(`【全局防错规则】${globalText}`)
   if (projectText) sections.push(`【项目防错规则】${projectText}`)
-  if (scope === 'global' && workDir) {
+  if (scope === 'user' && workDir) {
     sections.push('【项目防错规则】未在此处注入（避免影响其它项目）；需要时调用 /memory/context 查询当前项目规则。')
   }
 
@@ -146,7 +143,6 @@ export function buildMemorySnapshot(
       text: full,
       chars,
       truncated: false,
-      globalChars: Array.from(globalText).length,
       projectChars: Array.from(projectText).length
     }
   }
@@ -160,7 +156,6 @@ export function buildMemorySnapshot(
     text: `${head}${TRUNCATED_NOTE}`,
     chars,
     truncated: true,
-    globalChars: Array.from(globalText).length,
     projectChars: Array.from(projectText).length
   }
 }

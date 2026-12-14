@@ -1,4 +1,4 @@
-import { useMemo, useRef, useState } from 'react'
+import { useEffect, useMemo, useRef, useState } from 'react'
 import ReactMarkdown from 'react-markdown'
 import remarkGfm from 'remark-gfm'
 import type { ExplorerFileContent } from '@shared/types'
@@ -28,9 +28,43 @@ function fileNameOf(p: string): string {
 
 export function ExplorerPreview({ workDir, filePath, content, isLoading, onNavigateFile }: Props): JSX.Element {
   const [markdownMode, setMarkdownMode] = useState<'preview' | 'source'>('preview')
+  const [htmlMode, setHtmlMode] = useState<'preview' | 'source'>('preview')
   const [zoomImage, setZoomImage] = useState<string | null>(null)
+  /** 灯箱缩放：scale 为倍数，x/y 是拖动平移量 */
+  const [zoom, setZoom] = useState({ scale: 1, x: 0, y: 0 })
+  const lightboxRef = useRef<HTMLDivElement | null>(null)
+  const dragRef = useRef<{ x: number; y: number } | null>(null)
 
   const fileName = filePath ? fileNameOf(filePath) : ''
+  /** 当前文件的「预览/源码」视图：markdown 与 html 各记各的选择 */
+  const viewMode = content?.media === 'html' ? htmlMode : markdownMode
+  const switchViewMode = (mode: 'preview' | 'source'): void => {
+    if (content?.media === 'html') setHtmlMode(mode)
+    else setMarkdownMode(mode)
+  }
+
+  const openLightbox = (url: string): void => {
+    setZoom({ scale: 1, x: 0, y: 0 })
+    setZoomImage(url)
+  }
+
+  // 滚轮缩放必须用原生监听：React 的 wheel 是 passive，preventDefault 不生效会连带滚动外层
+  useEffect(() => {
+    if (!zoomImage) return
+    const el = lightboxRef.current
+    if (!el) return
+    const onWheel = (e: WheelEvent): void => {
+      e.preventDefault()
+      const factor = e.deltaY < 0 ? 1.12 : 1 / 1.12
+      setZoom((prev) => {
+        const next = Math.min(8, Math.max(0.2, prev.scale * factor))
+        // 回到 1 倍以内就顺手归位，避免缩小时图片漂出视野
+        return next <= 1 ? { scale: next, x: 0, y: 0 } : { ...prev, scale: next }
+      })
+    }
+    el.addEventListener('wheel', onWheel, { passive: false })
+    return () => el.removeEventListener('wheel', onWheel)
+  }, [zoomImage])
 
   // 复制文本内容
   const handleCopyContent = async (): Promise<void> => {
@@ -68,14 +102,17 @@ export function ExplorerPreview({ workDir, filePath, content, isLoading, onNavig
 
   const bodyRef = useRef<HTMLDivElement | null>(null)
   const findable = !!content && (
-    content.media === 'markdown' || content.media === 'code' || content.media === 'text'
+    content.media === 'markdown' ||
+    content.media === 'code' ||
+    content.media === 'text' ||
+    (content.media === 'html' && htmlMode === 'source')
   )
   // hooks 必须放在 empty / loading 两个提前 return 之前，否则文件切换时查找状态会错位
   const find = useTextFind(bodyRef, {
     enabled: findable && !isLoading,
     filePath,
     content: content?.text,
-    mode: markdownMode
+    mode: viewMode
   })
 
   if (!filePath) {
@@ -114,21 +151,21 @@ export function ExplorerPreview({ workDir, filePath, content, isLoading, onNavig
           {content?.truncated ? <span className="explorer-file-truncated" title="文件超过 2MB，仅展示前面部分内容">已截断</span> : null}
         </div>
         <div className="explorer-preview-actions">
-          {content?.media === 'markdown' && (
+          {(content?.media === 'markdown' || content?.media === 'html') && (
             <div className="explorer-mode-switch">
               <button
                 type="button"
-                className={`explorer-pill-btn${markdownMode === 'preview' ? ' is-active' : ''}`}
-                onClick={() => setMarkdownMode('preview')}
-                title="富文本渲染视图"
+                className={`explorer-pill-btn${viewMode === 'preview' ? ' is-active' : ''}`}
+                onClick={() => switchViewMode('preview')}
+                title={content.media === 'html' ? '在页面中渲染 HTML 效果' : '富文本渲染视图'}
               >
                 预览
               </button>
               <button
                 type="button"
-                className={`explorer-pill-btn${markdownMode === 'source' ? ' is-active' : ''}`}
-                onClick={() => setMarkdownMode('source')}
-                title="原始 Markdown 源码"
+                className={`explorer-pill-btn${viewMode === 'source' ? ' is-active' : ''}`}
+                onClick={() => switchViewMode('source')}
+                title={content.media === 'html' ? 'HTML 源码' : '原始 Markdown 源码'}
               >
                 源码
               </button>
@@ -272,8 +309,21 @@ export function ExplorerPreview({ workDir, filePath, content, isLoading, onNavig
           </div>
         )}
 
-        {/* 2. 代码 / Markdown 源码 / 文本 (带行号显示) */}
+        {/* 2. HTML 页面渲染：sandbox 内跑脚本，同目录 css/图片经预览协议加载 */}
+        {content?.media === 'html' && htmlMode === 'preview' && content.url && (
+          <div className="explorer-html-view">
+            <iframe
+              src={content.url}
+              title={fileName}
+              className="explorer-html-frame"
+              sandbox="allow-scripts"
+            />
+          </div>
+        )}
+
+        {/* 3. 代码 / Markdown 源码 / HTML 源码 / 文本 (带行号显示) */}
         {((content?.media === 'markdown' && markdownMode === 'source') ||
+          (content?.media === 'html' && htmlMode === 'source') ||
           content?.media === 'code' ||
           content?.media === 'text') && (
           <div className="explorer-code-view">
@@ -296,7 +346,7 @@ export function ExplorerPreview({ workDir, filePath, content, isLoading, onNavig
               alt={fileName}
               className="explorer-preview-img"
               title="点击查看高清大图"
-              onClick={() => setZoomImage(content.dataUrl || null)}
+              onClick={() => content.dataUrl && openLightbox(content.dataUrl)}
             />
           </div>
         )}
@@ -326,11 +376,42 @@ export function ExplorerPreview({ workDir, filePath, content, isLoading, onNavig
         )}
       </div>
 
-      {/* 图片放大遮罩层 (Lightbox) */}
+      {/* 图片放大遮罩层 (Lightbox)：滚轮缩放、拖动平移、双击复位 */}
       {zoomImage && (
-        <div className="explorer-lightbox-backdrop" onClick={() => setZoomImage(null)}>
-          <div className="explorer-lightbox-content" onClick={(e) => e.stopPropagation()}>
-            <img src={zoomImage} alt="高清放大视图" className="explorer-lightbox-img" />
+        <div className="explorer-lightbox-backdrop" ref={lightboxRef} onClick={() => setZoomImage(null)}>
+          <div
+            className="explorer-lightbox-content"
+            onClick={(e) => e.stopPropagation()}
+            onPointerDown={(e) => {
+              if (e.button !== 0 || zoom.scale <= 1) return
+              e.currentTarget.setPointerCapture(e.pointerId)
+              dragRef.current = { x: e.clientX, y: e.clientY }
+            }}
+            onPointerMove={(e) => {
+              const start = dragRef.current
+              if (!start) return
+              const dx = e.clientX - start.x
+              const dy = e.clientY - start.y
+              dragRef.current = { x: e.clientX, y: e.clientY }
+              setZoom((prev) => ({ ...prev, x: prev.x + dx, y: prev.y + dy }))
+            }}
+            onPointerUp={() => { dragRef.current = null }}
+            onPointerCancel={() => { dragRef.current = null }}
+            onDoubleClick={() => setZoom({ scale: 1, x: 0, y: 0 })}
+          >
+            <img
+              src={zoomImage}
+              alt="高清放大视图"
+              className="explorer-lightbox-img"
+              style={{
+                transform: `translate(${zoom.x}px, ${zoom.y}px) scale(${zoom.scale})`,
+                cursor: zoom.scale > 1 ? 'grab' : 'zoom-out'
+              }}
+              draggable={false}
+            />
+            <div className="explorer-lightbox-hint">
+              {Math.round(zoom.scale * 100)}% · 滚轮缩放 · 拖动平移 · 双击复位
+            </div>
             <button
               type="button"
               className="explorer-lightbox-close"

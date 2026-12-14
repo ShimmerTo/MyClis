@@ -3,6 +3,7 @@ import { join } from 'path'
 import { CH } from '../../shared/types'
 import type { NoteWindowDraftPayload, ThemeKind } from '../../shared/types'
 import { loadConfig, saveConfig } from '../config/store'
+import { applyUiZoom } from '../uiZoom'
 
 /** 渲染层靠这个 hash 认出自己是便签窗口（与主窗口同一份 index.html） */
 const HASH = '/note'
@@ -81,11 +82,11 @@ export function openNoteWindow(payload?: NoteWindowDraftPayload | string): void 
       sandbox: false
     }
   })
+  applyUiZoom(win)
   // 与主窗口同款兜底：没有地址栏和菜单，被导航顶掉就回不来了
   win.webContents.on('will-navigate', (event, url) => {
     const dev = process.env['ELECTRON_RENDERER_URL']
     if (dev && url.startsWith(dev)) return
-    if (url.startsWith('clichilds-note:')) return
     event.preventDefault()
   })
   win.on('closed', () => {

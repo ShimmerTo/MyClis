@@ -26,7 +26,7 @@ const KEEP_VISIBLE = 80
 /** 状态栏高度：默认位置要浮在它上面 */
 function statusHeight(): number {
   const value = parseFloat(getComputedStyle(document.documentElement).getPropertyValue('--status-h'))
-  return Number.isFinite(value) ? value : 24
+  return Number.isFinite(value) ? value : 32
 }
 
 /** 尺寸与位置只记在前端：localStorage 一份，会话内再缓存一份，避免每次打开都读盘 */
@@ -361,7 +361,7 @@ function NotesPanel({
         )}
       </div>
       <div className="notes-panel-foot">
-        拖入文件、或 Ctrl+V 粘贴文件 / 图片 / 文本 → 存地址；文件类便签展开即按内容预览
+        拖入文件、或 Ctrl+V 粘贴文件 / 图片 / 文本 → 统一存成文本便签；图片在正文里内嵌预览
       </div>
     </div>,
     document.body

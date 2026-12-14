@@ -2,7 +2,7 @@
 import type { SshHostApi } from './ssh'
 import type { DatabaseHostApi } from './database'
 
-export type CliId = 'codex' | 'qoder' | 'codebuddy' | 'pi' | 'agy'
+export type CliId = 'codex' | 'qoder' | 'qodercn' | 'codebuddy' | 'pi' | 'agy'
 
 /** 终端角色：主会话 / 子任务终端 / 用户手动开的纯 shell */
 export type TerminalRole = 'main' | 'child' | 'shell'
@@ -20,6 +20,25 @@ export interface CliPermissionOption {
   description: string
   dangerous?: boolean
 }
+
+/** 思考强度档位：只列该 CLI 官方参数真正接受的取值 */
+export interface CliEffortOption {
+  id: string
+  label: string
+  description?: string
+}
+
+/** 上下文长度输入能力；适配器不声明 = 该 CLI 不支持，设置页隐藏该项 */
+export interface CliContextWindowSpec {
+  /** 输入框占位提示 */
+  placeholder: string
+  /** 悬停说明（单位、范围、留空语义） */
+  hint: string
+}
+
+/** 上下文长度（tokens）的合法范围：各 CLI 的模型窗口差异很大，只挡明显非法的值 */
+export const CONTEXT_WINDOW_MIN = 1_000
+export const CONTEXT_WINDOW_MAX = 10_000_000
 
 export type TerminalKind = 'powershell' | 'wsl'
 
@@ -47,6 +66,21 @@ export const THEMES: { id: ThemeKind; label: string }[] = [
   { id: 'paper', label: '浅色' },
   { id: 'light', label: '护眼' },
   { id: 'dark', label: '深色' }
+]
+
+/** 品牌主题色：与皮肤正交，切换后整站品牌着色（主按钮、侧栏选中态、hover 底等）一起联动 */
+export type ThemePalette = 'rose' | 'tech' | 'indigo' | 'teal' | 'violet' | 'emerald' | 'amber' | 'slate'
+
+/** 品牌色清单（唯一定义处）：dot 取各套浅色主色，供设置页与引导页的色卡控件使用 */
+export const PALETTES: { id: ThemePalette; label: string; dot: string }[] = [
+  { id: 'rose', label: '玫瑰粉', dot: '#D14A62' },
+  { id: 'tech', label: '科技蓝', dot: '#3A5FE0' },
+  { id: 'indigo', label: '靛蓝', dot: '#4F46E5' },
+  { id: 'teal', label: '青碧', dot: '#0F766E' },
+  { id: 'violet', label: '紫罗兰', dot: '#7C3AED' },
+  { id: 'emerald', label: '翡翠绿', dot: '#047857' },
+  { id: 'amber', label: '琥珀橙', dot: '#B45309' },
+  { id: 'slate', label: '石板灰', dot: '#475569' }
 ]
 
 /** 子 CLI 窗口展示形式：纵向堆叠 / 横向并排 / 窗格（网格） */
@@ -100,6 +134,11 @@ export const DOCK_WIDTH_MIN = 240
 export const DOCK_WIDTH_MAX = 720
 export const DOCK_WIDTH_DEFAULT = 360
 
+/** 界面缩放取值区间与默认值（%）：字号与间距整体等比放大，100 表示不缩放 */
+export const UI_ZOOM_MIN = 50
+export const UI_ZOOM_MAX = 200
+export const UI_ZOOM_DEFAULT = 100
+
 export interface UiConfig {
   reviewerLayout: ReviewerLayout
   /** 横向：每格宽度策略 */
@@ -133,12 +172,105 @@ export interface UiConfig {
    * 关掉只更新状态栏的产出计数，不打断当前视线。
    */
   autoOpenOutput: boolean
+  /**
+   * 各类浮窗（输出/变更/资源管理器/SSH 弹窗）上次是否最大化。
+   * 应用级全局默认：用户主动最大化后，之后新开的浮窗默认就最大化；手动还原后再记住非最大化。
+   * 仅作为「无会话/目录记录时的初值」，本次运行内切会话/目录仍各自按内存 Map 恢复。
+   */
+  floatMaximized: boolean
+  /** 界面缩放（%）：应用窗口的字号与间距整体等比缩放，100 为原始大小 */
+  zoom: number
 }
 
-/** 系统通知开关 */
+/** 机器人通知通道：钉钉 / 飞书 */
+export type NotifyRobotKind = 'dingtalk' | 'feishu'
+
+/**
+ * 机器人接入配置：两家都用「企业应用 + 长连接」模式，不依赖公网回调地址。
+ * 钉钉填 ClientID/ClientSecret，飞书填 AppID/AppSecret；appSecret 只在本机配置里落盘。
+ */
+export interface NotifyRobotConfig {
+  /** 是否启用该通道：启用且凭证完整时应用启动即建立长连接 */
+  enabled: boolean
+  /** 钉钉 ClientID（AppKey）/ 飞书 AppID */
+  appId: string
+  /** 钉钉 ClientSecret（AppSecret）/ 飞书 AppSecret */
+  appSecret: string
+  /** 接收目标：钉钉群 openConversationId 或用户 userId；飞书 chat_id */
+  target: string
+  /** 钉钉：group 走群消息接口，user 走单聊接口；飞书固定按 chat_id 发送，此字段仅保留形态 */
+  targetType: 'group' | 'user'
+  /** 最近一次收到的会话：target 留空时作为发送回退，重启后仍保留 */
+  lastTarget?: NotifyLastTarget
+}
+
+/** 系统通知开关与机器人配置 */
 export interface NotificationConfig {
   /** 某个 CLI 持续一段时间没有输出时发系统通知提醒 */
   cliIdle: boolean
+  /** 主 CLI 每轮任务开始（hook UserPromptSubmit）时推送到机器人 */
+  taskStart: boolean
+  /** 主 CLI 每轮任务结束（hook Stop）时推送到机器人 */
+  taskEnd: boolean
+  /** 钉钉机器人（Stream 长连接） */
+  dingtalk: NotifyRobotConfig
+  /** 飞书机器人（WebSocket 长连接） */
+  feishu: NotifyRobotConfig
+}
+
+/** 机器人长连接状态：未启用 / 未配置 / 连接中 / 已连接 / 重连中 / 失败 */
+export type NotifyConnState = 'disabled' | 'unconfigured' | 'connecting' | 'connected' | 'reconnecting' | 'failed'
+
+/** 机器人长连接收到消息后识别出的会话目标（只作建议，不覆盖用户手填值） */
+export interface NotifyTargetSuggestion {
+  id: string
+  type: 'group' | 'user'
+  /** 群名 / 发送者昵称，拿不到时为空 */
+  title?: string
+}
+
+/**
+ * 最近一次收到的会话目标：由主进程在收到机器人消息时写入配置并持久化，
+ * 重启后仍可用于页面回显与发送回退；不覆盖用户手填的 target 字段。
+ */
+export interface NotifyLastTarget {
+  /** 群 openConversationId（钉钉）/ chat_id（飞书），或单聊 userId / 发送者 id */
+  id: string
+  /** 会话类型：group 群聊、user 单聊 */
+  type: 'group' | 'user'
+  /** 群名 / 发送者昵称，拿不到时为空 */
+  title?: string
+  /** 记录时间（epoch ms） */
+  at: number
+}
+
+/** 单个机器人通道的实时状态（渲染层「通知」页用） */
+export interface NotifyChannelStatus {
+  kind: NotifyRobotKind
+  state: NotifyConnState
+  /** 连接失败原因；正常时为空 */
+  error?: string
+  /** 当前配置的接收目标（便于页面回显） */
+  target?: string
+  targetType?: 'group' | 'user'
+  /** 长连接收到消息时识别出的会话：页面可一键填入 */
+  suggestedTarget?: NotifyTargetSuggestion
+  /** 最近一次成功发送的时间（epoch ms） */
+  lastSentAt?: number
+  /** 最近一次发送失败的原因；成功后清空 */
+  lastError?: string
+}
+
+/** 两个机器人通道的状态快照 */
+export interface NotifyStatus {
+  dingtalk: NotifyChannelStatus
+  feishu: NotifyChannelStatus
+}
+
+/** 测试发送结果：errors 为空即全部成功 */
+export interface NotifySendResult {
+  ok: boolean
+  errors: string[]
 }
 
 /** 自动更新设置 */
@@ -216,8 +348,8 @@ export interface ReviewConfig {
   flowNodeTimeoutMinutes: number
 }
 
-export const DEFAULT_POLL_INTERVAL_MINUTES = 1
-export const POLL_INTERVAL_MIN_MINUTES = 1
+export const DEFAULT_POLL_INTERVAL_MINUTES = 5
+export const POLL_INTERVAL_MIN_MINUTES = 5
 export const POLL_INTERVAL_MAX_MINUTES = 30
 
 /** 子任务结果超时：默认 1 小时，可配置区间 5 ~ 720 分钟 */
@@ -258,6 +390,10 @@ export interface CliConfig {
   model?: string
   /** 由各 CLI 适配器声明的权限模式 id */
   permissionMode: string
+  /** 思考强度档位 id；留空 = CLI 默认。只对声明了 effortOptions 的 CLI 生效 */
+  reasoningEffort?: string
+  /** 上下文长度（tokens）；留空 = 模型/CLI 默认。只对声明了 contextWindow 的 CLI 生效 */
+  contextWindow?: number
 }
 
 /** 启动页的角色分配；三类子任务都可以不选择。 */
@@ -279,6 +415,8 @@ export interface LaunchConfig {
   lastFlowId?: string
   /** 启动页上次选择的 CLI 团队；只做回填，真正执行时以团队配置为准 */
   lastTeamId?: string
+  /** 启动页上次使用的编排方式：普通会话 / 编排 / 团队；决定回填哪个 id */
+  lastMode?: 'normal' | 'flow' | 'team'
 }
 
 /**
@@ -317,14 +455,37 @@ export const DEFAULT_COMPUTER_CONFIG: ComputerConfig = {
   autoForegroundWindow: true
 }
 
-/** AI 自主评价配置：只保留开关，评价内容改为「本轮用到的踩坑清单」 */
+/** AI 自主总结与评价配置：两个开关各管一段注入，互不影响 */
 export interface MemoryFeedbackConfig {
   /** 是否开启 AI 自主评价（长期记忆总开关关闭时不生效） */
   enabled: boolean
+  /** 是否开启 AI 自主总结：任务交付时归档成果并标记会话已总结，默认开启（长期记忆总开关关闭时不生效） */
+  autoSummary: boolean
 }
 
 export const DEFAULT_MEMORY_FEEDBACK_CONFIG: MemoryFeedbackConfig = {
-  enabled: false
+  enabled: false,
+  autoSummary: true
+}
+
+/**
+ * 长期记忆提示词模板：留空表示使用内置默认正文。
+ * 支持 {{bridgeUrl}}、{{workDir}}、{{workDirEncoded}}、{{sessionId}}、{{sessionDir}}、
+ * {{curl}}、{{tail}}、{{ruleMax}}、{{body:文件名}} 占位符，保存前由应用按当前终端环境渲染。
+ */
+export interface MemoryPromptConfig {
+  /** 长期记忆写入/总结引导注入模板 */
+  write: string
+  /** AI 自主总结协议模板 */
+  autoSummary: string
+  /** AI 自主评价（使用次数上报）协议模板 */
+  feedback: string
+}
+
+export const DEFAULT_MEMORY_PROMPT_CONFIG: MemoryPromptConfig = {
+  write: '',
+  autoSummary: '',
+  feedback: ''
 }
 
 /** 跨会话长期记忆配置 */
@@ -335,25 +496,31 @@ export interface MemoryConfig {
   globalDir: string
   /** 项目记忆存储根目录（绝对路径，在此目录下为每个工作目录建立子文件夹） */
   projectRootDir: string
-  /** AI 自主评价配置 */
+  /** AI 自主总结与评价配置 */
   feedback: MemoryFeedbackConfig
+  /** 可编辑的提示词模板（留空 = 内置默认） */
+  prompts: MemoryPromptConfig
 }
 
 export const DEFAULT_MEMORY_CONFIG: MemoryConfig = {
   enabled: false,
   globalDir: '',
   projectRootDir: '',
-  feedback: structuredClone(DEFAULT_MEMORY_FEEDBACK_CONFIG)
+  feedback: structuredClone(DEFAULT_MEMORY_FEEDBACK_CONFIG),
+  prompts: structuredClone(DEFAULT_MEMORY_PROMPT_CONFIG)
 }
 
-/** 记忆条目的归属范围 */
+/**
+ * 记忆条目的归属范围。
+ * global 只承载用户画像（跨项目稳定偏好）；防错规则一律按项目归属，不再有全局规则层。
+ */
 export type MemoryScope = 'global' | 'project'
 
 /** 记忆条目类型：防错规则 / 用户画像 */
 export type MemoryEntryKind = 'pitfall' | 'user'
 
 /**
- * 长期记忆条目：项目防错规则、全局通用规则、用户画像统一存在 SQLite 里。
+ * 长期记忆条目：项目防错规则与用户画像统一存在 SQLite 里。
  * category 是分组（防错规则分类 / 画像分类），content 是单条正文。
  */
 export interface MemoryEntry {
@@ -461,20 +628,18 @@ export interface MemoryCandidate {
 
 /** 常驻记忆占用与阈值（单位：字符） */
 export interface MemoryUsage {
-  globalChars: number
   projectChars: number
   userChars: number
   /** 用户画像的建议长度 */
   warnUser: number
   /** 单条规则的建议长度 */
   ruleSoftMax: number
-  warnGlobal: number
   warnProject: number
   /** 启动快照允许注入的最大字符数 */
   snapshotMax: number
-  /** 当前规则生成完整快照（全局 + 项目）后的实际字符数 */
+  /** 当前规则生成完整快照（项目规则 + 画像）后的实际字符数 */
   snapshotChars: number
-  /** 只取全局层时的快照字符数（agy 走 rules 文件，实际注入的就是这一份） */
+  /** 只写规则文件那一层（画像）的字符数：agy 走 rules 文件，实际注入的就是这一份 */
   snapshotGlobalChars: number
   /** 快照是否已超过上限被截断 */
   snapshotTruncated: boolean
@@ -537,12 +702,64 @@ export interface MemoryTaskArchiveInfo {
 
 /**
  * CLI 精简的目标：
- * - entries：某个 scope + kind 下的 SQLite 条目（按使用次数排序）
+ * - entries：某个 scope + kind 下的 SQLite 条目（按使用次数排序）；只有项目防错规则可精简
  * - tasks：当前项目的任务归档文件（没有使用次数，按时间与信息价值精简）
  */
 export type MemoryOptimizeTarget =
-  | { target: 'entries'; scope: MemoryScope; kind: 'pitfall' }
+  | { target: 'entries'; scope: 'project'; kind: 'pitfall' }
   | { target: 'tasks' }
+
+/** CLI 精简待确认提案：AI 提交的整组替换先落盘，用户在记忆页确认后才真正写入 */
+export interface MemoryOptimizeProposal {
+  id: string
+  workDir: string
+  sessionId: string
+  target: MemoryOptimizeTarget
+  createdAt: number
+  updatedAt: number
+  /** entries 目标：精简后的完整条目集合 */
+  entries?: MemoryEntryInput[]
+  /** tasks 目标：mode=merge 时为本次改写文件，mode=replace 时为完整集合 */
+  files?: { name: string; content: string }[]
+  mode?: 'merge' | 'replace'
+  /** AI 原请求里显式传了 confirmDeleteAll=true：允许在用户确认后清空整组 */
+  clearedAll?: boolean
+}
+
+/** 提案对比中的一条条目 */
+export interface MemoryOptimizeEntryDiff {
+  status: 'kept' | 'updated' | 'added' | 'removed'
+  before?: MemoryEntry
+  after?: MemoryEntryInput
+}
+
+/** 提案对比中的一份任务归档 */
+export interface MemoryOptimizeTaskDiff {
+  status: 'unchanged' | 'updated' | 'added' | 'removed'
+  name: string
+  beforeSize?: number
+  afterSize?: number
+  beforeContent?: string
+  afterContent?: string
+}
+
+/** 待确认提案的对比视图：before 取用户打开对比时的实时数据 */
+export interface MemoryOptimizeProposalView {
+  proposal: MemoryOptimizeProposal
+  entries?: MemoryOptimizeEntryDiff[]
+  tasks?: MemoryOptimizeTaskDiff[]
+  /** kept 对任务归档包含 status=unchanged 的项 */
+  counts: { kept: number; updated: number; added: number; removed: number }
+}
+
+export interface MemoryOptimizeApplyResult {
+  ok: boolean
+  written?: number
+  deleted?: number
+  /** STALE = 打开对比后提案又被新的提交覆盖，需要重新打开对比确认 */
+  code?: string
+  message?: string
+}
 
 /** 总结提示词里的单个历史会话：sessionId 统一用工作区会话 id（resume 后不变） */
 export interface MemorySummarizeSessionInput {
@@ -575,8 +792,6 @@ export interface MemoryOverview {
   projectRootDir: string
   /** 当前工作目录对应的记忆绝对路径 */
   currentProjectMemoryDir: string
-  /** 全局防错规则条目（按分组排序） */
-  globalEntries: MemoryEntry[]
   /** 当前项目的防错规则条目（按分组排序） */
   projectEntries: MemoryEntry[]
   /** 全局用户画像条目（按分组排序） */
@@ -616,6 +831,11 @@ export interface FlowCliTarget {
    * 执行时由主进程读取全文并内联进任务提示词，AI 不需要再去读文件。
    */
   promptRefs?: string[]
+  /**
+   * 本步骤的上下文长度覆盖（tokens）；留空 = 跟随档案设置。
+   * 只有声明了 contextWindow 的 CLI 会渲染并下发该项，其余 CLI 在编排面板上不显示。
+   */
+  contextWindow?: number
   /**
    * 固定产出文档（文件名，或相对本次任务目录的 .md 子路径）。
    * 留空 = 每次执行自动落到会话 results 目录，该目标不能被后续节点引用；
@@ -890,6 +1110,8 @@ export interface WorkDirInitEntry {
   branchFrom?: string | null
   /** 未提交的变更文件数（与 gitChangesList 一致，0 也可能是非 Git 目录） */
   changeCount: number
+  /** 其中的冲突文件数（含双方均已删除）；目录卡片据此给出冲突提示 */
+  conflictCount: number
   error?: string
 }
 
@@ -898,6 +1120,74 @@ export interface WorkDirInitSnapshot {
   entries: WorkDirInitEntry[]
   startedAt?: number
   finishedAt?: number
+}
+
+/** 手机端独立服务配置：运行时监听局域网固定端口，提供移动端页面与开放接口 */
+export interface MobileConfig {
+  /** 固定监听端口（1024~65535），尽量不变；被占用时启动失败并在「更多」菜单亮红点 */
+  port: number
+  /** 自定义访问主机/域名：只用于生成给手机的链接文案，不改实际监听地址 */
+  host: string
+  /** 访问口令：主进程首次启动生成并落盘，所有移动端请求都要校验 */
+  token: string
+  /** 服务开关：默认开启，应用运行时即监听 */
+  enabled: boolean
+  /** 内网穿透：用 cloudflared 临时隧道把手机端服务映射到公网 */
+  tunnel: MobileTunnelConfig
+}
+
+/** 内网穿透配置：只记「要不要随应用启动」，工具安装状态由主进程实时探测 */
+export interface MobileTunnelConfig {
+  /** 是否随应用启动自动拉起隧道；首次仍需用户手动点一次「安装」 */
+  enabled: boolean
+}
+
+/** 内网穿透实时状态（渲染层「手机端」页与手机端页头共用） */
+export interface MobileTunnelState {
+  /** 本机工具目录里是否已有 cloudflared 可执行文件 */
+  installed: boolean
+  /** 是否随应用启动自动运行 */
+  enabled: boolean
+  /** idle 未运行 / downloading 安装中 / starting 启动中 / running 已就绪 / error 失败 */
+  phase: 'idle' | 'downloading' | 'starting' | 'running' | 'error'
+  /** 下载进度 0~1，仅 downloading 阶段有意义 */
+  progress: number
+  /** 解析出的公网域名，如 https://xxx.trycloudflare.com；未就绪为空 */
+  url: string
+  /** 带访问口令的完整链接（可直接发给手机）；未就绪为空 */
+  publicUrl: string
+  /** 失败原因，正常时为空 */
+  error?: string
+}
+
+/** 手机端服务对外展示信息（渲染层「手机端」页用） */
+export interface MobileInfo {
+  /** 服务是否正常监听 */
+  ok: boolean
+  /** 当前监听端口 */
+  port: number
+  /** 枚举到的全部局域网 IPv4 地址 */
+  addresses: string[]
+  /** 由局域网地址拼出的带口令访问链接（多个网卡全列，让用户自己挑） */
+  lanUrls: string[]
+  /** 用自定义域名拼出的带口令访问链接（未配置时为空） */
+  customUrl: string
+  /** 访问口令 */
+  token: string
+  /** 是否启用 */
+  enabled: boolean
+  /** 内网穿透实时状态 */
+  tunnel: MobileTunnelState
+  /** 启动失败原因（如端口被占用）；正常时为空 */
+  error?: string
+}
+
+/** 手机端服务状态推送载荷（端口占用失败/恢复时推给渲染层亮/消红点） */
+export interface MobileStatus {
+  /** 服务是否正常 */
+  ok: boolean
+  /** 失败原因；正常时为空 */
+  error?: string
 }
 
 export interface AppConfig {
@@ -922,6 +1212,8 @@ export interface AppConfig {
   /** 子任务执行策略（超时与重试） */
   review: ReviewConfig
   theme: ThemeKind
+  /** 品牌主题色：与皮肤正交，切换后整站品牌着色联动（默认 rose） */
+  palette: ThemePalette
   ui: UiConfig
   /** 便签浮窗行为 */
   notes: NotesConfig
@@ -943,6 +1235,8 @@ export interface AppConfig {
   flows: FlowConfig[]
   /** CLI 团队；每项是一组主 CLI 可自主调度的子 CLI */
   teams: CliTeam[]
+  /** 手机端独立服务配置 */
+  mobile: MobileConfig
 }
 
 /** CLI 安装检测结果 */
@@ -958,10 +1252,16 @@ export interface CliStatus {
   updateAvailable?: boolean
   updateError?: string
   permissionOptions: CliPermissionOption[]
+  /** 该 CLI 支持的思考强度档位；缺省 = 不支持（设置页隐藏该项） */
+  effortOptions?: CliEffortOption[]
+  /** 该 CLI 支持上下文长度时的输入说明；缺省 = 不支持（设置页隐藏该项） */
+  contextWindow?: CliContextWindowSpec
   health?: 'ok' | 'warning' | 'broken'
   diagnostics?: string[]
   /** 该 CLI 能不能跑一次非交互最小测试；false = 设置页不显示测试按钮 */
   canTestModel: boolean
+  /** 应用能不能代为安装/升级（npm 包或官方安装脚本）；false = 管理面板不显示安装/升级按钮 */
+  canManage?: boolean
   /** 认不认 PreToolUse 的 allow 裁决（codex / pi 为 false，设置页那一栏禁用） */
   hookDecision?: boolean
   /** 当前检测环境里这套 hook 能不能装到它身上（agy 只声明了 wsl 环境） */
@@ -1138,6 +1438,8 @@ export interface TriggerTarget {
   /** 只交给这个终端的留痕文档（workDir 内，绝对或相对路径） */
   documents?: string[]
   resumeTermId?: string
+  /** 本次任务的上下文长度覆盖（tokens）；仅对声明了 contextWindow 的 CLI 生效 */
+  contextWindow?: number
 }
 
 export interface ChildApproval {
@@ -1362,6 +1664,8 @@ export interface HistoryRecord {
   children: HistoryChild[]
   /** 是否为长期记忆总结专用会话（不计入待总结会话列表） */
   isMemorySummary?: boolean
+  /** 本次会话是否纳入长期记忆待总结清单；false = 不登记，undefined/true 沿用默认 */
+  memoryEnabled?: boolean
   /** 读时算出的派生值：workDir 还在不在（不落盘） */
   dirMissing?: boolean
 }
@@ -1415,7 +1719,7 @@ export interface DiscoverReq {
 export type TermMenuAction = 'copy' | 'paste' | 'selectAll' | 'clear' | 'zoomIn' | 'zoomOut' | 'addNote' | 'saveNote'
 
 /** 内置命令角色：设计方案校验、代码编写实施、代码检查审查 */
-export type BuiltinCommandKind = 'design' | 'write' | 'review'
+export type BuiltinCommandKind = 'design' | 'write' | 'review' | 'knowledge'
 
 /** 会话名称的字符上限：卡片最多三行，再长只会把列表挤乱 */
 export const MAX_SESSION_NAME = 80
@@ -1441,7 +1745,7 @@ export interface ExplorerItem {
 }
 
 /** 资源管理器文件预览内容类型 */
-export type ExplorerPreviewMedia = 'markdown' | 'image' | 'video' | 'code' | 'text' | 'unsupported'
+export type ExplorerPreviewMedia = 'markdown' | 'html' | 'image' | 'video' | 'code' | 'text' | 'unsupported'
 
 /** 资源管理器文件预览返回数据 */
 export interface ExplorerFileContent {
@@ -1547,6 +1851,7 @@ export type PromptOptimizeCapability = 'safe' | 'full-access' | 'unsupported'
 /** 各 CLI 的一次性任务权限能力（前端据此显示全权限警告，后端 oneShotArgs 参数必须与之一致） */
 export const PROMPT_OPTIMIZE_CAPABILITY: Record<CliId, PromptOptimizeCapability> = {
   qoder: 'safe',
+  qodercn: 'safe',
   codebuddy: 'full-access',
   pi: 'safe',
   codex: 'safe',
@@ -1675,11 +1980,12 @@ export interface OutputBundle {
 }
 
 /**
- * 便签类型。三种类型决定 content 的含义与预览方式：
- * text = 正文；file = 文件绝对路径（按扩展名预览内容）；url = 网址；
+ * 便签类型。便签正文一律是可编辑文本：
+ * text = 普通正文；文件与图片不再单列类型，而是在文本里直接写绝对路径
+ * （图片用 Markdown 图片语法内嵌）；
  * remark = 产出备注（输出抽屉里对某个产出文档写的备注，关联字段见 Note.remark）。
  */
-export type NoteKind = 'text' | 'file' | 'url' | 'remark'
+export type NoteKind = 'text' | 'remark'
 
 /** 便签处理状态；todo 未处理（默认）、doing 进行中、testing 待测试、done 已完成（列表中默认隐藏） */
 export type NoteStatus = 'todo' | 'doing' | 'testing' | 'done'
@@ -1702,9 +2008,9 @@ export interface Note {
   /** 工作目录或 DEFAULT_NOTES_DIR；管理页按归属分组，与执行目录无关 */
   workDir: string
   kind: NoteKind
-  /** kind='text'/'remark' 是正文；'file' 是文件绝对路径；'url' 是网址 */
+  /** 可编辑正文；文件与图片以绝对路径的形式写在文本里 */
   content: string
-  /** 展示名：text 默认取正文前 20 字，file 默认取文件名 */
+  /** 展示名：默认取正文前 20 字 */
   title: string
   status: NoteStatus
   order?: number
@@ -1759,6 +2065,8 @@ export interface ScheduledTask {
   lastError?: string
   /** 最近一次触发拉起的会话 id */
   lastSessionId?: string
+  /** 到点启动的会话是否纳入长期记忆待总结清单；默认开（旧数据缺字段或 true 都视为开） */
+  memoryEnabled?: boolean
 }
 
 /** 独立便签窗口草稿载荷：noteId 存在时表示打开已有便签，否则为新草稿或追加 */
@@ -1767,25 +2075,6 @@ export interface NoteWindowDraftPayload {
   title?: string
   text?: string
   workDir?: string
-}
-
-/** 便签预览的渲染分支：渲染层只按它分支，不自己判断扩展名 */
-export type NoteAssetMedia = 'image' | 'markdown' | 'text' | 'pdf' | 'docx' | 'url' | 'binary'
-
-/** 一条便签解析出来的可渲染内容 */
-export interface NoteAssetResult {
-  media: NoteAssetMedia
-  /** 文本类内容（markdown / text / docx 转出的 HTML） */
-  text?: string
-  /** 图片的 data URL */
-  dataUrl?: string
-  /** pdf 的内联地址（自定义协议 clichilds-note://note/<id>） */
-  url?: string
-  /** 文件绝对路径，事实行与「用系统默认程序打开」用 */
-  path?: string
-  size?: number
-  truncated?: boolean
-  reason?: 'missing' | 'too-large' | 'unreadable' | 'unsupported'
 }
 
 /**
@@ -1814,6 +2103,8 @@ export type ChangeKind =
   | 'renamed'
   | 'untracked'
   | 'conflicted'
+  /** 未合并且双方均已删除（porcelain `DD`） */
+  | 'bothDeleted'
   | 'typechange'
 
 /** 工作目录里一个发生变更的文件；path 相对仓库根，统一用 / 分隔 */
@@ -1829,9 +2120,10 @@ export interface ChangeFile {
 
 /**
  * 变更清单里能对单个文件做的动作。
- * stage / unstage 只是动 index，可逆；discard 丢工作区改动、remove 删未跟踪文件，都不可逆。
+ * stage / unstage / rm 只动 index（rm 用于解除「双方均已删除」的未合并条目），可撤回；
+ * discard 丢工作区改动、remove 删未跟踪文件，都不可逆。
  */
-export type GitChangeAction = 'stage' | 'unstage' | 'discard' | 'remove'
+export type GitChangeAction = 'stage' | 'unstage' | 'discard' | 'remove' | 'rm'
 
 /** 一次变更操作的结果；失败时 ok=false 并带一条能直接给用户看的原因 */
 export interface GitActResult {
@@ -1854,6 +2146,268 @@ export interface GitDiffResult {
   mode?: string
   /** 图片正文的 data URL（仅图片类型且未超上限时给） */
   dataUrl?: string
+}
+
+/** Git 窗口的四个页卡：提交（变更与提交）、日志、冲突、补丁 */
+export type GitTab = 'commit' | 'log' | 'conflict' | 'patch'
+
+/** 未合并条目的细分类型，由 porcelain 的 XY 两列判定 */
+export type GitConflictKind =
+  | 'both-modified'
+  | 'both-added'
+  | 'added-by-us'
+  | 'added-by-them'
+  | 'deleted-by-us'
+  | 'deleted-by-them'
+  | 'both-deleted'
+
+/** 冲突清单里的一个文件：在普通变更条目上补细分类型 */
+export interface GitConflictFile extends ChangeFile {
+  conflictKind: GitConflictKind
+}
+
+/** 三方合并后的一段：稳定块或冲突块，三边行范围用于三栏对齐 */
+export interface GitMergeChunk {
+  kind: 'stable' | 'conflict'
+  baseStart: number
+  baseEnd: number
+  oursStart: number
+  oursEnd: number
+  theirsStart: number
+  theirsEnd: number
+  oursLines: string[]
+  theirsLines: string[]
+  /** 稳定块合并后的行（中栏展示与保存都取它）；冲突块为空数组 */
+  resultLines: string[]
+}
+
+/** 合并编辑器的形态：三栏合并 / 只能选一侧 / 一侧已删除 / 双方均已删除 */
+export type GitConflictMode = 'merge' | 'choose-side' | 'delete-side' | 'both-deleted'
+
+/** 冲突文件三方内容；缺失一侧为 null，binary / truncated 时不做逐块合并 */
+export interface GitConflictContent {
+  path: string
+  conflictKind: GitConflictKind
+  /** 基础版（:1），双方新增类冲突没有 */
+  base: string | null
+  /** 我的版本（:2） */
+  ours: string | null
+  /** 他们的版本（:3） */
+  theirs: string | null
+  /** 工作区当前内容（含 git 冲突标记），用于展示原貌 */
+  working: string | null
+  binary?: boolean
+  truncated?: boolean
+  /** 工作区文件行尾是否为 CRLF；保存结果时按它还原 */
+  eol: 'lf' | 'crlf'
+  /** 原文件是否以换行结束；保存结果时按它补回末尾换行 */
+  trailingNewline: boolean
+  mode: GitConflictMode
+  chunks?: GitMergeChunk[]
+}
+
+/** 采用一侧或标记已解决 */
+export type GitResolveSide = 'ours' | 'theirs' | 'mark'
+
+/** 一次冲突解决的结果：逐个文件报告成败，失败不中断其它文件 */
+export interface GitResolveResult {
+  ok: boolean
+  error?: string
+  /** 已处理的冲突文件 */
+  done: string[]
+  failed: { path: string; error: string }[]
+  /** 按语义跳过、未处理的冲突文件（如选边时遇到的双方均已删除） */
+  skipped?: string[]
+}
+
+/** 提交结果；summary 是短 hash + 标题，用于成功提示 */
+export interface GitCommitResult {
+  ok: boolean
+  error?: string
+  summary?: string
+}
+
+/** 推送结果；upstream 形如 origin/master */
+export interface GitPushResult {
+  ok: boolean
+  error?: string
+  upstream?: string
+}
+
+/** 当前分支相对上游领先（尚未推送）的提交清单 */
+export interface GitPendingPush {
+  /** 当前分支短名；分离 HEAD 时为 null */
+  branch: string | null
+  /** 上游（形如 origin/master）；没有追踪关系时为空，此时 commits 也为空 */
+  upstream?: string
+  /** 待推送的提交，最新的排在最前 */
+  commits: GitLogEntry[]
+}
+
+/**
+ * 回退（reset）方式：
+ * soft = 改动留在暂存区；mixed = 改动留在工作区；hard = 改动直接丢弃（不可逆）。
+ */
+export type GitResetMode = 'soft' | 'mixed' | 'hard'
+
+/** 批量回退结果；reverted 是实际从本地分支移除的提交短 hash（含被连带回退的更新提交），从新到旧 */
+export interface GitResetResult {
+  ok: boolean
+  error?: string
+  reverted?: string[]
+}
+
+/** 补丁目录里的一个补丁文件 */
+export interface GitPatchFile {
+  /** 文件名（不含目录），只允许 .patch / .diff */
+  name: string
+  /** 字节数 */
+  size: number
+  /** 最后修改时间 ISO 串 */
+  mtime: string
+  /** 补丁头里的标题（format-patch 的 Subject）；读不到时为空 */
+  subject?: string
+}
+
+/** 生成 / 应用 / 删除补丁的结果 */
+export interface GitPatchResult {
+  ok: boolean
+  error?: string
+  /** 本次生成或处理的补丁文件名 */
+  files?: string[]
+}
+
+/** 补丁正文预览；truncated 表示只给了前一段 */
+export interface GitPatchContent {
+  ok: boolean
+  error?: string
+  name?: string
+  text?: string
+  truncated?: boolean
+}
+
+/** 日志查询：分页 + 搜索，不返回总数 */
+export interface GitLogQuery {
+  workDir: string
+  scope: 'all' | 'current' | 'branch'
+  branch?: string
+  query?: string
+  author?: string
+  /** 从 1 开始 */
+  page: number
+  pageSize: number
+}
+
+/** 日志列表里的一条提交 */
+export interface GitLogEntry {
+  hash: string
+  shortHash: string
+  subject: string
+  author: string
+  /** ISO 时间，渲染层按本地时区格式化 */
+  date: string
+  /** %D 里的分支 / 标签 */
+  refs: string[]
+  /** 父提交完整 hash（渲染提交图中的连线） */
+  parents: string[]
+}
+
+/** 日志一页 */
+export interface GitLogPage {
+  entries: GitLogEntry[]
+  hasMore: boolean
+}
+
+/** 提交详情里的一个文件；status 复用变更类型，复制记为 copied */
+export interface GitCommitFile {
+  path: string
+  origPath?: string
+  status: ChangeKind | 'copied'
+}
+
+/** 提交详情 */
+export interface GitCommitDetail {
+  hash: string
+  shortHash: string
+  subject: string
+  body: string
+  author: string
+  date: string
+  parents: string[]
+  files: GitCommitFile[]
+}
+
+/** 日志页分支树里的一个分支 */
+export interface GitBranchInfo {
+  /** 本地分支为短名（main）；远程分支带 remote 前缀（origin/main） */
+  name: string
+  /** 远程分支所属的 remote；本地分支没有 */
+  remote?: string
+  current: boolean
+  /** 本地分支的 upstream；没有追踪或远程分支为空 */
+  upstream?: string
+}
+
+/** 日志页分支树的数据：本地与远程分开 */
+export interface GitBranches {
+  current: string | null
+  local: GitBranchInfo[]
+  remote: GitBranchInfo[]
+}
+
+/** 新建 / 重命名分支的结果 */
+export interface GitBranchOpResult {
+  ok: boolean
+  error?: string
+  branch?: string
+  /** 新分支实际追踪的远端同名分支（如 origin/foo）；基于来源分支创建时为空 */
+  upstream?: string
+}
+
+/** 切换分支的结果：本地改动挡住切换时 needsStash，stash 恢复失败时 stashWarning */
+export interface GitBranchSwitchResult extends GitBranchOpResult {
+  needsStash?: boolean
+  stashWarning?: string
+}
+
+/** 分支对比清单里的一个文件 */
+export interface GitCompareFile {
+  path: string
+  origPath?: string
+  status: ChangeKind | 'copied'
+}
+
+/** 当前分支与对比分支之间的差异文件清单 */
+export interface GitCompareList {
+  /** 当前分支短名；分离 HEAD 时为 HEAD */
+  left: string
+  /** 对比目标分支 */
+  right: string
+  /** 两者共同祖先；没有共同祖先时为 null，此时按空 base 合并 */
+  base: string | null
+  files: GitCompareFile[]
+}
+
+/** 分支对比单文件的三方内容；缺失一侧为 null */
+export interface GitCompareFileContent {
+  path: string
+  /** 清单里的变更类型：删除入口只按 status === 'deleted' 判断，不能拿内容是否为 null 猜 */
+  status?: ChangeKind | 'copied'
+  left: string | null
+  right: string | null
+  base: string | null
+  binary?: boolean
+  truncated?: boolean
+  eol: 'lf' | 'crlf'
+  trailingNewline: boolean
+  /** 三方都是文本且不太大时给出逐块合并结果；否则只能整体选一侧 */
+  chunks?: GitMergeChunk[]
+}
+
+/** 合并 / 变基 / 拣选进行中的状态 */
+export interface GitMergeState {
+  state: 'none' | 'merge' | 'rebase' | 'cherry-pick' | 'revert'
+  conflicts: number
 }
 
 /** 自绘标题栏高度（px）：窗口原生按钮叠加层、执行页标签栏、其它页顶部栏三处必须一致 */
@@ -1927,6 +2481,28 @@ export const CH = {
   dirTimes: 'dirs:times',
   pasteFiles: 'paste-files',
   bridgeInfo: 'bridge:info',
+  /** 查询手机端服务信息（端口/地址/口令/状态） */
+  mobileInfo: 'mobile:info',
+  /** main -> renderer：手机端服务状态变化（端口占用失败/恢复），渲染层据此亮/消菜单红点 */
+  mobileStatusChanged: 'mobile:status-changed',
+  /** 重置手机端访问口令；旧链接立即失效，返回最新 MobileInfo */
+  mobileResetToken: 'mobile:token:reset',
+  /** 查询内网穿透实时状态（是否已安装 / 运行阶段 / 公网地址） */
+  mobileTunnelInfo: 'mobile:tunnel:info',
+  /** 下载并安装 cloudflared（GitHub releases），完成后返回最新状态 */
+  mobileTunnelInstall: 'mobile:tunnel:install',
+  /** 启动临时隧道（指向手机端服务端口），返回最新状态 */
+  mobileTunnelStart: 'mobile:tunnel:start',
+  /** 停止临时隧道，返回最新状态 */
+  mobileTunnelStop: 'mobile:tunnel:stop',
+  /** main -> renderer：内网穿透状态变化（下载进度 / 地址就绪 / 进程退出） */
+  mobileTunnelChanged: 'mobile:tunnel:changed',
+  /** 查询钉钉/飞书机器人长连接与发送状态 */
+  notifyStatus: 'notify:status',
+  /** main -> renderer：机器人连接/发送状态变化 */
+  notifyStatusChanged: 'notify:status-changed',
+  /** 向指定机器人通道发送一条测试通知 -> NotifySendResult */
+  notifyTest: 'notify:test',
   skillsSync: 'skills:sync',
   sessionStart: 'session:start', // { workDir, profileId, resumeSessionId? } -> { sessionId }
   sessionList: 'session:list', // -> SessionSummary[]（存活的 pty 会话）
@@ -1947,6 +2523,16 @@ export const CH = {
   promptSave: 'prompt:save',
   promptRename: 'prompt:rename',
   promptDelete: 'prompt:delete',
+  /** 知识库浮窗：打开或切换到指定文档（文档文件名含 .md）；renderer -> main */
+  promptWindowOpen: 'prompt:window-open',
+  /** 知识库浮窗：主进程把要展示的文档名推给浮窗页面；main -> renderer */
+  promptWindowTarget: 'prompt:window-target',
+  /** 知识库浮窗：页面加载完取走攒着的文档名；renderer -> main */
+  promptWindowTake: 'prompt:window-take',
+  /** 知识库浮窗：关窗前请页面把未落盘的修改写完；main -> renderer */
+  promptWindowFlush: 'prompt:window-flush',
+  /** 知识库浮窗：页面写完回执，主进程随后真正关窗；renderer -> main */
+  promptWindowFlushed: 'prompt:window-flushed',
   /** 知识库搜索：按空白分词（多词 AND），忽略大小写，同时匹配文件名与正文；返回命中的文件名 */
   promptSearch: 'prompt:search',
   /** 知识标签：标签表增删改查 + 设置某份知识所属标签（只改元数据，不动文件） */
@@ -2009,8 +2595,6 @@ export const CH = {
   noteDraftTake: 'note:draft-take',
   /** 便签窗口「固定在前台」开关；renderer -> main，返回生效后的状态 */
   noteWindowPin: 'note:window-pin',
-  /** 解析一条便签要展示的内容（主进程按 noteId 取路径，渲染层不传路径） */
-  notesAsset: 'notes:asset',
   /** 便签正文里引用的本地图片：主进程只读图片扩展名并限制体积，返回 dataUrl */
   notesInlineImage: 'notes:inline-image',
   /** 剪贴板图片落盘到便签资产目录，返回绝对路径；没有图片返回 null */
@@ -2059,12 +2643,81 @@ export const CH = {
   gitChanges: 'git:changes',
   /** 主动取一次变更清单（切标签时立刻要数据，不等 watcher 触发） */
   gitChangesList: 'git:changes:list',
+  /** 渲染层申请监听某目录的 git 变更（面板可见时持有，不依赖终端存活） */
+  gitChangesWatch: 'git:changes:watch',
+  /** 释放面板对目录监听的引用（与终端共用引用计数） */
+  gitChangesUnwatch: 'git:changes:unwatch',
+  /** 让主进程重算并推送一次清单（面板可见期的兜底 / 窗口聚焦补拉） */
+  gitChangesRefresh: 'git:changes:refresh',
   /** 取单个文件改动前后的全文，供 diff 组件渲染 */
   gitDiff: 'git:diff',
   /** 在系统文件管理器里定位某个变更文件（已删除则打开所在目录） */
   gitReveal: 'git:reveal',
   /** 对清单里的文件做一次 git 操作（暂存 / 取消暂存 / 放弃更改 / 删除未跟踪文件） */
   gitChangeAct: 'git:change:act',
+  /** 提交已暂存区；信息通过临时文件传给 git，避免命令行注入 */
+  gitCommit: 'git:commit',
+  /** 推送当前分支；无交互凭据，失败提示去终端 */
+  gitPush: 'git:push',
+  /** 当前分支尚未推送（领先上游）的提交清单 */
+  gitPendingPush: 'git:pending-push',
+  /** 把尚未推送的提交从本地分支回退（soft / mixed / hard），从新到旧逐个 reset */
+  gitResetCommits: 'git:reset-commits',
+  /** 补丁目录（<仓库根>/.clichilds/patches）里的补丁文件清单 */
+  gitPatchList: 'git:patch:list',
+  /** 把选中的提交导出成补丁文件 */
+  gitPatchCreate: 'git:patch:create',
+  /** 把补丁应用到工作区（git apply，不产生提交） */
+  gitPatchApply: 'git:patch:apply',
+  /** 删除补丁文件 */
+  gitPatchDelete: 'git:patch:delete',
+  /** 读取补丁正文用于预览 */
+  gitPatchRead: 'git:patch:read',
+  /** 日志分页查询（全部分支 / 当前分支 / 指定分支 + 信息与作者搜索） */
+  gitLog: 'git:log',
+  /** 本地分支列表（日志页的范围选择） */
+  /** 日志页左侧分支树：本地与远程分支、当前分支与上游 */
+  gitBranchList: 'git:branch:list',
+  /** 基于某个分支新建本地分支（不切换工作区） */
+  gitBranchCreate: 'git:branch:create',
+  /** 基于某个分支新建并切换到新分支 */
+  gitBranchCreateSwitch: 'git:branch:create-switch',
+  /** 重命名本地分支 */
+  gitBranchRename: 'git:branch:rename',
+  /** 获取全部远程更新并清理已删除的远程追踪分支 */
+  gitFetch: 'git:fetch',
+  /** 切换到某个分支；stashFirst=true 时先暂存本地改动，切换后再恢复 */
+  gitBranchSwitch: 'git:branch:switch',
+  /** 删除本地分支（安全删除，未合并会被拒绝） */
+  gitBranchDelete: 'git:branch:delete',
+  /** 把指定分支合并进当前分支 */
+  gitBranchMerge: 'git:branch:merge',
+  /** 推送指定本地分支（无上游时首次 -u origin） */
+  gitBranchPush: 'git:branch:push',
+  /** 拉取当前分支的远程更新 */
+  gitBranchPull: 'git:branch:pull',
+  /** 当前分支（HEAD）与指定分支的差异文件清单 */
+  gitCompareBranchList: 'git:compare:branch:list',
+  /** 分支对比单文件的三方内容与合并块 */
+  gitCompareBranchFile: 'git:compare:branch:file',
+  /** 把分支对比的合并结果写回工作区（不自动暂存） */
+  gitCompareApply: 'git:compare:apply',
+  /** 单个提交的详情（文件列表） */
+  gitCommitDetail: 'git:commit:detail',
+  /** 提交内单文件改动前后全文 */
+  gitCommitFileDiff: 'git:commit:file-diff',
+  /** 冲突清单（含双方均已删除） */
+  gitConflictList: 'git:conflict:list',
+  /** 冲突文件三方内容与合并块 */
+  gitConflictContent: 'git:conflict:content',
+  /** 合并 / 变基 / 拣选状态 */
+  gitConflictStatus: 'git:conflict:status',
+  /** 采用一侧或标记已解决；路径必须是冲突文件或其目录 */
+  gitConflictResolve: 'git:conflict:resolve',
+  /** 合并结果写回工作区（可选 git add 标记已解决） */
+  gitConflictSave: 'git:conflict:save',
+  /** 终止进行中的合并 / 变基 / 拣选 / 还原 */
+  gitMergeAbort: 'git:merge:abort',
   /** 开一个纯 shell 终端并作为独立页卡返回（应用内，不弹系统窗口） */
   termOpenShell: 'term:open-shell',
   /** 用系统原生终端窗口打开同一份东西：同目录、同 Shell，CLI 会话还带上同一行启动命令 */
@@ -2111,6 +2764,16 @@ export const CH = {
   memoryEntryDelete: 'memory:entry-delete',
   /** 长期记忆：整组替换条目（CLI 精简回写用） */
   memoryEntryReplace: 'memory:entry-replace',
+  /** 长期记忆：CLI 精简待确认提案列表 */
+  memoryOptimizeProposals: 'memory:optimize-proposals',
+  /** 长期记忆：打开某份提案的前后对比（before 取实时数据） */
+  memoryOptimizeProposalView: 'memory:optimize-proposal-view',
+  /** 长期记忆：用户确认后应用提案 */
+  memoryOptimizeApply: 'memory:optimize-apply',
+  /** 长期记忆：放弃（删除）提案 */
+  memoryOptimizeDiscard: 'memory:optimize-discard',
+  /** main -> renderer：AI 刚暂存了一份待确认精简提案，记忆页据此立即刷新确认入口 */
+  memoryOptimizeProposalStaged: 'memory:optimize-proposal-staged',
   /** 长期记忆：采纳或忽略一条候选 */
   memoryResolveCandidate: 'memory:resolve-candidate',
   /** 长期记忆：索引状态 */
@@ -2152,6 +2815,8 @@ export interface SessionStartPayload {
   flowTask?: string
   noteIds?: string[]
   allowCrossDirNotes?: boolean
+  /** 本次会话是否纳入长期记忆待总结清单；false = 不登记，undefined/true 沿用默认 */
+  memoryEnabled?: boolean
   /** 是否为长期记忆总结专用会话（不计入待总结会话列表） */
   isMemorySummary?: boolean
   /**
@@ -2175,7 +2840,7 @@ export interface ClichildsApi extends SshHostApi, DatabaseHostApi {
   /** 把一条便签移动到另一个工作目录；beforeId 指定插到哪条前面，省略则置顶 */
   notesMove(req: { id: string; workDir: string; beforeId?: string }): Promise<void>
   /** 用某个模型跑一次非交互最小测试（真实调用模型，可能耗时较久） */
-  cliModelTest(req: { cli: CliId; model: string }): Promise<CliTestResult>
+  cliModelTest(req: { cli: CliId; model: string; reasoningEffort?: string; contextWindow?: number }): Promise<CliTestResult>
   /** 通过 CLI 自身官方命令检测可用模型列表（命令由各 CLI 适配器声明，不支持时返回 ok:false） */
   cliDetectModels(cli: CliId): Promise<CliDetectModelsResult>
   dirPick(opts?: { create?: boolean }): Promise<string | null>
@@ -2189,6 +2854,28 @@ export interface ClichildsApi extends SshHostApi, DatabaseHostApi {
   /** 终端粘贴：先取剪贴板文件路径，否则将截图落盘临时目录；无文件和图片时返回空数组 */
   pasteFiles(): Promise<string[]>
   bridgeInfo(): Promise<BridgeInfo>
+  /** 查询手机端服务信息（端口/地址/口令/状态） */
+  mobileInfo(): Promise<MobileInfo>
+  /** 重置手机端访问口令：旧链接立即失效，返回最新信息 */
+  mobileResetToken(): Promise<MobileInfo>
+  /** 订阅手机端服务状态变化（端口占用失败/恢复） */
+  onMobileStatusChanged(cb: (status: MobileStatus) => void): () => void
+  /** 查询内网穿透实时状态 */
+  mobileTunnelInfo(): Promise<MobileTunnelState>
+  /** 安装 cloudflared（下载到应用数据目录），失败原因放在返回状态的 error 里 */
+  mobileTunnelInstall(): Promise<MobileTunnelState>
+  /** 启动临时隧道；手机端服务未运行时直接返回 error 状态 */
+  mobileTunnelStart(): Promise<MobileTunnelState>
+  /** 停止临时隧道 */
+  mobileTunnelStop(): Promise<MobileTunnelState>
+  /** 订阅内网穿透状态变化（下载进度 / 公网地址就绪 / 进程退出） */
+  onMobileTunnelChanged(cb: (state: MobileTunnelState) => void): () => void
+  /** 查询钉钉/飞书机器人长连接与发送状态 */
+  notifyStatus(): Promise<NotifyStatus>
+  /** 订阅机器人连接/发送状态变化 */
+  onNotifyStatusChanged(cb: (status: NotifyStatus) => void): () => void
+  /** 向指定机器人通道发送一条测试通知；errors 为空表示成功 */
+  notifyTest(kind: NotifyRobotKind): Promise<NotifySendResult>
   skillsSync(): Promise<void>
   sessionStart(payload: SessionStartPayload): Promise<{ sessionId: string }>
   sessionList(): Promise<SessionSummary[]>
@@ -2212,6 +2899,16 @@ export interface ClichildsApi extends SshHostApi, DatabaseHostApi {
   promptRename(payload: { from: string; to: string }): Promise<PromptContent>
   /** 删除提示词；不可恢复。文件已删除但标签归属清理失败时返回 warning */
   promptDelete(name: string): Promise<PromptOpResult>
+  /** 知识库浮窗：以独立窗口打开或切换到指定文档（文档文件名含 .md） */
+  openPromptWindow(name: string): Promise<void>
+  /** 知识库浮窗：页面加载后取走待打开的文档名；没有待打开文档时返回 null */
+  takePromptWindowTarget(): Promise<string | null>
+  /** 知识库浮窗：接收主进程推送的文档切换，返回取消订阅函数 */
+  onPromptWindowTarget(cb: (name: string) => void): () => void
+  /** 知识库浮窗：主进程关窗前请求把未落盘内容写完，返回取消订阅函数 */
+  onPromptWindowFlush(cb: () => void): () => void
+  /** 知识库浮窗：页面向主进程回执「已写完，可以关窗」 */
+  notifyPromptWindowFlushed(): void
   /** 列出全部标签（按创建时间升序），包含还没有任何文档使用的标签 */
   promptTagList(): Promise<PromptTag[]>
   /** 新建标签；名称为空、超长或重名会报错 */
@@ -2286,7 +2983,7 @@ export interface ClichildsApi extends SshHostApi, DatabaseHostApi {
   onTermExit(cb: (p: { id: string }) => void): () => void
   /** 整表读便签；主进程每次变更后也会整表推给渲染层 */
   notesList(): Promise<Note[]>
-  /** 新增一条便签；kind='file' 时主进程会校验路径存在且是文件（目录/不存在直接报错） */
+  /** 新增一条便签；正文一律是文本（文件与图片写成绝对路径） */
   notesAdd(payload: {
     workDir: string
     kind: NoteKind
@@ -2310,8 +3007,6 @@ export interface ClichildsApi extends SshHostApi, DatabaseHostApi {
   takeNoteDraft(): Promise<NoteWindowDraftPayload>
   /** 便签窗口「固定在前台」开关；返回生效后的状态 */
   noteWindowPin(payload: { pinned: boolean }): Promise<boolean>
-  /** 解析一条便签要展示的内容；主进程按 noteId 取路径，渲染层不传路径 */
-  notesAsset(payload: { noteId: string }): Promise<NoteAssetResult>
   /** 便签正文里的本地图片：只接受图片扩展名，超过上限不返回内容 */
   notesInlineImage(payload: { src: string; workDir?: string }): Promise<NoteInlineImageResult>
   /** 剪贴板图片落盘到便签资产目录，返回绝对路径；没有图片返回 null */
@@ -2371,6 +3066,18 @@ export interface ClichildsApi extends SshHostApi, DatabaseHostApi {
   onWorkDirInitChanged(cb: (snapshot: WorkDirInitSnapshot) => void): () => void
   /** 工作目录及其子目录的变更文件清单（不含 .gitignore 忽略的文件） */
   gitChangesList(workDir: string): Promise<ChangeFile[]>
+  /**
+   * 持有某目录的变更监听引用：Git 面板可见时申请，隐藏时释放。
+   * 与主终端拉起时的自动监听共用同一份引用计数，终端退出后面板仍能实时收到推送。
+   */
+  gitChangesWatch(workDir: string): Promise<void>
+  /** 释放面板的监听引用；终端仍持有引用时继续监听，最后一个引用释放才停 */
+  gitChangesUnwatch(workDir: string): Promise<void>
+  /**
+   * 请主进程重算并推送一次清单（走 ChangesService 的串行化，不直接取返回）。
+   * 面板可见期的兜底轮询与窗口聚焦补拉用它，避免与 watcher 推送乱序覆盖；清单没变时不重推。
+   */
+  gitChangesRefresh(workDir: string): Promise<void>
   /** 取单个文件改动前后的全文；binary / truncated 时正文可能为空或只给前一段 */
   gitDiff(req: { workDir: string; path: string; origPath?: string }): Promise<GitDiffResult>
   /** 在资源管理器里选中该文件；文件已删除时退化成打开它所在的目录 */
@@ -2380,6 +3087,108 @@ export interface ClichildsApi extends SshHostApi, DatabaseHostApi {
    * 失败不抛异常，返回 ok=false + 原因（渲染层直接显示）。
    */
   gitAct(req: { workDir: string; action: GitChangeAction; paths: string[] }): Promise<GitActResult>
+  /** 提交已暂存区；message 为空或暂存区为空时返回 ok=false */
+  gitCommit(req: { workDir: string; message: string }): Promise<GitCommitResult>
+  /** 推送当前分支：有上游直接 push，没有上游时首次 push -u origin <分支> */
+  gitPush(workDir: string): Promise<GitPushResult>
+  /** 当前分支领先上游（尚未推送）的提交；没有上游或不在分支上时 commits 为空 */
+  gitPendingPush(workDir: string): Promise<GitPendingPush>
+  /**
+   * 把尚未推送的提交回退掉：hashes 必须是待推送清单里的提交，
+   * 主进程按从新到旧的顺序逐个 reset 到该提交的父提交。
+   */
+  gitResetCommits(req: {
+    workDir: string
+    hashes: string[]
+    mode: GitResetMode
+  }): Promise<GitResetResult>
+  /** 补丁目录里的补丁文件清单（按修改时间从新到旧） */
+  gitPatchList(workDir: string): Promise<GitPatchFile[]>
+  /** 把选中的提交逐个导出成补丁文件（每个提交一个 .patch） */
+  gitPatchCreate(req: { workDir: string; hashes: string[] }): Promise<GitPatchResult>
+  /** 把补丁应用到工作区（git apply，不产生提交） */
+  gitPatchApply(req: { workDir: string; name: string }): Promise<GitPatchResult>
+  /** 删除补丁文件；不可恢复 */
+  gitPatchDelete(req: { workDir: string; names: string[] }): Promise<GitPatchResult>
+  /** 读取补丁正文用于预览 */
+  gitPatchRead(req: { workDir: string; name: string }): Promise<GitPatchContent>
+  /** 日志分页：全部分支 / 当前分支 / 指定分支，支持提交信息与作者搜索 */
+  gitLog(query: GitLogQuery): Promise<GitLogPage>
+  /** 日志页左侧分支树：本地与远程分支、当前分支与上游 */
+  gitBranchList(workDir: string): Promise<GitBranches>
+  /**
+   * 基于 base 新建本地分支（不切换工作区）。
+   * 远端已有同名分支时，新分支指向该远程分支并建立追踪，而不是基于来源分支。
+   */
+  gitBranchCreate(req: { workDir: string; name: string; base: string }): Promise<GitBranchOpResult>
+  /** 基于 base 新建本地分支并立即切换；远端同名分支的规则与 gitBranchCreate 一致 */
+  gitBranchCreateSwitch(req: { workDir: string; name: string; base: string }): Promise<GitBranchOpResult>
+  /** 重命名本地分支；重命名当前分支后 HEAD 跟随 */
+  gitBranchRename(req: { workDir: string; from: string; to: string }): Promise<GitBranchOpResult>
+  /** fetch --all --prune；无交互，失败提示去终端 */
+  gitFetch(workDir: string): Promise<GitActResult>
+  /** 切换分支：本地直接 switch；远程分支自动建同名本地跟踪分支。needsStash=true 时询问用户是否暂存后切换 */
+  gitBranchSwitch(req: {
+    workDir: string
+    name: string
+    remote: boolean
+    /** true = 先把本地改动 stash，切换成功后再恢复 */
+    stashFirst?: boolean
+  }): Promise<GitBranchSwitchResult>
+  /** 删除本地分支；当前分支与未合并分支会被拒绝 */
+  gitBranchDelete(req: { workDir: string; name: string }): Promise<GitBranchOpResult>
+  /** 把指定分支合并进当前分支；产生冲突时返回失败并提示去冲突页 */
+  gitBranchMerge(req: { workDir: string; name: string }): Promise<GitActResult>
+  /** 推送指定本地分支；没有上游时首次 push -u origin <分支> */
+  gitBranchPush(req: { workDir: string; name: string }): Promise<GitPushResult>
+  /** 拉取当前分支的远程更新（非交互，冲突时提示去冲突页） */
+  gitBranchPull(workDir: string): Promise<GitActResult>
+  /** 当前分支（HEAD）与指定分支的差异文件清单，base 为两者的 merge-base */
+  gitCompareBranchList(req: { workDir: string; right: string }): Promise<GitCompareList>
+  /** 分支对比单文件的三方内容与合并块（base / 当前分支 / 对比分支） */
+  gitCompareBranchFile(req: {
+    workDir: string
+    right: string
+    path: string
+  }): Promise<GitCompareFileContent>
+  /** 把分支对比的合并结果写回工作区；delete=true 表示采用对比分支的删除；不自动暂存或提交 */
+  gitCompareApply(req: {
+    workDir: string
+    right: string
+    path: string
+    content: string
+    delete?: boolean
+  }): Promise<GitActResult>
+  /** 提交详情（文件列表与正文） */
+  gitCommitDetail(req: { workDir: string; hash: string }): Promise<GitCommitDetail>
+  /** 提交内单文件改动前后全文 */
+  gitCommitFileDiff(req: {
+    workDir: string
+    hash: string
+    path: string
+    origPath?: string
+  }): Promise<GitDiffResult>
+  /** 冲突清单（按 workDir 范围，含双方均已删除） */
+  gitConflictList(workDir: string): Promise<GitConflictFile[]>
+  /** 冲突文件三方内容与合并块 */
+  gitConflictContent(req: { workDir: string; path: string }): Promise<GitConflictContent>
+  /** 合并 / 变基 / 拣选状态与冲突数 */
+  gitConflictStatus(workDir: string): Promise<GitMergeState>
+  /** 采用一侧或标记已解决；paths 可以是冲突文件或其所在目录 */
+  gitConflictResolve(req: {
+    workDir: string
+    paths: string[]
+    side: GitResolveSide
+  }): Promise<GitResolveResult>
+  /** 合并结果写回工作区；markResolved=true 时顺带 git add */
+  gitConflictSave(req: {
+    workDir: string
+    path: string
+    content: string
+    markResolved: boolean
+  }): Promise<GitResolveResult>
+  /** 终止进行中的合并 / 变基 / 拣选 / 还原；没有进行中的操作时返回失败 */
+  gitMergeAbort(workDir: string): Promise<GitActResult>
   /** 变更清单变化（主进程的目录监听触发后推送） */
   onGitChanges(cb: (p: { workDir: string; files: ChangeFile[] }) => void): () => void
   /** 新开一个系统终端窗口并定位到该目录（kind 省略 = 配置里的默认 Shell；不执行命令） */
@@ -2435,6 +3244,16 @@ export interface ClichildsApi extends SshHostApi, DatabaseHostApi {
   memoryEntryDelete(req: { workDir?: string; id: string }): Promise<{ ok: boolean; message?: string }>
   /** 长期记忆：整组替换某个 scope + kind 下的条目（CLI 精简回写用） */
   memoryEntryReplace(req: { workDir?: string; scope: MemoryScope; kind: MemoryEntryKind; entries: MemoryEntryInput[] }): Promise<MemoryEntryReplaceResult>
+  /** 长期记忆：列出当前工作目录的待确认精简提案（按 updatedAt 倒序） */
+  memoryOptimizeProposals(workDir: string): Promise<MemoryOptimizeProposal[]>
+  /** 长期记忆：打开提案对比；before 取打开时的实时数据，不存在或不属于当前目录会报错 */
+  memoryOptimizeProposalView(req: { workDir: string; id: string }): Promise<MemoryOptimizeProposalView>
+  /** 长期记忆：应用提案（用户点「同意并应用」）；失败时提案保留并返回 message */
+  memoryOptimizeApply(req: { workDir: string; id: string; updatedAt?: number }): Promise<MemoryOptimizeApplyResult>
+  /** 长期记忆：放弃提案；只删除提案文件，不动记忆数据 */
+  memoryOptimizeDiscard(req: { workDir: string; id: string }): Promise<{ ok: boolean; message?: string }>
+  /** 订阅精简提案暂存推送：记忆页据此立刻显示待确认入口，不必重启或手动刷新 */
+  onMemoryOptimizeProposalStaged(cb: (p: { workDir: string; proposalId: string }) => void): () => void
   /** 长期记忆：采纳或忽略候选；采纳失败（超长、类型不支持）时返回 ok:false */
   memoryResolveCandidate(req: { workDir: string; id: string; action: 'accept' | 'reject' }): Promise<{ ok: boolean; code?: string; message?: string }>
   /** 长期记忆：当前项目的索引状态 */

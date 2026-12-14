@@ -113,8 +113,8 @@ export function addCandidate(
     return { ok: false, code: 'BAD_REQUEST', message: '流程候选必须提供小写字母/数字/连字符组成的 name（≤48）' }
   }
 
-  // 画像与流程命令都是跨项目的，强制写全局池；规则按提交的 scope 走
-  const scope = input.kind === 'pitfall' ? input.scope : 'global'
+  // 画像与流程命令都是跨项目的，强制写全局池；防错规则只有项目层，忽略传入的 global
+  const scope = input.kind === 'pitfall' ? 'project' : 'global'
   const dir = scope === 'global' ? globalDir : projectDir
   if (!dir) return { ok: false, code: 'BAD_REQUEST', message: '项目候选缺少工作目录' }
   const path = pathOf(dir)

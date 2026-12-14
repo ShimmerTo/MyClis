@@ -44,7 +44,7 @@ import type { TerminalManager } from '../pty/terminals'
 import { invalidateCliResolved } from '../cli/detect'
 import { loadConfig } from '../config/store'
 import { readPromptContents } from '../prompts/store'
-import { resolveGlobalMemoryDir, resolveProjectMemoryDir } from '../memory/paths'
+import { resolveProjectMemoryDir } from '../memory/paths'
 import { workspaceRelativePath } from '../sessions/workspace'
 import { HttpError } from '../bridge/server'
 import type { FlowBubbleReply } from '../bridge/server'
@@ -957,7 +957,8 @@ export class FlowEngine {
           return {
             profileId: target.profileId,
             task: this.withBubbleContext(task, runtime, node, run, target.profileId),
-            documents: [docPath, ...inputs, ...refs.docs, ...this.loopFeedbackDocs(run)]
+            documents: [docPath, ...inputs, ...refs.docs, ...this.loopFeedbackDocs(run)],
+            contextWindow: target.contextWindow
           }
         })
       )
@@ -2478,9 +2479,8 @@ export class FlowEngine {
   private memoryBaseline(workDir: string): string {
     const cfg = loadConfig()
     const projectDir = resolveProjectMemoryDir(cfg, workDir)
-    const globalDir = resolveGlobalMemoryDir(cfg)
+    // 全局规则层已移除：只有项目规则与任务归档参与变更基线
     const files = [
-      join(globalDir, 'PITFALLS.md'),
       join(projectDir, 'PITFALLS.md'),
       join(projectDir, 'tasks', 'INDEX.md')
     ]

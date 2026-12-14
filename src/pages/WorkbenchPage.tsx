@@ -14,15 +14,19 @@ import type {
 } from '@shared/types'
 import { latestHistoryChildren } from '@shared/children'
 import { TranscriptModal } from '../components/TranscriptModal'
-import { DOCK_WIDTH_DEFAULT, REVIEWER_LAYOUTS, TERMINALS } from '@shared/types'
+import { DOCK_WIDTH_DEFAULT, REVIEWER_LAYOUTS, TERMINALS, UI_ZOOM_DEFAULT } from '@shared/types'
 import TerminalView, { TerminalStatus } from '../components/TerminalView'
 import ReviewerPanel from '../components/ReviewerPanel'
 import BootOverlay from '../components/BootOverlay'
 import ToolIcon from '../components/ToolIcon'
 import { OutputMaxDrawer, forgetOutputSession, useOutputSession } from '../components/OutputDrawer'
-import { ChangesMaxDrawer, useChanges } from '../components/ChangesDrawer'
+import type { OutputSession } from '../components/OutputDrawer'
+import { useChanges } from '../components/ChangesDrawer'
+import { useGitSession } from '../components/git/useGitSession'
+import type { GitSession } from '../components/git/useGitSession'
+import { GitMaxDrawer } from '../components/git/GitHosts'
 import { NewTabModal } from '../components/NewTabModal'
-import { useExplorer } from '../components/explorer'
+import { ExplorerMaxDrawer, useExplorer } from '../components/explorer'
 import { RightRail } from '../components/RightRail'
 import { toast, toastFail } from '../components/ToastHost'
 import { sameDir } from '../notes'
@@ -30,12 +34,13 @@ import { focusTerminal } from '../terminalPool'
 import { saveConfig, startMainSession, useHistory, useNotes, useSessions, useSettings } from '../store'
 import { PHASE_LABEL, isQuestionTool, outputState, runTime, shellLabel } from '../display'
 import { sessionPermission } from '@shared/profile'
-import { SshBadge } from '../ssh'
+import { ApprovalPendingBadge } from '../ssh'
 import { mountSshTerminal } from '../ssh/terminalPool'
 import { setSshUi, useSshStore } from '../ssh/store'
-import { sshRequestKey } from '../ssh/ui'
+import { useDatabase } from '../database/store'
 import { clearDismissedSessionEnd, dismissSessionEnd, isSessionEndDot, useSessionEndTick } from '../sessionEndState'
 import { requestRailLocate } from '../railState'
+import { sessionTaskDir } from '../sessionDir'
 import { FlowRunner, TeamRunner } from '../components/flow'
 
 interface Props {
@@ -54,6 +59,8 @@ interface Props {
   flowTask?: string
   /** 初始提示词所含便签：启动时关联到主会话 */
   noteIds?: string[]
+  /** 勾选的便签里有不属于主工作目录的（便签页跨目录带入） */
+  allowCrossDirNotes?: boolean
   /** 子项目目录：不在其中执行，只写进提示词并在任务栏并列展示 */
   extraWorkDirs?: string[]
   /** CLI 编排流程 id（非空表示编排会话） */
@@ -61,7 +68,6 @@ interface Props {
   /** CLI 团队 id（非空表示团队会话） */
   teamId?: string
   onBack: () => void
-  onApprovalTargetChange: (target: { sessionId: string; container: HTMLDivElement } | null) => void
   /** 当前页卡对应的主会话变了（切页卡 / 新会话就绪）：左侧导轨据此定位并选中它 */
   onMainSessionChange?: (sessionId: string) => void
 }
@@ -82,13 +88,20 @@ const DEFAULT_UI: UiConfig = {
   dockExpandMode: 'inline',
   diffMode: 'unified',
   statusBarMode: 'always',
-  autoOpenOutput: true
+  autoOpenOutput: true,
+  floatMaximized: false,
+  zoom: UI_ZOOM_DEFAULT
 }
 
 /** 横向模式每个子终端的最小宽度：右栏放不下这么多格就向左挤压主终端（主终端保留 240px，见 .wb-body.horizontal .wb-main） */
 const CHILD_MIN_W = 150
 /** 窗格模式最多两排：装不下就自动加列，绝不出现第三排 */
 const PANE_MAX_ROWS = 2
+/**
+ * Git 面板可见期间的变更清单兜底轮询：主进程的目录监听负责事件推送，
+ * 这个间隔只兜住监听漏事件（WSL / 网络盘 / 监听失效）的情况
+ */
+const CHANGES_POLL_MS = 10_000
 
 const dirBase = (p: string): string => p.replace(/[\\/]+$/, '').split(/[\\/]/).pop() || p
 const hiddenBySession = new Map<string, Set<string>>()
@@ -156,19 +169,14 @@ export default function WorkbenchPage({
   initialPrompt,
   flowTask,
   noteIds,
+  allowCrossDirNotes,
   extraWorkDirs,
   flowId,
   teamId,
   onBack,
-  onApprovalTargetChange,
   onMainSessionChange
 }: Props): JSX.Element {
   const [mainId, setMainId] = useState<string | null>(sessionId ?? null)
-  const [approvalContainer, setApprovalContainer] = useState<HTMLDivElement | null>(null)
-  useEffect(() => {
-    onApprovalTargetChange(mainId && approvalContainer ? { sessionId: mainId, container: approvalContainer } : null)
-    return () => onApprovalTargetChange(null)
-  }, [mainId, approvalContainer, onApprovalTargetChange])
   // 切页卡要把「在看哪条会话」报上去：左侧导轨选中它、必要时展开它所在的目录
   useEffect(() => {
     if (mainId) onMainSessionChange?.(mainId)
@@ -222,9 +230,10 @@ export default function WorkbenchPage({
     return () => { currentMainId.current = undefined }
   }, [mainId])
   const { snapshot: sshSnapshot } = useSshStore()
+  const { snapshot: dbSnapshot } = useDatabase()
   const notes = useNotes()
   const ui = cfg?.ui ?? DEFAULT_UI
-  const output = useOutputSession(mainId, ui.autoOpenOutput !== false)
+  const output = useOutputSession(mainId, ui.autoOpenOutput !== false, ui.floatMaximized === true)
   // SSH 页卡的存活跟着 SSH 快照走：远程终端被关掉（连接断开/别处关闭）就摘掉对应标签
   useEffect(() => {
     if (!sshSnapshot) return
@@ -278,6 +287,8 @@ export default function WorkbenchPage({
   const main = sessions.find((s) => s.id === mainId)
   const mains = sessions.filter((s) => s.role === 'main')
   const activeWorkDir = main?.workDir ?? workDir
+  // 任务目录跟着主会话身份走：纯终端页卡没有 workspaceSessionId，入口自动隐藏
+  const taskDir = sessionTaskDir(activeWorkDir, main?.workspaceSessionId)
   /**
    * 画布归属只看「当前页卡自己的身份」：会话快照 > 页卡登记 > 启动参数。
    * flowId / teamId 是工作台启动入参，只对进入工作台时那一个会话成立，
@@ -300,12 +311,23 @@ export default function WorkbenchPage({
     canvasModeBySession.set(mainId, next)
     setTabTick((v) => v + 1)
   }
-  // 变更清单跟着当前标签的工作目录走（主进程已按会话拉起时的目录开始监听）
-  const changes = useChanges(activeWorkDir, ui.diffMode === 'split', (v) =>
-    patchUi({ diffMode: v ? 'split' : 'unified' })
-  )
-  const explorer = useExplorer(activeWorkDir)
   const [activeDock, setActiveDock] = useState<DockPanelKey | null>(() => ui.dockPanel ?? null)
+  // Git 面板真实可见：停靠栏选中 changes，且右栏没有被 SSH 页卡挤掉（与 RightRail 的渲染条件同判据）。
+  // 不能用 useChanges 内部的 open —— 重启恢复 dockPanel、或切到没打开过的目录时 open=false 但面板是显示的
+  const gitPanelVisible = Boolean(mainId) && !tabInfo?.sshTerminalId && activeDock === 'changes'
+  // 变更清单跟着当前标签的工作目录走：面板可见时由本页持有主进程监听引用（与终端共存），
+  // pollMs 只在可见期间作为漏事件的低频兜底
+  const changes = useChanges(
+    activeWorkDir,
+    ui.diffMode === 'split',
+    (v) => patchUi({ diffMode: v ? 'split' : 'unified' }),
+    CHANGES_POLL_MS,
+    true,
+    ui.floatMaximized === true,
+    gitPanelVisible
+  )
+  const git = useGitSession(changes)
+  const explorer = useExplorer(activeWorkDir, ui.floatMaximized === true)
 
   // 当新产出发布且配置为自动展开时，联动展开停靠面板中的输出栏
   useEffect(() => {
@@ -329,10 +351,102 @@ export default function WorkbenchPage({
     explorer.setOpen(next === 'explorer')
     patchUi({ dockPanel: next })
   }
+  // 整屏变更的「—」是整体收起：只关面板，保留整屏态；下次打开按同样的整屏方式回来
+  // 不能复用 toggleDock —— 停靠面板被输出/资源管理器自动切走时，
+  // toggle 会把 activeDock 切回 changes 并关掉别的面板，整屏反而关不掉
+  const closeChangesPanel = (): void => {
+    changes.setOpen(false)
+    if (activeDock === 'changes') {
+      setActiveDock(null)
+      patchUi({ dockPanel: null })
+    }
+  }
+  // 退出整屏必须落回可见的停靠面板（例如整屏期间停靠面板被别的面板顶掉），
+  // 只把 maximized 置回 false 的话右侧可能什么都不显示，看起来跟把浮窗关掉了一样
+  const changesSession: GitSession = {
+    ...git,
+    setMaximized: (value: boolean): void => {
+      changes.setMaximized(value)
+      // 仅用户主动点最大化/还原按钮写回全局默认（程序化收起走未包装的 setMaximized，不写）
+      patchUi({ floatMaximized: value })
+      if (!value && activeDock !== 'changes') {
+        setActiveDock('changes')
+        patchUi({ dockPanel: 'changes' })
+      }
+    }
+  }
+  // 输出整屏同理：还原后要落回可见的输出停靠面板
+  const outputSession: OutputSession = {
+    ...output,
+    setMaximized: (value: boolean): void => {
+      output.setMaximized(value)
+      // 仅用户主动点最大化/还原按钮写回全局默认
+      patchUi({ floatMaximized: value })
+      if (!value && activeDock !== 'output') {
+        setActiveDock('output')
+        patchUi({ dockPanel: 'output' })
+      }
+    }
+  }
+  // 整屏「✕」是整体关闭：走未包装的 setMaximized，避免先切到停靠面板又立刻被收掉
+  const closeOutputPanel = (): void => {
+    output.setMaximized(false)
+    output.setOpen(false)
+    if (activeDock === 'output') {
+      setActiveDock(null)
+      patchUi({ dockPanel: null })
+    }
+  }
+  // 资源管理器整屏同理：还原后落回可见的停靠面板，并写回全局最大化记忆
+  const explorerSession = {
+    ...explorer,
+    setMaximized: (value: boolean): void => {
+      explorer.setMaximized(value)
+      patchUi({ floatMaximized: value })
+      if (value) {
+        // 停靠面板可能由持久化的 activeDock 直接恢复（open 初值是 false），
+        // 只置 maximized 会让整屏的渲染条件不成立，按钮看起来完全没反应
+        if (!explorer.open) explorer.setOpen(true)
+        return
+      }
+      if (activeDock !== 'explorer') {
+        setActiveDock('explorer')
+        patchUi({ dockPanel: 'explorer' })
+      }
+    }
+  }
+  // 整屏「✕」是整体关闭：清掉整屏态与打开态，停靠面板一并收起
+  const closeExplorerPanel = (): void => {
+    explorer.setMaximized(false)
+    explorer.setOpen(false)
+    if (activeDock === 'explorer') {
+      setActiveDock(null)
+      patchUi({ dockPanel: null })
+    }
+  }
   // 当工作目录变化时异步查 Git 分支（不必阻塞）
   useEffect(() => {
     setGitBranch(null)
     window.clichilds.gitBranch(activeWorkDir).then(setGitBranch).catch(() => null)
+  }, [activeWorkDir])
+
+  // 切换分支 / 合并 / 拉取后主进程会推一次变更清单，顺带把状态栏分支名刷新
+  useEffect(() => {
+    if (!activeWorkDir) return
+    let alive = true
+    const off = window.clichilds.onGitChanges((payload) => {
+      if (!alive || payload.workDir !== activeWorkDir) return
+      window.clichilds
+        .gitBranch(activeWorkDir)
+        .then((branch) => {
+          if (alive) setGitBranch(branch)
+        })
+        .catch(() => undefined)
+    })
+    return () => {
+      alive = false
+      off()
+    }
   }, [activeWorkDir])
 
   // 页卡「静默加粗」需要自己走时钟：终端不输出时没有任何会话推送，只有定时器能推动重算
@@ -411,7 +525,7 @@ export default function WorkbenchPage({
       return
     }
     let alive = true
-    startMainSession({ workDir, profileId, resumeSessionId, initialPrompt, flowTask, noteIds, extraWorkDirs, flowId, teamId })
+    startMainSession({ workDir, profileId, resumeSessionId, initialPrompt, flowTask, noteIds, allowCrossDirNotes, extraWorkDirs, flowId, teamId })
       .then((id) => {
         if (!alive) return
         startedRef.current = true
@@ -425,7 +539,7 @@ export default function WorkbenchPage({
     return () => {
       alive = false
     }
-  }, [workDir, profileId, sessionId, resumeSessionId, initialPrompt, flowTask, noteIds, extraWorkDirs, flowId, teamId, cli, plainLabel])
+  }, [workDir, profileId, sessionId, resumeSessionId, initialPrompt, flowTask, noteIds, allowCrossDirNotes, extraWorkDirs, flowId, teamId, cli, plainLabel])
 
   // 后台还在跑的主会话也补成标签，并对齐目录/档案；手动开的终端页卡一并补齐；已退出的摘掉
   useEffect(() => {
@@ -802,7 +916,9 @@ export default function WorkbenchPage({
               ? t.info?.profileLabel ?? t.desc.plainLabel ?? '终端'
               : t.info?.profileLabel ?? t.desc.cli
             const phase = t.info?.runtime.phase ?? (plain ? 'ready' : 'booting')
-            const approvals = plain ? [] : sshSnapshot?.requests.filter((request) => request.sessionId === t.id && request.state === 'pending_approval') ?? []
+            const sshApprovals = plain ? [] : sshSnapshot?.requests.filter((request) => request.sessionId === t.id && request.state === 'pending_approval') ?? []
+            const dbApprovals = plain ? [] : dbSnapshot?.requests.filter((request) => request.sessionId === t.id && request.state === 'pending_approval') ?? []
+            const approvalTotal = sshApprovals.length + dbApprovals.length
             const busy = !plain && (phase === 'delivering' || phase === 'running')
             // 干活中（投递/运行）却 30 秒没输出：页卡文字加粗；启动中与已完成不算；纯终端不加粗
             const quiet = !plain && !!t.info && busy && now - t.info.lastOutputAt >= 30_000
@@ -839,17 +955,15 @@ export default function WorkbenchPage({
                   if (e.button === 1) setClosingId(t.id)
                 }}
               >
-                {approvals.length > 0 ? (
-                  <SshBadge
-                    kind="approval"
+                {approvalTotal > 0 ? (
+                  <ApprovalPendingBadge
+                    sessionId={t.id}
                     className="wb-tab-approval"
-                    count={approvals.length}
-                    title={`待审核 ${approvals.length} 条 SSH 命令，点击处理`}
-                    onClick={() => {
+                    title={`SSH / Database 待审核 ${approvalTotal} 条，点击处理`}
+                    onActivate={() => {
                       dismissSessionEnd(t.id, t.info?.runtime.sessionEndedAt)
                       activate(t.id)
                       requestRailLocate(t.id)
-                      setSshUi({ approvalId: sshRequestKey(approvals[0]) })
                     }}
                   />
                 ) : !plain && spinning ? (
@@ -1047,7 +1161,6 @@ export default function WorkbenchPage({
                     <span className="term-boot-msg">终端初始化中…</span>
                   </div>
                 )}
-                <div className="approval-slot" ref={setApprovalContainer} />
               </div>
               {visibleChildren.length > 0 && (
                 <div
@@ -1078,6 +1191,7 @@ export default function WorkbenchPage({
             <RightRail
               mainId={mainId}
               workDir={activeWorkDir}
+              taskDir={taskDir}
               activeDock={activeDock}
               onToggleDock={toggleDock}
               dockWidth={ui.dockWidth ?? DOCK_WIDTH_DEFAULT}
@@ -1102,15 +1216,25 @@ export default function WorkbenchPage({
                 setPickNote(note)
                 setPickOpen(true)
               }}
-              changesSession={changes}
+              changesSession={changesSession}
               dark={cfg?.theme === 'dark'}
-              outputSession={output}
-              explorerSession={explorer}
+              outputSession={outputSession}
+              explorerSession={explorerSession}
             />
           ) : null}
         </div>
-        {mainId ? <ChangesMaxDrawer session={changes} dark={cfg?.theme === 'dark'} /> : null}
-        {mainId ? <OutputMaxDrawer session={output} /> : null}
+        {mainId ? (
+          <GitMaxDrawer
+            session={changesSession}
+            dark={cfg?.theme === 'dark'}
+            onClose={closeChangesPanel}
+          />
+        ) : null}
+        {mainId ? <OutputMaxDrawer session={outputSession} onClose={closeOutputPanel} /> : null}
+        {/* SSH 页卡不挂 RightRail，整屏浮窗也一并卸掉，避免盖在 SSH 终端上且 Esc 失效 */}
+        {mainId && !tabDesc.get(mainId)?.sshTerminalId ? (
+          <ExplorerMaxDrawer workDir={activeWorkDir} session={explorerSession} onClose={closeExplorerPanel} />
+        ) : null}
         {/* 状态栏压在整个窗口最底部：操作类图标已移到右侧竖排工具栏，状态栏只留左侧/中间状态 */}
         {mainId && !tabDesc.get(mainId)?.sshTerminalId ? (
           <TerminalStatus
@@ -1128,6 +1252,7 @@ export default function WorkbenchPage({
           subtitle={stripErr || '继续只恢复原对话，不会自动重跑旧任务；主 CLI 可继续向它下发新任务。'}
           tabs={[{ key: historyChild.termId, label: historyChild.profileLabel ?? historyChild.cli, cli: historyChild.cli,
             nativeSessionId: historyChild.nativeSessionId, cwd: activeWorkDir, done: historyChild.done }]}
+          taskDir={taskDir}
           onClose={() => setHistoryChild(null)}
           resumeDisabledReason={resumingChild ? '正在恢复…' : undefined}
           onResume={() => resumeHistoryChild(historyChild)}

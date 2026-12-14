@@ -98,7 +98,7 @@ function isPlaceholderFile(path: string): boolean {
   }
   if (!text) return true
   if (
-    [DEFAULT_GLOBAL_PITFALLS_HEADER, DEFAULT_PROJECT_PITFALLS_HEADER, DEFAULT_USER_PROFILE, DEFAULT_TASKS_INDEX_HEADER]
+    [DEFAULT_PROJECT_PITFALLS_HEADER, DEFAULT_USER_PROFILE, DEFAULT_TASKS_INDEX_HEADER]
       .some((template) => template.replace(/\r\n?/g, '\n').trim() === text.replace(/\r\n?/g, '\n'))
   ) {
     return true
@@ -256,35 +256,6 @@ export function takeLegacyAdoption(projectDir: string): string | undefined {
   }
 }
 
-export const DEFAULT_GLOBAL_PITFALLS_HEADER = `# 全局开发踩坑与防错规则 (Global PITFALLS)
-
-跨项目通用的环境配置、Shell 脚本规范、Git 协作与安全编码规则。每个新会话启动时由 AI 自动读取遵守。
-
-## 环境与构建
-
-## 架构与依赖
-
-## 跨平台与IPC
-`
-
-/**
- * 历史版本的全局模板（自带 3 条示例规则）。
- * 老用户磁盘上仍是这份内容，升级时必须按内置模板跳过导入，否则示例会被当成真实规则注入。
- */
-export const LEGACY_GLOBAL_PITFALLS_TEMPLATE = `# 全局开发踩坑与防错规则 (Global PITFALLS)
-
-跨项目通用的环境配置、Shell 脚本规范、Git 协作与安全编码规则。每个新会话启动时由 AI 自动读取遵守。
-
-## 环境与构建
-- [终端与编码] Windows 平台处理路径时优先使用正斜杠并注意命令行引号转义 -> **禁止直接拼接未经引用的路径参数**
-
-## 架构与依赖
-- [代码规范] 新增导出函数与结构体 -> **必须包含清晰的中文注释，优先保证代码可读性**
-
-## 跨平台与IPC
-- [并发与死锁] 跨进程文件读写或锁竞争 -> **必须确保存在严格的超时熔断与释放机制**
-`
-
 export const DEFAULT_PROJECT_PITFALLS_HEADER = `# 项目踩坑与防错规则 (Project PITFALLS)
 
 本项目的历史踩坑教训与防错操作准则，由独立总结进程自动提炼或人工登记。干活 Agent 在处理当前项目任务时必须严格遵守。
@@ -319,6 +290,76 @@ const DEFAULT_TASKS_INDEX_HEADER = `# 任务归档索引表 (Task Index)
 | :--- | :--- | :--- | :--- |
 `
 
+/** 一次性清理标记：全局规则层已废弃，残留文件只需清一次 */
+const GLOBAL_RULE_PURGE_MARKER = '.global-rules-removed'
+
+/**
+ * 清理已废弃的「全局规则」残留：全局 PITFALLS.md 镜像、全局防错规则候选、
+ * 指向全局规则的精简提案。用标记文件保证只执行一次，不碰项目规则与用户画像。
+ */
+export function purgeGlobalRuleArtifacts(globalDir: string): void {
+  const marker = join(globalDir, GLOBAL_RULE_PURGE_MARKER)
+  if (existsSync(marker)) return
+  try {
+    // 1. 全局规则镜像及其备份副本：已无对应条目，连 .bak 一起删除，不留旧规则正文
+    let globalNames: string[] = []
+    try {
+      globalNames = readdirSync(globalDir)
+    } catch {
+      globalNames = []
+    }
+    for (const name of globalNames) {
+      if (name !== 'PITFALLS.md' && !name.startsWith('PITFALLS.md.bak')) continue
+      try {
+        unlinkSync(join(globalDir, name))
+      } catch (error) {
+        console.error(`删除全局规则镜像失败：${name}`, error)
+      }
+    }
+
+    // 2. 全局候选池里的防错规则候选：规则层已不存在，留着只会在确认时写入失败
+    const candidatePath = join(globalDir, 'CANDIDATES.json')
+    if (existsSync(candidatePath)) {
+      try {
+        const parsed = JSON.parse(readFileSync(candidatePath, 'utf-8')) as { candidates?: unknown }
+        const list = Array.isArray(parsed?.candidates) ? parsed.candidates : []
+        const kept = list.filter((item) => {
+          const candidate = item as { scope?: unknown; kind?: unknown }
+          return !(candidate.scope === 'global' && candidate.kind === 'pitfall')
+        })
+        if (kept.length !== list.length) {
+          writeFileAtomic(candidatePath, JSON.stringify({ ...parsed, candidates: kept }, null, 2))
+        }
+      } catch {
+        // 候选文件损坏时保持原样：清空整池比留下无关候选更危险
+      }
+    }
+
+    // 3. 指向全局规则的精简提案：目标已不存在，留着只会永远停在待确认
+    const proposalsDir = join(getDataDirectory(), 'memory', 'proposals')
+    let names: string[] = []
+    try {
+      names = readdirSync(proposalsDir)
+    } catch {
+      names = []
+    }
+    for (const name of names) {
+      if (!name.endsWith('.json')) continue
+      const file = join(proposalsDir, name)
+      try {
+        const proposal = JSON.parse(readFileSync(file, 'utf-8')) as { target?: { target?: unknown; scope?: unknown } }
+        if (proposal?.target?.target === 'entries' && proposal.target.scope === 'global') unlinkSync(file)
+      } catch {
+        // 单份提案读不出来就跳过，不影响其它清理
+      }
+    }
+
+    writeFileAtomic(marker, new Date().toISOString())
+  } catch (error) {
+    console.error('清理全局规则残留失败', error)
+  }
+}
+
 /**
  * 初始化并确保记忆存储目录及基础模板文件存在
  * @param globalDir 全局记忆目录
@@ -330,10 +371,8 @@ export function ensureMemoryFiles(globalDir: string, projectDir?: string, workDi
   if (!existsSync(globalDir)) {
     mkdirSync(globalDir, { recursive: true })
   }
-  const globalPitfallsPath = join(globalDir, 'PITFALLS.md')
-  if (!existsSync(globalPitfallsPath)) {
-    writeFileAtomic(globalPitfallsPath, DEFAULT_GLOBAL_PITFALLS_HEADER)
-  }
+  // 全局规则层已移除：顺手清掉旧版本留下的镜像、候选与提案
+  purgeGlobalRuleArtifacts(globalDir)
   const userProfilePath = join(globalDir, 'USER.md')
   if (!existsSync(userProfilePath)) {
     writeFileAtomic(userProfilePath, DEFAULT_USER_PROFILE)

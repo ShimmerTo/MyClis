@@ -13,7 +13,7 @@ import {
   parseLocalInput
 } from '@shared/schedule'
 import { profileFullLabel } from '@shared/profile'
-import { AppShell, Chips } from '../components/AppShell'
+import { AppShell } from '../components/AppShell'
 import type { View } from '../components/AppShell'
 import { ConfirmDialog } from '../components/ConfirmDialog'
 import { ProfileChoiceGrid } from '../components/ProfileChoiceGrid'
@@ -35,6 +35,109 @@ function isPastOnce(task: ScheduledTask, now: number): boolean {
   if (task.repeat !== 'once') return false
   const ts = parseLocalInput(task.runAt)
   return ts === null || ts <= now
+}
+
+type IconName = 'clock' | 'calendar' | 'edit' | 'play' | 'trash' | 'info' | 'file' | 'plus'
+
+/** 本页内联线性图标：16 栅格，颜色跟随 currentColor，不引外部图标库 */
+function Icon({ name, size = 17 }: { name: IconName; size?: number }): JSX.Element {
+  const base = {
+    width: size,
+    height: size,
+    viewBox: '0 0 16 16',
+    fill: 'none',
+    stroke: 'currentColor',
+    strokeWidth: 1.5,
+    strokeLinecap: 'round',
+    strokeLinejoin: 'round',
+    'aria-hidden': true
+  } as const
+  switch (name) {
+    case 'clock':
+      return (
+        <svg {...base}>
+          <circle cx="8" cy="8" r="6.2" />
+          <path d="M8 4.4V8l2.4 1.6" />
+        </svg>
+      )
+    case 'calendar':
+      return (
+        <svg {...base}>
+          <rect x="2" y="3.2" width="12" height="10.4" rx="1.4" />
+          <path d="M2 6.4h12M5.4 2v2.4M10.6 2v2.4" />
+        </svg>
+      )
+    case 'edit':
+      return (
+        <svg {...base}>
+          <path d="M11.3 2.4a1.4 1.4 0 0 1 2 2L5 12.7 2.5 13.5l.8-2.5 8-8.6Z" />
+        </svg>
+      )
+    case 'play':
+      return (
+        <svg {...base}>
+          <path d="M5 3.2 12.4 8 5 12.8V3.2Z" />
+        </svg>
+      )
+    case 'trash':
+      return (
+        <svg {...base}>
+          <path d="M3.5 4.5h9M6.5 4.5V3h3v1.5M4.8 4.5l.5 8h5.4l.5-8" />
+        </svg>
+      )
+    case 'info':
+      return (
+        <svg {...base}>
+          <path d="M8 14A6 6 0 1 0 8 2a6 6 0 0 0 0 12Z" />
+          <path d="M8 7.4v3.4M8 5.2h.01" />
+        </svg>
+      )
+    case 'file':
+      return (
+        <svg {...base}>
+          <path d="M4 1.8h5l3 3v9.4H4V1.8Z" />
+          <path d="M9 1.8v3h3M6 8.4h4M6 10.8h4" />
+        </svg>
+      )
+    case 'plus':
+      return (
+        <svg {...base}>
+          <path d="M8 3v10M3 8h10" />
+        </svg>
+      )
+  }
+}
+
+/** Octop 开关：真实 checkbox 藏在视觉轨道下，保留键盘聚焦与空格切换 */
+function Switch(props: {
+  checked: boolean
+  title: string
+  disabled?: boolean
+  onChange: (checked: boolean) => void
+}): JSX.Element {
+  return (
+    <label className={`oc-sched-switch${props.checked ? ' on' : ''}`} title={props.title}>
+      <input
+        type="checkbox"
+        checked={props.checked}
+        disabled={props.disabled}
+        aria-label={props.title}
+        onChange={(event) => props.onChange(event.target.checked)}
+      />
+      <span className="oc-sched-switch-track" aria-hidden="true" />
+    </label>
+  )
+}
+
+/** 列表行状态标签：文案取真实运行状态，配色按设计稿 ok / warn / err / info */
+function stateTag(task: ScheduledTask): { kind: string; text: string; title?: string } {
+  if (task.lastStatus === 'running') return { kind: 'info', text: STATUS_LABEL.running }
+  if (task.lastStatus === 'error') return { kind: 'err', text: STATUS_LABEL.error }
+  if (task.lastStatus === 'success') {
+    return { kind: 'ok', text: STATUS_LABEL.success, title: '仅表示 CLI 会话已拉起，不代表提示词投递成功' }
+  }
+  if (!task.enabled) return { kind: 'off', text: '已停用' }
+  return { kind: 'warn', text: '待触发' }
 }
 
 /** 新建 / 编辑定时任务的弹窗；task 为 null 表示新建 */
@@ -74,6 +177,8 @@ function TaskEditor(props: {
   const [time, setTime] = useState(props.task?.time || '09:00:00')
   const [weekday, setWeekday] = useState(props.task?.weekday ?? new Date().getDay())
   const [monthDay, setMonthDay] = useState(props.task?.monthDay ?? new Date().getDate())
+  // 到点启动的会话是否纳入长期记忆待总结清单；旧任务没有该字段时默认开
+  const [memoryEnabled, setMemoryEnabled] = useState(props.task?.memoryEnabled ?? true)
   const [busy, setBusy] = useState(false)
   const [err, setErr] = useState('')
   // 原目标失效且用户还没重选：保存按钮保持禁用，避免把失效值或默认值静默写回去
@@ -104,6 +209,7 @@ function TaskEditor(props: {
     time,
     weekday,
     monthDay,
+    memoryEnabled,
     nextRunAt: null,
     createdAt: props.task?.createdAt ?? 0,
     updatedAt: 0
@@ -162,7 +268,7 @@ function TaskEditor(props: {
         if (event.target === event.currentTarget && !busy) props.onClose()
       }}
     >
-      <div className="picker-panel schedule-picker" role="dialog" aria-modal="true" aria-label={props.task ? '编辑定时任务' : '新建定时任务'}>
+      <div className="picker-panel schedule-picker oc-sched-modal" role="dialog" aria-modal="true" aria-label={props.task ? '编辑定时任务' : '新建定时任务'}>
         <div className="picker-head">
           <h2>{props.task ? '编辑定时任务' : '新建定时任务'}</h2>
           <span className="hint">到点后在所选目录启动 CLI，并把提示词作为首条消息投递</span>
@@ -314,6 +420,20 @@ function TaskEditor(props: {
               onChange={(event) => setPrompt(event.target.value)}
             />
           </Section>
+
+          <Section title="长期记忆" hint="控制到点启动的会话是否进入长期记忆复盘体系">
+            <div className="oc-sched-switch-row">
+              <div className="k">
+                纳入长期记忆
+                <small>开启后，到点启动的会话会进入「长期记忆 → 待总结会话」清单，由记忆复盘沉淀；关闭后不登记为待总结会话，也不计入待总结数量。</small>
+              </div>
+              <Switch
+                checked={memoryEnabled}
+                title={memoryEnabled ? '关闭：该会话不纳入长期记忆' : '开启：该会话纳入长期记忆'}
+                onChange={(checked) => setMemoryEnabled(checked)}
+              />
+            </div>
+          </Section>
         </div>
 
         <div className="picker-foot">
@@ -342,7 +462,11 @@ export default function ScheduledTasksPage({ onNav }: { onNav: (v: View) => void
   const [pendingRemove, setPendingRemove] = useState<ScheduledTask | null>(null)
   const [pendingEnable, setPendingEnable] = useState<ScheduledTask | null>(null)
   const [busyId, setBusyId] = useState('')
-  const enabledCount = tasks.filter((task) => task.enabled).length
+  const [selectedId, setSelectedId] = useState('')
+
+  /** 选中任务按 id 绑定；删除后选中项失效时回落到第一条，避免右栏显示已删任务 */
+  const selectedTask = tasks.find((task) => task.id === selectedId) ?? tasks[0] ?? null
+  const activeId = selectedTask?.id ?? ''
 
   /** 真正翻转 enabled；已过期的一次性任务启用后会立即补跑，由 toggle 先弹确认 */
   const applyToggle = async (task: ScheduledTask): Promise<void> => {
@@ -392,77 +516,182 @@ export default function ScheduledTasksPage({ onNav }: { onNav: (v: View) => void
     }
   }
 
+  const detailProfile = selectedTask && cfg
+    ? cfg.cliConfigs.find((item) => item.id === selectedTask.profileId)
+    : undefined
+  const detailDirMissing = Boolean(selectedTask && cfg && !cfg.workDirs.some((dir) => sameDir(dir, selectedTask.workDir)))
+  const detailNext = selectedTask
+    ? selectedTask.lastStatus === 'running'
+      ? '运行中'
+      : selectedTask.enabled
+        ? formatRunAt(selectedTask.nextRunAt)
+        : selectedTask.repeat === 'once' && selectedTask.lastRunAt
+          ? '已执行'
+          : '已停用'
+    : ''
+
   return (
     <AppShell
       view="schedules"
       onNav={onNav}
       title="定时任务"
       desc="按计划自动启动 CLI 并投递提示词；支持一次性、每天、每周与每月"
-      chips={<Chips items={[{ text: `任务 ${tasks.length}`, ok: tasks.length > 0 }, { text: `启用 ${enabledCount}`, ok: enabledCount > 0 }]} />}
+      actions={
+        <button type="button" className="oc-btn-primary" onClick={() => setModal({ task: null })}>
+          <Icon name="plus" size={14} />新建定时任务
+        </button>
+      }
     >
-      <Section
-        title="任务列表"
-        hint={`${enabledCount} 个启用 / 共 ${tasks.length} 个`}
-        action={<button type="button" className="primary" onClick={() => setModal({ task: null })}>新建任务</button>}
-      >
-        <p className="hint">
-          「上次已启动」仅表示 CLI 会话已拉起，不代表提示词投递完成；投递失败会写入最近错误。
-        </p>
-        {tasks.length === 0 ? (
-          <div className="empty">还没有定时任务 —— 新建一条，选择工作目录、CLI 档案、提示词与执行时间。</div>
-        ) : (
-          <div className="schedule-list">
-            {tasks.map((task) => {
-              const profile = cfg?.cliConfigs.find((item) => item.id === task.profileId)
-              const dirMissing = cfg ? !cfg.workDirs.some((dir) => sameDir(dir, task.workDir)) : false
-              const running = task.lastStatus === 'running'
-              const nextText = running
-                ? '运行中'
-                : task.enabled
-                  ? formatRunAt(task.nextRunAt)
-                  : task.repeat === 'once' && task.lastRunAt
-                    ? '已执行'
-                    : '已停用'
-              return (
-                <article key={task.id} className={`schedule-card${task.enabled || running ? '' : ' is-off'}`}>
-                  <div className="schedule-card-main">
-                    <div className="schedule-card-title">
-                      <b>{task.name}</b>
-                      <span className={`schedule-plan ${task.enabled || running ? '' : 'is-off'}`}>{describeSchedule(task)}</span>
-                      {task.lastStatus && (
-                        <span
-                          className={`schedule-state ${task.lastStatus}`}
-                          title={task.lastStatus === 'success' ? '仅表示 CLI 会话已拉起，不代表提示词投递成功' : undefined}
+      <div className="oc-sched-page">
+        <div className="oc-sched-split">
+          {/* 左：任务列表 */}
+          <section className="oc-sched-card oc-sched-list-card">
+            <div className="oc-sched-card-head">
+              <span className="oc-icon-box"><Icon name="clock" /></span>
+              <div className="oc-card-head-main">
+                <h3>任务列表</h3>
+                <div className="sub">应用退出后不会自动触发；重新打开会补跑错过的一次性任务</div>
+              </div>
+              <span className="oc-badge-mini">{tasks.length}</span>
+            </div>
+            <div className="oc-sched-card-body tight">
+              <p className="hint" style={{ margin: '0 0 10px' }}>
+                「上次已启动」仅表示 CLI 会话已拉起，不代表提示词投递完成；投递失败会写入最近错误。
+              </p>
+              {tasks.length === 0 ? (
+                <div className="oc-sched-empty">还没有定时任务 —— 新建一条，选择工作目录、CLI 档案、提示词与执行时间。</div>
+              ) : (
+                <div className="oc-sched-list">
+                  {tasks.map((task) => {
+                    const profile = cfg?.cliConfigs.find((item) => item.id === task.profileId)
+                    const dirMissing = cfg ? !cfg.workDirs.some((dir) => sameDir(dir, task.workDir)) : false
+                    const state = stateTag(task)
+                    const on = task.id === activeId
+                    return (
+                      <article key={task.id} className={`oc-sched-row${on ? ' on' : ''}`}>
+                        <span className={`oc-icon-box${on ? '' : ' neutral'}`}><Icon name="calendar" /></span>
+                        <div
+                          className="oc-sched-row-main"
+                          role="button"
+                          tabIndex={0}
+                          onClick={() => setSelectedId(task.id)}
+                          onKeyDown={(event) => {
+                            if (event.target === event.currentTarget && (event.key === 'Enter' || event.key === ' ')) {
+                              event.preventDefault()
+                              setSelectedId(task.id)
+                            }
+                          }}
                         >
-                          {STATUS_LABEL[task.lastStatus]}
-                        </span>
-                      )}
-                    </div>
-                    <div className="schedule-meta">
-                      <span>下一次：{nextText}</span>
-                      <span title={task.workDir}>目录：{dirBase(task.workDir)}{dirMissing ? '（已不在清单）' : ''}</span>
-                      <span>{profile ? profileFullLabel(profile, clis) : 'CLI 档案已删除'}</span>
-                      {task.lastRunAt ? <span>上次运行：{formatRunAt(task.lastRunAt)}</span> : null}
-                    </div>
-                    <p className="schedule-prompt" title={task.prompt}>{task.prompt}</p>
-                    {task.lastError ? <p className="error schedule-error" title={task.lastError}>最近错误：{task.lastError}</p> : null}
+                          <div className="oc-sched-row-title">{task.name}</div>
+                          <div className="oc-sched-row-sub">
+                            {describeSchedule(task)} · <span title={task.workDir}>目录 {dirBase(task.workDir)}{dirMissing ? '（已不在清单）' : ''}</span> · {cfg ? (profile ? profileFullLabel(profile, clis) : 'CLI 档案已删除') : '—'} · 记忆 {task.memoryEnabled === false ? '关' : '开'}
+                            {task.lastError ? <span className="oc-dot err" style={{ marginLeft: 6 }} title={task.lastError} /> : null}
+                          </div>
+                          <div className="oc-sched-row-desc" title={task.prompt}>{task.prompt}</div>
+                        </div>
+                        <div className="oc-sched-row-side">
+                          <span className={`oc-tag ${state.kind}`} title={state.title}>
+                            <span className={`oc-dot ${state.kind}`} />{state.text}
+                          </span>
+                          <Switch
+                            checked={task.enabled}
+                            title={task.enabled ? '停用任务' : '启用任务'}
+                            disabled={busyId === task.id || task.lastStatus === 'running'}
+                            onChange={() => toggle(task)}
+                          />
+                        </div>
+                        <div className="oc-sched-row-actions">
+                          <button
+                            type="button"
+                            className="oc-sched-icon-btn"
+                            title="编辑任务"
+                            disabled={busyId === task.id || task.lastStatus === 'running'}
+                            onClick={() => setModal({ task })}
+                          >
+                            <Icon name="edit" size={14} />
+                          </button>
+                          <button
+                            type="button"
+                            className="oc-sched-icon-btn"
+                            title="立即运行"
+                            disabled={busyId === task.id || task.lastStatus === 'running'}
+                            onClick={() => void runNow(task)}
+                          >
+                            <Icon name="play" size={14} />
+                          </button>
+                          <button
+                            type="button"
+                            className="oc-sched-icon-btn danger"
+                            title="删除任务（需二次确认）"
+                            disabled={busyId === task.id}
+                            onClick={() => setPendingRemove(task)}
+                          >
+                            <Icon name="trash" size={14} />
+                          </button>
+                        </div>
+                      </article>
+                    )
+                  })}
+                </div>
+              )}
+            </div>
+          </section>
+
+          {/* 右：任务详情（选中态按 id 绑定，数据全部取自真实任务） */}
+          <section className="oc-sched-card oc-sched-detail">
+            <div className="oc-sched-card-head">
+              <span className="oc-icon-box"><Icon name="file" /></span>
+              <div className="oc-card-head-main">
+                <h3>任务详情</h3>
+                <div className="sub">选中任务后查看完整配置</div>
+              </div>
+            </div>
+            {!selectedTask ? (
+              <div className="oc-sched-card-body tight">
+                <div className="oc-sched-empty">暂无定时任务详情</div>
+              </div>
+            ) : (
+              <>
+                <div className="oc-sched-card-body tight">
+                  <div className="oc-sched-kv"><span className="k">任务名</span><span className="v">{selectedTask.name}</span></div>
+                  <div className="oc-sched-kv"><span className="k">执行计划</span><span className="v">{describeSchedule(selectedTask)}</span></div>
+                  <div className="oc-sched-kv"><span className="k">下一次</span><span className="v">{detailNext}</span></div>
+                  <div className="oc-sched-kv"><span className="k">主 CLI / 模型</span><span className="v">{cfg ? (detailProfile ? profileFullLabel(detailProfile, clis) : 'CLI 档案已删除') : '—'}</span></div>
+                  <div className="oc-sched-kv"><span className="k">工作目录</span><span className="v" title={selectedTask.workDir}>{dirBase(selectedTask.workDir)}{detailDirMissing ? '（已不在清单）' : ''}</span></div>
+                  <div className="oc-sched-kv">
+                    <span className="k">状态</span>
+                    <span className="v">
+                      <span className={`oc-tag ${selectedTask.enabled ? 'ok' : 'off'}`}>
+                        <span className={`oc-dot ${selectedTask.enabled ? 'ok' : ''}`} />{selectedTask.enabled ? '已启用' : '已停用'}
+                      </span>
+                    </span>
                   </div>
-                  <div className="schedule-actions">
-                    <button type="button" disabled={busyId === task.id || task.lastStatus === 'running'} onClick={() => void runNow(task)}>
-                      立即运行
-                    </button>
-                    <button type="button" disabled={busyId === task.id || task.lastStatus === 'running'} onClick={() => toggle(task)}>
-                      {running ? '运行中' : task.enabled ? '停用' : '启用'}
-                    </button>
-                    <button type="button" disabled={busyId === task.id || task.lastStatus === 'running'} onClick={() => setModal({ task })}>编辑</button>
-                    <button type="button" className="danger" disabled={busyId === task.id} onClick={() => setPendingRemove(task)}>删除</button>
+                  <div className="oc-sched-kv">
+                    <span className="k">纳入长期记忆</span>
+                    <span className="v">{selectedTask.memoryEnabled === false ? '关（会话不进入待总结清单）' : '开'}</span>
                   </div>
-                </article>
-              )
-            })}
-          </div>
-        )}
-      </Section>
+                  <div className="oc-sched-kv"><span className="k">上次运行</span><span className="v">{selectedTask.lastRunAt ? formatRunAt(selectedTask.lastRunAt) : '—'}</span></div>
+                  {selectedTask.lastError ? (
+                    <div className="oc-sched-kv"><span className="k">最近错误</span><span className="v" style={{ color: 'var(--err)' }} title={selectedTask.lastError}>{selectedTask.lastError}</span></div>
+                  ) : null}
+                  <div className="oc-sched-prompt-box">{selectedTask.prompt}</div>
+                  <div className="oc-sched-callout">
+                    <Icon name="info" size={14} />
+                    <span>到点自动触发，也可点行尾「立即运行」手动执行；上次结果已落盘。</span>
+                  </div>
+                </div>
+                <div className="oc-sched-card-foot">
+                  <span className="hint">时间精确到小时、分钟、秒</span>
+                  <span className="spacer" />
+                  <button type="button" className="oc-btn-soft" onClick={() => setModal({ task: selectedTask })}>
+                    <Icon name="edit" size={13} />编辑任务
+                  </button>
+                </div>
+              </>
+            )}
+          </section>
+        </div>
+      </div>
 
       {pendingEnable && (
         <ConfirmDialog
@@ -487,7 +716,7 @@ export default function ScheduledTasksPage({ onNav }: { onNav: (v: View) => void
           onCancel={() => setPendingRemove(null)}
           onConfirm={() => void remove(pendingRemove)}
         >
-          将删除「{pendingRemove.name}」及它的运行状态记录；已启动的会话不受影响。
+          将删除「{pendingRemove.name}」及它的运行状态记录（删什么）；到点不再自动触发，已启动的会话与历史运行结果不受影响（后果）；此操作不可撤销，只能重新创建（是否可逆）。
         </ConfirmDialog>
       )}
 

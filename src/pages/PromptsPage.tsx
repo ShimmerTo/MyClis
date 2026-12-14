@@ -8,6 +8,7 @@ import type { View } from '../components/AppShell'
 import { ModalFrame } from '../components/approval'
 import { ConfirmDialog } from '../components/ConfirmDialog'
 import { MarkdownView } from '../components/MarkdownView'
+import { useTextFind } from '../components/explorer/useTextFind'
 import { PromptOptimizePendingModal, PromptOptimizeProfileModal } from '../components/PromptOptimizeModals'
 import { toast, toastOk, toastFail } from '../components/ToastHost'
 import { ipcErrorText } from '../notes'
@@ -32,6 +33,36 @@ type PendingSwitch = { kind: 'tag'; next: string } | { kind: 'doc'; next: string
 
 /** 「未打标签」筛选值：与标签 id 不会冲突 */
 const UNTAGGED_FILTER = '__untagged__'
+
+/**
+ * 跨导航保留的页面视图状态：切到别的菜单再回来时恢复搜索词、标签筛选、
+ * 选中文档、编辑模式和滚动位置。只存在内存，不写磁盘 / localStorage。
+ */
+const pageMemory: {
+  selected: string | null
+  tagFilter: string
+  search: string
+  mode: EditorMode
+  listScroll: number
+  editorScroll: number
+  previewScroll: number
+} = { selected: null, tagFilter: '', search: '', mode: 'preview', listScroll: 0, editorScroll: 0, previewScroll: 0 }
+
+/** textarea 没有文本节点，编辑模式下按字面量统计命中，与预览共用同一个查询串 */
+function findInText(text: string, query: string): { start: number; end: number }[] {
+  if (!query.trim()) return []
+  const hay = text.toLowerCase()
+  const needle = query.toLowerCase()
+  const matches: { start: number; end: number }[] = []
+  let from = 0
+  while (matches.length < 2000) {
+    const at = hay.indexOf(needle, from)
+    if (at < 0) break
+    matches.push({ start: at, end: at + query.length })
+    from = at + Math.max(1, query.length)
+  }
+  return matches
+}
 
 /** 列表展示名：去掉 .md 后缀，扩展名单独用徽标显示 */
 function promptTitle(name: string): string {
@@ -86,20 +117,26 @@ function formatHistoryTime(ms: number): string {
 
 type SaveStatus = 'idle' | 'loading' | 'saving' | 'saved' | 'error'
 
-interface CopyMenuProps {
+interface KbRowMenuProps {
   item: PromptInfo
   /** 复制内容进行中：禁用菜单项避免并发读盘 */
   busy: boolean
+  onHistory: (name: string) => void
+  onDelete: (name: string) => void
+  onOpenWindow: (name: string) => void
+  onTags: (name: string) => void
+  onOptimize: (name: string) => void
   onCopyPath: (item: PromptInfo) => void
   onCopyContent: (item: PromptInfo) => void
 }
 
 /**
- * 行内复制菜单：portal 到 body + fixed 定位，复用 .notes-menu 皮肤。
- * 列表在 .prompts-list-scroll 里滚动，内联绝对定位会被裁剪，只能挂到 body；
- * 滚动（capture）、外部点击、Esc 均可关闭，Esc 关闭后焦点回到触发按钮。
+ * 行内操作菜单：历史 / 标签 / 格式优化 / 浮窗打开 / 复制 / 删除全部收在这里，
+ * 编辑器头部只留编辑与预览模式切换。改名只在右侧标题处提供，左侧列表不承担改名。
+ * portal 到 body + fixed 定位，复用 .notes-menu 皮肤 —— 列表在 .oc-kb-list-scroll 里滚动，
+ * 内联绝对定位会被裁剪；滚动（capture）、外部点击、Esc 均可关闭，Esc 后焦点回到触发按钮。
  */
-function CopyMenu(props: CopyMenuProps): JSX.Element {
+function KbRowMenu(props: KbRowMenuProps): JSX.Element {
   const triggerRef = useRef<HTMLButtonElement>(null)
   const menuRef = useRef<HTMLDivElement>(null)
   const [pos, setPos] = useState<{ left: number; top: number } | null>(null)
@@ -148,10 +185,27 @@ function CopyMenu(props: CopyMenuProps): JSX.Element {
     menuRef.current?.querySelector<HTMLButtonElement>('[role="menuitem"]:not(:disabled)')?.focus()
   }, [open])
 
-  // 菜单项执行后收起菜单并把焦点还给触发按钮（标准菜单语义）
+  // 菜单项执行后收起菜单：行内输入框 / 确认框 / 弹窗已接管焦点时不再抢回触发按钮
   const closeAndRefocus = (): void => {
     setPos(null)
-    requestAnimationFrame(() => triggerRef.current?.focus())
+    requestAnimationFrame(() => {
+      const active = document.activeElement
+      if (
+        active &&
+        active !== document.body &&
+        active !== document.documentElement &&
+        active !== triggerRef.current
+      ) {
+        return
+      }
+      triggerRef.current?.focus()
+    })
+  }
+
+  /** 菜单项统一「先收起再执行」，避免动作里切换文档时菜单还挂在旧行的位置上 */
+  const run = (action: () => void): (() => void) => () => {
+    closeAndRefocus()
+    action()
   }
 
   return (
@@ -160,10 +214,10 @@ function CopyMenu(props: CopyMenuProps): JSX.Element {
         ref={triggerRef}
         type="button"
         className="prompts-row-icon"
-        aria-label={`复制「${promptTitle(props.item.name)}」的地址或内容`}
+        aria-label={`「${promptTitle(props.item.name)}」的更多操作`}
         aria-haspopup="menu"
         aria-expanded={pos !== null}
-        title="复制地址或内容"
+        title="更多操作"
         onClick={() => {
           if (pos) {
             setPos(null)
@@ -174,8 +228,10 @@ function CopyMenu(props: CopyMenuProps): JSX.Element {
           setPos({ left: box.left, top: box.bottom + 4 })
         }}
       >
-        <svg width="13" height="13" viewBox="0 0 16 16" aria-hidden="true">
-          <path d="M5.5 2.5h6a1 1 0 0 1 1 1v8M3.5 5.5h6a1 1 0 0 1 1 1v6a1 1 0 0 1-1 1h-6a1 1 0 0 1-1-1v-6a1 1 0 0 1 1-1Z" fill="none" stroke="currentColor" strokeWidth="1.4" />
+        <svg width="14" height="14" viewBox="0 0 16 16" aria-hidden="true">
+          <circle cx="3.2" cy="8" r="1.15" fill="currentColor" />
+          <circle cx="8" cy="8" r="1.15" fill="currentColor" />
+          <circle cx="12.8" cy="8" r="1.15" fill="currentColor" />
         </svg>
       </button>
       {pos &&
@@ -184,19 +240,39 @@ function CopyMenu(props: CopyMenuProps): JSX.Element {
             ref={menuRef}
             className="notes-menu prompts-copy-menu"
             role="menu"
-            aria-label="复制"
+            aria-label="知识操作"
             style={{ left: pos.left, top: pos.top }}
           >
-            <button type="button" role="menuitem" onClick={() => { closeAndRefocus(); props.onCopyPath(props.item) }}>
+            <button type="button" role="menuitem" onClick={run(() => props.onHistory(props.item.name))}>
+              历史版本
+            </button>
+            <button type="button" role="menuitem" onClick={run(() => props.onTags(props.item.name))}>
+              标签
+            </button>
+            <button type="button" role="menuitem" onClick={run(() => props.onOptimize(props.item.name))}>
+              格式优化
+            </button>
+            <button type="button" role="menuitem" onClick={run(() => props.onOpenWindow(props.item.name))}>
+              浮窗打开
+            </button>
+            <button
+              type="button"
+              role="menuitem"
+              disabled={props.busy}
+              onClick={run(() => props.onCopyPath(props.item))}
+            >
               复制文件地址
             </button>
             <button
               type="button"
               role="menuitem"
               disabled={props.busy}
-              onClick={() => { closeAndRefocus(); props.onCopyContent(props.item) }}
+              onClick={run(() => props.onCopyContent(props.item))}
             >
               {props.busy ? '读取中…' : '复制内容'}
+            </button>
+            <button type="button" role="menuitem" onClick={run(() => props.onDelete(props.item.name))}>
+              删除
             </button>
           </div>,
           document.body
@@ -215,7 +291,7 @@ export default function PromptsPage({ onNav }: Props): JSX.Element {
   const [tags, setTags] = useState<PromptTag[]>([])
   const [loading, setLoading] = useState(true)
   const [loadError, setLoadError] = useState('')
-  const [selected, setSelected] = useState<string | null>(null)
+  const [selected, setSelected] = useState<string | null>(pageMemory.selected)
   const [content, setContent] = useState('')
   const [savedContent, setSavedContent] = useState('')
   const [status, setStatus] = useState<SaveStatus>('idle')
@@ -227,7 +303,7 @@ export default function PromptsPage({ onNav }: Props): JSX.Element {
   const [readFailed, setReadFailed] = useState(false)
 
   // 标签筛选：tagFilter 决定展示哪个标签下的文档，空表示全部知识，UNTAGGED_FILTER 表示未打标签
-  const [tagFilter, setTagFilter] = useState('')
+  const [tagFilter, setTagFilter] = useState(pageMemory.tagFilter)
 
   const [creating, setCreating] = useState(false)
   const [createName, setCreateName] = useState('')
@@ -241,22 +317,26 @@ export default function PromptsPage({ onNav }: Props): JSX.Element {
   const [tagError, setTagError] = useState('')
   const [tagBusy, setTagBusy] = useState(false)
   const [pendingTagDelete, setPendingTagDelete] = useState<string | null>(null)
+  // 标签管理弹窗：把标签重命名 / 删除收进统一入口，复用既有编辑弹窗与二次确认
+  const [tagManagerOpen, setTagManagerOpen] = useState(false)
 
   // 单篇知识的标签勾选弹窗
   const [tagPickerOpen, setTagPickerOpen] = useState(false)
+  // 弹窗作用的目标文档：可从列表任意行的菜单打开，不一定是当前选中项
+  const [tagPickerName, setTagPickerName] = useState('')
   const [tagPickerSelected, setTagPickerSelected] = useState<string[]>([])
   const [tagPickerNewName, setTagPickerNewName] = useState('')
   const [tagPickerError, setTagPickerError] = useState('')
   const [tagPickerBusy, setTagPickerBusy] = useState(false)
 
   // 搜索：名称+正文防抖（约250ms）请求，序号ref防竞态，失败回退为仅按名称本地过滤
-  const [search, setSearch] = useState('')
+  const [search, setSearch] = useState(pageMemory.search)
   const [searchHits, setSearchHits] = useState<string[] | null>(null)
   const [searchFailed, setSearchFailed] = useState(false)
   const [searching, setSearching] = useState(false)
   const searchSeqRef = useRef(0)
   const searchTimerRef = useRef<number | null>(null)
-  const [mode, setMode] = useState<EditorMode>('preview')
+  const [mode, setMode] = useState<EditorMode>(pageMemory.mode)
 
   const [renaming, setRenaming] = useState(false)
   const [renameName, setRenameName] = useState('')
@@ -314,19 +394,44 @@ export default function PromptsPage({ onNav }: Props): JSX.Element {
   // 分栏同步滚动：两侧各持一个滚动容器，程序写入对侧时记时间戳，避免来回抖动
   const editorScrollRef = useRef<HTMLTextAreaElement>(null)
   const previewScrollRef = useRef<HTMLDivElement>(null)
+  const listScrollRef = useRef<HTMLDivElement>(null)
   const scrollLockRef = useRef<{ el: HTMLElement | null; at: number }>({ el: null, at: 0 })
   const scrollRafRef = useRef<number | null>(null)
   const scrollPairRef = useRef<{ src: HTMLElement; dst: HTMLElement } | null>(null)
+  // 恢复滚动位置时的程序性 scroll 不再触发对侧同步，避免把刚恢复的位置又追成对侧比例
+  const restoringScrollRef = useRef(false)
+
+  // 文档内查找：预览 / 分栏用 CSS Custom Highlight，纯编辑模式退回 textarea 选区定位
+  const [findOpen, setFindOpen] = useState(false)
+  const findInputRef = useRef<HTMLInputElement>(null)
+  const find = useTextFind(previewScrollRef, {
+    enabled: findOpen && mode !== 'edit' && !!selected && content.trim().length > 0,
+    filePath: selected,
+    content,
+    mode
+  })
+  const [editFindIndex, setEditFindIndex] = useState(0)
+  const editFindMatches = useMemo(
+    () => (findOpen && mode !== 'preview' ? findInText(content, find.query) : []),
+    [findOpen, mode, content, find.query]
+  )
+  const findTotal = mode === 'edit' ? editFindMatches.length : find.total
+  const findActive = mode === 'edit' ? editFindIndex : find.activeIndex
+  const findOverflow = mode === 'edit' ? editFindMatches.length >= 2000 : find.overflow
 
   // 连续保存的 toast 节流（约 1500ms），窗口内连续自动保存合并为一条，避免刷屏
   const lastSaveToastAtRef = useRef(0)
   const saveToastTimerRef = useRef<number | null>(null)
   const lastSavedNameRef = useRef('')
+  // Ctrl+S 手动保存期间由快捷键自己给反馈，避免与 runSave 内部的成功提示重复弹两条。
+  // 用计数而非布尔：快速连按两次 Ctrl+S 时，第一次的 finally 不会把第二次的抑制提前复位。
+  const manualSaveCountRef = useRef(0)
 
   const notifySaveSuccess = useCallback((name: string) => {
+    lastSavedNameRef.current = name
+    if (manualSaveCountRef.current > 0) return
     const now = Date.now()
     const elapsed = now - lastSaveToastAtRef.current
-    lastSavedNameRef.current = name
 
     if (elapsed >= 1500) {
       if (saveToastTimerRef.current !== null) {
@@ -461,6 +566,10 @@ export default function PromptsPage({ onNav }: Props): JSX.Element {
 
   const openPrompt = useCallback(async (name: string): Promise<void> => {
     const seq = ++loadSeqRef.current
+    setFindOpen(false)
+    // 切文档必须清掉旧查询词，否则下次 Ctrl+F 会拿旧词立即搜新文档
+    find.clear()
+    setEditFindIndex(0)
     closeHistory()
     setStatus('loading')
     setError('')
@@ -511,13 +620,16 @@ export default function PromptsPage({ onNav }: Props): JSX.Element {
     }
   }, [])
 
-  // 首屏加载完成后自动打开第一篇文档（单次执行，禁止监听 tagFilter 反复打开）
+  // 首屏加载完成后打开上次选中的文档；没有记忆或已不在当前筛选下时退回第一篇（单次执行）
   useEffect(() => {
     if (didInitOpenRef.current) return
     if (loading || loadError || items.length === 0) return
     didInitOpenRef.current = true
     if (selectedRef.current !== null) return
-    const first = items.find((item) => matchesFilter(item, tagFilter))
+    const remembered = pageMemory.selected ? items.find((item) => item.name === pageMemory.selected) : undefined
+    const first = remembered && matchesFilter(remembered, tagFilter)
+      ? remembered
+      : items.find((item) => matchesFilter(item, tagFilter))
     if (first) {
       void openPrompt(first.name)
     }
@@ -546,14 +658,88 @@ export default function PromptsPage({ onNav }: Props): JSX.Element {
 
   useEffect(() => {
     const onKeyDown = (event: KeyboardEvent): void => {
-      if ((event.ctrlKey || event.metaKey) && event.key.toLowerCase() === 's') {
+      if ((event.ctrlKey || event.metaKey) && !event.altKey && event.key.toLowerCase() === 's') {
         event.preventDefault()
+        const name = selectedRef.current
+        if (!name || readFailedRef.current) return
+        manualSaveCountRef.current += 1
         void flushPending()
+          .then((ok) => {
+            if (!ok) return
+            if (saveToastTimerRef.current !== null) {
+              window.clearTimeout(saveToastTimerRef.current)
+              saveToastTimerRef.current = null
+            }
+            lastSaveToastAtRef.current = Date.now()
+            toastOk(`已保存「${promptTitle(name)}」`)
+          })
+          .finally(() => {
+            manualSaveCountRef.current = Math.max(0, manualSaveCountRef.current - 1)
+          })
       }
     }
     window.addEventListener('keydown', onKeyDown)
     return () => window.removeEventListener('keydown', onKeyDown)
   }, [flushPending])
+
+  // 跨导航保留：状态变化即写回模块级内存，切回来时用同值初始化
+  useEffect(() => { pageMemory.tagFilter = tagFilter }, [tagFilter])
+  useEffect(() => { pageMemory.search = search }, [search])
+  useEffect(() => { pageMemory.mode = mode }, [mode])
+  useEffect(() => { pageMemory.selected = selected }, [selected])
+
+  // Ctrl+F 打开文档内查找：只在已有选中文档时接管，避免在空编辑器里拦住浏览器默认行为
+  useEffect(() => {
+    const onKeyDown = (event: KeyboardEvent): void => {
+      if ((event.ctrlKey || event.metaKey) && event.key.toLowerCase() === 'f') {
+        if (!selectedRef.current) return
+        event.preventDefault()
+        setFindOpen(true)
+        window.setTimeout(() => {
+          findInputRef.current?.focus()
+          findInputRef.current?.select()
+        }, 0)
+        return
+      }
+      // 焦点不在查找输入框时，Esc 也要能收起查找条（输入框内由它自己的 onKeyDown 处理）
+      if (event.key === 'Escape' && findOpen) {
+        // 二级菜单/弹窗打开时，Esc 先归它们
+        if (document.querySelector('.prompts-copy-menu, .confirm-overlay, .notes-menu, .approval-backdrop')) return
+        event.preventDefault()
+        setFindOpen(false)
+        find.clear()
+        setEditFindIndex(0)
+      }
+    }
+    window.addEventListener('keydown', onKeyDown)
+    return () => window.removeEventListener('keydown', onKeyDown)
+  }, [findOpen, find.clear])
+
+  // 列表滚动位置恢复：等列表渲染完成后再写回
+  useEffect(() => {
+    if (loading) return
+    const raf = requestAnimationFrame(() => {
+      if (listScrollRef.current) listScrollRef.current.scrollTop = pageMemory.listScroll
+    })
+    return () => cancelAnimationFrame(raf)
+  }, [loading])
+
+  // 切回来打开的还是同一篇：正文渲染后恢复编辑 / 预览区的滚动位置；本次挂载只恢复一次
+  const restoredDocScrollRef = useRef(false)
+  useEffect(() => {
+    if (restoredDocScrollRef.current || !selected || !content || status === 'loading') return
+    const raf = requestAnimationFrame(() => {
+      restoringScrollRef.current = true
+      if (editorScrollRef.current) editorScrollRef.current.scrollTop = pageMemory.editorScroll
+      if (previewScrollRef.current) previewScrollRef.current.scrollTop = pageMemory.previewScroll
+      restoredDocScrollRef.current = true
+      window.setTimeout(() => { restoringScrollRef.current = false }, 120)
+    })
+    return () => cancelAnimationFrame(raf)
+  }, [selected, content, status])
+
+  // 编辑模式命中集合随正文 / 查询变化后，从第一条重新开始
+  useEffect(() => { setEditFindIndex(0) }, [editFindMatches])
 
   // 保存闪光、保存toast与搜索防抖定时器跟着页面卸载一起收掉，避免对已卸载组件 setState 或残留异步动作
   useEffect(() => () => {
@@ -774,9 +960,9 @@ export default function PromptsPage({ onNav }: Props): JSX.Element {
     }
   }
 
-  /** 打开历史版本弹窗：列出最近版本并默认预览最新一版 */
-  const openHistory = async (): Promise<void> => {
-    const name = selectedRef.current
+  /** 打开历史版本弹窗：列出最近版本并默认预览最新一版；可从列表行菜单指定文档 */
+  const openHistory = async (target?: string): Promise<void> => {
+    const name = target ?? selectedRef.current
     if (!name) return
     closeHistory()
     const listSeq = ++historyListSeqRef.current
@@ -785,11 +971,11 @@ export default function PromptsPage({ onNav }: Props): JSX.Element {
     setHistoryLoading(true)
     try {
       const list = await window.clichilds.promptHistoryList(name)
-      if (historyListSeqRef.current !== listSeq || selectedRef.current !== name) return
+      if (historyListSeqRef.current !== listSeq) return
       setHistoryEntries(list)
       if (list.length > 0) await previewHistory(name, list[0].id)
     } catch (err) {
-      if (historyListSeqRef.current !== listSeq || selectedRef.current !== name) return
+      if (historyListSeqRef.current !== listSeq) return
       setHistoryError(`读取历史版本失败：${ipcErrorText(err)}`)
     } finally {
       if (historyListSeqRef.current === listSeq) setHistoryLoading(false)
@@ -801,7 +987,7 @@ export default function PromptsPage({ onNav }: Props): JSX.Element {
    * 保存失败就取消恢复，避免静默丢掉用户还没写入磁盘的修改。
    */
   const restoreHistory = async (): Promise<void> => {
-    const name = selectedRef.current
+    const name = historyName
     const id = historySelected
     if (!name || !id || historyRestoring) return
     setHistoryRestoring(true)
@@ -1237,10 +1423,12 @@ export default function PromptsPage({ onNav }: Props): JSX.Element {
     }
   }
 
-  /** 打开当前文档的标签勾选弹窗，默认勾选磁盘上的已有归属 */
-  const openTagPicker = (): void => {
-    if (!selectedRef.current) return
-    const current = items.find((item) => item.name === selectedRef.current)
+  /** 打开指定文档的标签勾选弹窗，默认勾选磁盘上的已有归属；不传时用当前选中项 */
+  const openTagPicker = (target?: string): void => {
+    const name = target ?? selectedRef.current
+    if (!name) return
+    const current = items.find((item) => item.name === name)
+    setTagPickerName(name)
     setTagPickerSelected(current?.tags.map((tag) => tag.id) ?? [])
     setTagPickerNewName('')
     setTagPickerError('')
@@ -1249,6 +1437,7 @@ export default function PromptsPage({ onNav }: Props): JSX.Element {
   const closeTagPicker = (): void => {
     if (tagPickerBusy) return
     setTagPickerOpen(false)
+    setTagPickerName('')
     setTagPickerError('')
     setTagPickerNewName('')
   }
@@ -1276,7 +1465,7 @@ export default function PromptsPage({ onNav }: Props): JSX.Element {
 
   /** 保存文档标签：后端返回合并后的完整条目，就地替换这一项 */
   const submitTagPicker = async (): Promise<void> => {
-    const name = selectedRef.current
+    const name = tagPickerName
     if (!name || tagPickerBusy) return
     setTagPickerBusy(true)
     setTagPickerError('')
@@ -1326,6 +1515,8 @@ export default function PromptsPage({ onNav }: Props): JSX.Element {
   const onEditorScroll = useCallback(
     (event: ReactUIEvent<HTMLTextAreaElement>): void => {
       const src = event.currentTarget
+      pageMemory.editorScroll = src.scrollTop
+      if (restoringScrollRef.current) return
       const lock = scrollLockRef.current
       if (lock.el === src && performance.now() - lock.at < SCROLL_SYNC_LOCK_MS) return
       queueScrollSync(src, previewScrollRef.current)
@@ -1336,6 +1527,8 @@ export default function PromptsPage({ onNav }: Props): JSX.Element {
   const onPreviewScroll = useCallback(
     (event: ReactUIEvent<HTMLDivElement>): void => {
       const src = event.currentTarget
+      pageMemory.previewScroll = src.scrollTop
+      if (restoringScrollRef.current) return
       const lock = scrollLockRef.current
       if (lock.el === src && performance.now() - lock.at < SCROLL_SYNC_LOCK_MS) return
       queueScrollSync(src, editorScrollRef.current)
@@ -1351,26 +1544,42 @@ export default function PromptsPage({ onNav }: Props): JSX.Element {
     []
   )
 
-  /** 预览区双击切到分栏：落在链接上不切换，并清掉双击顺带产生的选区 */
+  /** 预览区双击切到分栏：落在链接上不切换，并清掉双击顺带产生的选区。
+      查找条打开时双击多半是在选中命中文本，保持当前模式，不切编辑/分栏。 */
   const handlePreviewDoubleClick = (event: ReactMouseEvent<HTMLDivElement>): void => {
+    if (findOpen) return
     if ((event.target as HTMLElement).closest('a, button')) return
     window.getSelection()?.removeAllRanges()
     setMode('split')
   }
 
+  /** 文档内查找：预览 / 分栏交给 useTextFind，纯编辑模式按字符偏移定位 textarea 选区 */
+  const stepFind = useCallback((delta: number): void => {
+    if (mode !== 'edit') {
+      if (delta > 0) find.next()
+      else find.prev()
+      return
+    }
+    if (editFindMatches.length === 0) return
+    const next = (editFindIndex + delta + editFindMatches.length) % editFindMatches.length
+    setEditFindIndex(next)
+    const area = editorScrollRef.current
+    const match = editFindMatches[next]
+    if (!area || !match) return
+    area.focus()
+    area.setSelectionRange(match.start, match.end)
+    const ratio = match.start / Math.max(1, content.length)
+    area.scrollTop = ratio * Math.max(0, area.scrollHeight - area.clientHeight)
+  }, [mode, find, editFindMatches, editFindIndex, content])
+
+  const closeFind = useCallback((): void => {
+    setFindOpen(false)
+    find.clear()
+    setEditFindIndex(0)
+    if (editorScrollRef.current && mode === 'edit') editorScrollRef.current.setSelectionRange(0, 0)
+  }, [find, mode])
+
   const dirty = selected !== null && content !== savedContent
-  const statusText =
-    status === 'loading'
-      ? '读取中…'
-      : status === 'saving'
-        ? '保存中…'
-        : status === 'error'
-          ? '出错'
-          : dirty
-            ? '有未保存修改，稍后自动保存'
-            : status === 'saved'
-              ? '已保存'
-              : ''
 
   return (
     <>
@@ -1382,7 +1591,7 @@ export default function PromptsPage({ onNav }: Props): JSX.Element {
         actions={
           <button
             type="button"
-            className="secondary prompts-create-btn"
+            className="oc-kb-head-btn primary"
             onClick={startCreate}
             disabled={creating}
           >
@@ -1390,8 +1599,43 @@ export default function PromptsPage({ onNav }: Props): JSX.Element {
           </button>
         }
       >
-        <div className="prompts-page">
-          <section className="prompts-home">
+        <div className="oc-kb-page">
+          <div className="oc-kb-pills-row">
+            <div className="oc-kb-pills" role="group" aria-label="按标签筛选">
+              <button
+                type="button"
+                className={`oc-kb-pill${tagFilter === '' ? ' on' : ''}`}
+                aria-pressed={tagFilter === ''}
+                onClick={() => void switchFilter('')}
+              >
+                全部 <span className="oc-kb-pill-count">{items.length}</span>
+              </button>
+              {tags.map((tag) => (
+                <button
+                  key={tag.id}
+                  type="button"
+                  className={`oc-kb-pill${tagFilter === tag.id ? ' on' : ''}`}
+                  aria-pressed={tagFilter === tag.id}
+                  onClick={() => void switchFilter(tag.id)}
+                  title={tag.name}
+                >
+                  {tag.name} <span className="oc-kb-pill-count">{tagCounts.get(tag.id) ?? 0}</span>
+                </button>
+              ))}
+              <button
+                type="button"
+                className={`oc-kb-pill${tagFilter === UNTAGGED_FILTER ? ' on' : ''}`}
+                aria-pressed={tagFilter === UNTAGGED_FILTER}
+                onClick={() => void switchFilter(UNTAGGED_FILTER)}
+              >
+                未打标签 <span className="oc-kb-pill-count">{untaggedCount}</span>
+              </button>
+            </div>
+            <div className="oc-kb-pills-actions">
+              <button type="button" className="oc-kb-chip-btn" onClick={openTagCreate}>+ 新建标签</button>
+              <button type="button" className="oc-kb-chip-btn" onClick={() => setTagManagerOpen(true)}>管理标签</button>
+            </div>
+          </div>
             {readyJobs.length > 0 && (
               <div className="prompts-pending-banner">
                 <div className="prompts-pending-banner-head">
@@ -1515,194 +1759,117 @@ export default function PromptsPage({ onNav }: Props): JSX.Element {
                 </div>
               </div>
             )}
-            <div className="prompts-home-head">
-              <div className="prompts-home-title">
-                <h2>标签总览</h2>
-                <p>
-                  共 {items.length} 篇知识 · {tags.length} 个标签 · {untaggedCount} 篇未打标签
-                </p>
+
+          <div className="oc-kb-split">
+            <aside className="oc-kb-list">
+              <div className="oc-kb-search">
+                <svg className="oc-kb-search-icon" width="14" height="14" viewBox="0 0 16 16" aria-hidden="true">
+                  <circle cx="7" cy="7" r="4.4" fill="none" stroke="currentColor" strokeWidth="1.4" />
+                  <path d="m10.4 10.4 3 3" fill="none" stroke="currentColor" strokeWidth="1.4" strokeLinecap="round" />
+                </svg>
+                <input
+                  className="oc-kb-search-input"
+                  placeholder="搜索名称或正文，空格分隔多个关键词"
+                  spellCheck={false}
+                  value={search}
+                  onChange={(e) => setSearch(e.target.value)}
+                  aria-label="搜索名称或正文，空格分隔多个关键词"
+                />
               </div>
-              <div className="prompts-home-actions">
-                <button type="button" className="secondary" onClick={openTagCreate}>
-                  + 新建标签
-                </button>
+              <div className="oc-kb-list-caption">
+                <span className="oc-kb-list-caption-title" title={filterLabel}>{filterLabel}</span>
+                <span className="oc-kb-list-caption-count">{searching ? '搜索中…' : `${visibleItems.length} 篇`}</span>
               </div>
-            </div>
-            {loading ? (
-              <div className="prompts-list-empty">加载中…</div>
-            ) : loadError ? (
-              <div className="prompts-list-empty">{loadError}</div>
-            ) : (
-              <>
-                <div className="prompts-tag-grid">
-                  <button
-                    type="button"
-                    className={`prompts-tag-card is-all${tagFilter === '' ? ' is-active' : ''}`}
-                    aria-pressed={tagFilter === ''}
-                    onClick={() => void switchFilter('')}
-                  >
-                    <span className="prompts-tag-card-name">全部知识</span>
-                    <span className="prompts-tag-card-count">{items.length}</span>
-                    <span className="prompts-tag-card-hint">篇文档 · 点击查看</span>
-                  </button>
-                  {tags.map((tag) => (
-                    <div key={tag.id} className={`prompts-tag-card${tagFilter === tag.id ? ' is-active' : ''}`}>
-                      <button
-                        type="button"
-                        className="prompts-tag-card-main"
-                        aria-pressed={tagFilter === tag.id}
-                        onClick={() => void switchFilter(tag.id)}
+              <div
+                className="oc-kb-list-scroll"
+                ref={listScrollRef}
+                onScroll={(e) => { pageMemory.listScroll = e.currentTarget.scrollTop }}
+              >
+                {loading ? (
+                  <div className="oc-kb-list-empty">加载中…</div>
+                ) : loadError ? (
+                  <div className="oc-kb-list-empty">{loadError}</div>
+                ) : items.length === 0 ? (
+                  <div className="oc-kb-list-empty">还没有知识</div>
+                ) : visibleItems.length === 0 ? (
+                  <div className="oc-kb-list-empty">{searching ? '搜索中…' : '没有匹配的知识'}</div>
+                ) : (
+                  visibleItems.map((item) => {
+                    const running = optJobs.some((job) => job.status === 'running' && job.promptName === item.name)
+                    return (
+                      <div
+                        key={item.name}
+                        className={`oc-kb-row${selected === item.name ? ' on' : ''}`}
                       >
-                        <span className="prompts-tag-card-name" title={tag.name}>
-                          {tag.name}
-                        </span>
-                        <span className="prompts-tag-card-count">{tagCounts.get(tag.id) ?? 0}</span>
-                        <span className="prompts-tag-card-hint">篇文档 · 点击查看</span>
-                      </button>
-                      <div className="prompts-tag-card-actions">
-                        <button
-                          type="button"
-                          className="prompts-row-icon"
-                          title="重命名标签"
-                          aria-label={`重命名标签「${tag.name}」`}
-                          onClick={(e) => {
-                            e.stopPropagation()
-                            openTagRename(tag)
+                        {savedFlash?.name === item.name && (
+                          <span key={savedFlash.token} className="prompts-save-snake" aria-hidden="true" />
+                        )}
+                        <div
+                          className="oc-kb-row-main"
+                          role="button"
+                          tabIndex={0}
+                          title={`${item.name} · ${formatSize(item.size)}`}
+                          onClick={() => void selectPrompt(item.name)}
+                          onKeyDown={(e) => {
+                            if (e.key === 'Enter' || e.key === ' ') {
+                              e.preventDefault()
+                              void selectPrompt(item.name)
+                            }
                           }}
                         >
-                          <svg width="13" height="13" viewBox="0 0 16 16" aria-hidden="true">
-                            <path d="M11.3 2.4a1.4 1.4 0 0 1 2 2L5 12.7 2.5 13.5l.8-2.5 8-8.6Z" fill="none" stroke="currentColor" strokeWidth="1.3" strokeLinejoin="round" />
-                          </svg>
-                        </button>
-                        <button
-                          type="button"
-                          className="prompts-row-icon"
-                          title="删除标签"
-                          aria-label={`删除标签「${tag.name}」`}
-                          onClick={(e) => {
-                            e.stopPropagation()
-                            setPendingTagDelete(tag.id)
-                          }}
-                        >
-                          <svg width="13" height="13" viewBox="0 0 16 16" aria-hidden="true">
-                            <path d="M3.5 4.5h9M6.5 4.5V3h3v1.5M4.8 4.5l.5 8h5.4l.5-8" fill="none" stroke="currentColor" strokeWidth="1.3" strokeLinecap="round" strokeLinejoin="round" />
-                          </svg>
-                        </button>
+                          <span className="oc-kb-row-title">{promptTitle(item.name)}</span>
+                          <span className="oc-kb-row-sub">
+                            {item.tags.length > 0 ? (
+                              <>
+                                <span className="oc-kb-row-tag">{item.tags[0].name}</span>
+                                {item.tags.length > 1 && (
+                                  <span className="oc-kb-row-tag is-more">+{item.tags.length - 1}</span>
+                                )}
+                              </>
+                            ) : (
+                              <span className="oc-kb-row-tag is-muted">未打标签</span>
+                            )}
+                            <span className="oc-kb-row-sep" aria-hidden="true">·</span>
+                            <span className="oc-kb-row-date">{formatTime(item.updatedAt)}</span>
+                          </span>
+                        </div>
+                        {running && (
+                          <span className="oc-kb-row-running" title="正在生成格式优化草稿" aria-hidden="true" />
+                        )}
+                        <div className="oc-kb-row-actions">
+                          <KbRowMenu
+                            item={item}
+                            busy={copyContentBusy}
+                            onHistory={(name) => void openHistory(name)}
+                            onDelete={(name) => setPendingDelete(name)}
+                            onOpenWindow={(name) => {
+                              void window.clichilds
+                                .openPromptWindow(name)
+                                .catch((error: unknown) => toastFail(ipcErrorText(error)))
+                            }}
+                            onTags={(name) => openTagPicker(name)}
+                            onOptimize={(name) => startOptimizeFor(name)}
+                            onCopyPath={(target) => void copyPromptPath(target)}
+                            onCopyContent={(target) => void copyPromptContent(target)}
+                          />
+                        </div>
                       </div>
-                    </div>
-                  ))}
-                  <button
-                    type="button"
-                    className={`prompts-tag-card is-untagged${tagFilter === UNTAGGED_FILTER ? ' is-active' : ''}`}
-                    aria-pressed={tagFilter === UNTAGGED_FILTER}
-                    onClick={() => void switchFilter(UNTAGGED_FILTER)}
-                  >
-                    <span className="prompts-tag-card-name">未打标签</span>
-                    <span className="prompts-tag-card-count">{untaggedCount}</span>
-                    <span className="prompts-tag-card-hint">篇文档 · 点击查看</span>
-                  </button>
-                </div>
-              </>
-            )}
-          </section>
-
-          <div className="prompts-workspace">
-            <aside className="prompts-list">
-              <div className="prompts-list-head">
-                <span className="prompts-list-title" title={filterLabel}>
-                  {filterLabel}
-                </span>
-                <span className="prompts-count">{searching ? '搜索中…' : visibleItems.length}</span>
+                    )
+                  })
+                )}
               </div>
-            <div className="prompts-search">
-              <input
-                className="prompts-name-input"
-                placeholder="搜索名称或正文，空格分隔多个关键词"
-                spellCheck={false}
-                value={search}
-                onChange={(e) => setSearch(e.target.value)}
-                aria-label="搜索名称或正文，空格分隔多个关键词"
-              />
-            </div>
-            <div className="prompts-list-scroll">
-              {loading ? (
-                <div className="prompts-list-empty">加载中…</div>
-              ) : loadError ? (
-                <div className="prompts-list-empty">{loadError}</div>
-              ) : items.length === 0 ? (
-                <div className="prompts-list-empty">还没有知识</div>
-              ) : visibleItems.length === 0 ? (
-                <div className="prompts-list-empty">{searching ? '搜索中…' : '没有匹配的知识'}</div>
-              ) : (
-                visibleItems.map((item) => {
-                  const running = optJobs.some((job) => job.status === 'running' && job.promptName === item.name)
-                  return (
-                    <div key={item.name} className={`prompts-list-item${selected === item.name ? ' active' : ''}`}>
-                      {savedFlash?.name === item.name && (
-                        <span key={savedFlash.token} className="prompts-save-snake" aria-hidden="true" />
-                      )}
-                      <button
-                        type="button"
-                        className="prompts-list-main"
-                        title={item.name}
-                        onClick={() => void selectPrompt(item.name)}
-                      >
-                        <span className="prompts-list-name">{promptTitle(item.name)}</span>
-                        <span className="prompts-list-ext">MD</span>
-                        <span className="prompts-list-meta">
-                          {item.tags.length > 0 && (
-                            <span className="prompts-row-tags">
-                              {item.tags.slice(0, 2).map((tag) => (
-                                <span key={tag.id} className="prompts-tag-chip">
-                                  {tag.name}
-                                </span>
-                              ))}
-                              {item.tags.length > 2 && (
-                                <span className="prompts-tag-chip is-more">+{item.tags.length - 2}</span>
-                              )}
-                            </span>
-                          )}
-                          {formatSize(item.size)} · {formatTime(item.updatedAt)}
-                        </span>
-                      </button>
-                      <div className="prompts-list-actions">
-                        <CopyMenu
-                          item={item}
-                          busy={copyContentBusy}
-                          onCopyPath={(target) => void copyPromptPath(target)}
-                          onCopyContent={(target) => void copyPromptContent(target)}
-                        />
-                        <button
-                          type="button"
-                          className="prompts-row-icon prompts-row-optimize"
-                          aria-label={`优化「${promptTitle(item.name)}」的格式`}
-                          title={running ? '优化中' : '格式优化'}
-                          disabled={running}
-                          onClick={() => startOptimizeFor(item.name)}
-                        >
-                          <svg width="13" height="13" viewBox="0 0 16 16" aria-hidden="true">
-                            <path d="M8 2.5 9.1 5.6 12.2 6.7 9.1 7.8 8 10.9 6.9 7.8 3.8 6.7 6.9 5.6 8 2.5Z" fill="currentColor" />
-                            <path d="M12.4 10.6l.6 1.6 1.6.6-1.6.6-.6 1.6-.6-1.6-1.6-.6 1.6-.6.6-1.6Z" fill="currentColor" opacity=".7" transform="scale(0.72) translate(5.4 3.4)" />
-                          </svg>
-                        </button>
-                      </div>
-                    </div>
-                  )
-                })
-              )}
-            </div>
-          </aside>
+            </aside>
 
-          <section className="prompts-editor">
+          <section className="oc-kb-editor">
             {selected ? (
               <>
-                <header className="prompts-editor-head">
-                  <div className="prompts-editor-title">
+                <header className="oc-kb-editor-head">
+                  <div className="oc-kb-title-wrap">
                     {renaming ? (
-                      <div className="prompts-rename">
+                      <div className="oc-kb-rename">
                         <input
                           autoFocus
-                          className="prompts-name-input"
+                          className="oc-kb-title-input"
                           value={renameName}
                           spellCheck={false}
                           disabled={renameBusy}
@@ -1711,26 +1878,42 @@ export default function PromptsPage({ onNav }: Props): JSX.Element {
                             setRenameError('')
                           }}
                           onKeyDown={(e) => {
-                            if (e.key === 'Enter') void submitRename()
-                            else if (e.key === 'Escape' && !renameBusy) setRenaming(false)
+                            if (e.key === 'Enter') {
+                              // 部分中文 IME 确认候选词时 isComposing 为 false、keyCode 为 229
+                              const native = e.nativeEvent
+                              if (native.isComposing || (native as KeyboardEvent).keyCode === 229) return
+                              void submitRename()
+                            } else if (e.key === 'Escape' && !renameBusy) {
+                              // 只取消重命名，别让页面级 Esc（查找条）跟着一起响应
+                              e.stopPropagation()
+                              setRenaming(false)
+                            }
                           }}
                         />
-                        <span className="prompts-rename-ext">.md</span>
-                        <button type="button" className="secondary" onClick={() => void submitRename()} disabled={renameBusy}>
+                        <span className="oc-kb-title-ext">.md</span>
+                        <button type="button" className="oc-kb-btn is-primary" onClick={() => void submitRename()} disabled={renameBusy}>
                           {renameBusy ? '保存中…' : '确定'}
                         </button>
-                        <button type="button" className="secondary" onClick={() => setRenaming(false)} disabled={renameBusy}>
+                        <button type="button" className="oc-kb-btn" onClick={() => setRenaming(false)} disabled={renameBusy}>
                           取消
                         </button>
                       </div>
                     ) : (
                       <>
-                        <span className="prompts-editor-name">{promptTitle(selected)}</span>
-                        <span className="prompts-editor-ext">.md</span>
+                        <button
+                          type="button"
+                          className="oc-kb-title"
+                          title="点击重命名"
+                          aria-label={`重命名「${promptTitle(selected)}」`}
+                          onClick={startRename}
+                        >
+                          {promptTitle(selected)}
+                        </button>
+                        <span className="oc-kb-title-ext">.md</span>
                         {selectedInfo && selectedInfo.tags.length > 0 && (
-                          <span className="prompts-editor-tags">
+                          <span className="oc-kb-title-tags">
                             {selectedInfo.tags.map((tag) => (
-                              <span key={tag.id} className="prompts-tag-chip">
+                              <span key={tag.id} className="oc-kb-tag">
                                 {tag.name}
                               </span>
                             ))}
@@ -1738,24 +1921,21 @@ export default function PromptsPage({ onNav }: Props): JSX.Element {
                         )}
                       </>
                     )}
-                    {!renaming && statusText && (
-                      <span className={`prompts-save-state is-${status}${dirty ? ' is-dirty' : ''}`}>{statusText}</span>
-                    )}
                   </div>
                   {!renaming && (
-                    <div className="prompts-editor-actions">
-                      <div className="prompts-mode-switch" role="group" aria-label="编辑器模式">
+                    <div className="oc-kb-editor-actions">
+                      <div className="oc-kb-seg" role="group" aria-label="编辑器模式">
                         {(
                           [
+                            ['edit', '编辑'],
                             ['preview', '预览'],
-                            ['split', '分栏'],
-                            ['edit', '编辑']
+                            ['split', '分栏']
                           ] as const
                         ).map(([value, label]) => (
                           <button
                             key={value}
                             type="button"
-                            className={`prompts-mode-btn${mode === value ? ' is-active' : ''}`}
+                            className={`oc-kb-seg-item${mode === value ? ' on' : ''}`}
                             aria-pressed={mode === value}
                             onClick={() => setMode(value)}
                           >
@@ -1763,103 +1943,178 @@ export default function PromptsPage({ onNav }: Props): JSX.Element {
                           </button>
                         ))}
                       </div>
-                      <button
-                        type="button"
-                        className="secondary"
-                        onClick={openTagPicker}
-                        disabled={readFailed}
-                        title="给这份知识打标签"
-                      >
-                        标签
-                        {selectedInfo && selectedInfo.tags.length > 0 ? ` ${selectedInfo.tags.length}` : ''}
-                      </button>
-                      <button type="button" className="secondary" onClick={() => void openHistory()} disabled={!selected}>
-                        历史
-                      </button>
-                      <button type="button" className="secondary" onClick={startRename}>
-                        重命名
-                      </button>
-                      <button type="button" className="danger" onClick={() => setPendingDelete(selected)}>
-                        删除
-                      </button>
                     </div>
                   )}
                 </header>
-                {renameError && <div className="prompts-error">{renameError}</div>}
+                {renameError && <div className="oc-kb-error">{renameError}</div>}
                 {renaming && !renameError && (
-                  <div className="prompts-hint">改名不会自动更新编排节点里对旧文件名的引用，保存后请到编排里重新选择。</div>
+                  <div className="oc-kb-hint">改名不会自动更新编排节点里对旧文件名的引用，保存后请到编排里重新选择。</div>
                 )}
                 {error && (
-                  <div className="prompts-error prompts-error-action">
+                  <div className="oc-kb-error">
                     <span>{error}</span>
                     {readFailed && selected && (
-                      <button type="button" className="secondary" onClick={() => void openPrompt(selected)}>
+                      <button type="button" className="oc-kb-btn" onClick={() => void openPrompt(selected)}>
                         重试读取
                       </button>
                     )}
                     {!readFailed && status === 'error' && (
                       <>
-                        <button type="button" className="secondary" onClick={() => void flushPending()}>
+                        <button type="button" className="oc-kb-btn" onClick={() => void flushPending()}>
                           重试保存
                         </button>
-                        <button type="button" className="secondary" onClick={() => setPendingAbandon(true)}>
+                        <button type="button" className="oc-kb-btn" onClick={() => setPendingAbandon(true)}>
                           放弃修改
                         </button>
                       </>
                     )}
                   </div>
                 )}
-                <div className={`prompts-editor-body is-${mode}`}>
-                  {mode !== 'preview' && (
-                    <div className="prompts-pane">
-                      <div className="prompts-pane-title">
-                        <span>编辑</span>
-                        <span className="prompts-pane-meta">{content.length} 字符 · Ctrl+S 立即保存</span>
+                <div className="oc-kb-card">
+                  {findOpen && (
+                    <div className="explorer-findbar oc-kb-findbar" role="search" aria-label="文档内查找">
+                      <div className="explorer-find-input-wrap">
+                        <svg className="explorer-find-icon" width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">
+                          <circle cx="11" cy="11" r="8" />
+                          <line x1="21" y1="21" x2="16.65" y2="16.65" />
+                        </svg>
+                        <input
+                          ref={findInputRef}
+                          type="text"
+                          className="explorer-find-input"
+                          placeholder="在文档内查找…"
+                          spellCheck={false}
+                          value={find.query}
+                          onChange={(e) => find.setQuery(e.target.value)}
+                          onKeyDown={(e) => {
+                            if (e.key === 'Escape') {
+                              // 只关查找栏，不连页面或其它弹窗一起处理
+                              e.stopPropagation()
+                              closeFind()
+                              return
+                            }
+                            if (e.key === 'Enter') {
+                              e.preventDefault()
+                              stepFind(e.shiftKey ? -1 : 1)
+                            }
+                          }}
+                        />
+                        {find.query ? (
+                          <button type="button" className="explorer-find-clear" title="清空查找" aria-label="清空查找" onClick={() => { find.clear(); setEditFindIndex(0) }}>
+                            <svg width="10" height="10" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2.5" strokeLinecap="round" aria-hidden="true">
+                              <line x1="18" y1="6" x2="6" y2="18" />
+                              <line x1="6" y1="6" x2="18" y2="18" />
+                            </svg>
+                          </button>
+                        ) : null}
                       </div>
-                      <textarea
-                        ref={editorScrollRef}
-                        className="prompts-textarea"
-                        placeholder={readFailed ? '读取失败，已禁止编辑；请先重试读取' : '在这里写 Markdown 知识…'}
-                        spellCheck={false}
-                        value={content}
-                        disabled={readFailed}
-                        onChange={(e) => handleContentChange(e.target.value)}
-                        onScroll={onEditorScroll}
-                        onPointerDown={clearScrollLock}
-                        onWheel={clearScrollLock}
-                      />
-                    </div>
-                  )}
-                  {mode !== 'edit' && (
-                    <div className="prompts-pane">
-                      <div className="prompts-pane-title">
-                        <span>预览</span>
-                        <span className="prompts-pane-meta">
-                          {mode === 'preview' ? 'Markdown · 双击进入分栏' : 'Markdown · 与左栏同步滚动'}
-                        </span>
-                      </div>
-                      <div
-                        ref={previewScrollRef}
-                        className="prompts-preview memory-md-preview"
-                        onScroll={onPreviewScroll}
-                        onPointerDown={clearScrollLock}
-                        onWheel={clearScrollLock}
-                        onDoubleClick={handlePreviewDoubleClick}
-                        title={mode === 'preview' ? '双击切换到编辑 + 预览分栏' : undefined}
+                      <span className="explorer-find-count">
+                        {find.query ? (findTotal ? `${findActive + 1}/${findTotal}${findOverflow ? '+' : ''}` : '0/0') : ''}
+                      </span>
+                      <button
+                        type="button"
+                        className="explorer-find-btn"
+                        title="上一个匹配 (Shift+Enter)"
+                        aria-label="上一个匹配"
+                        onClick={() => stepFind(-1)}
+                        disabled={!findTotal}
                       >
-                        {content.trim() ? (
-                          <MarkdownView text={content} />
-                        ) : (
-                          <p className="prompts-preview-empty">在编辑区输入 Markdown，这里会实时预览。</p>
-                        )}
-                      </div>
+                        <svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2.2" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">
+                          <polyline points="18 15 12 9 6 15" />
+                        </svg>
+                      </button>
+                      <button
+                        type="button"
+                        className="explorer-find-btn"
+                        title="下一个匹配 (Enter)"
+                        aria-label="下一个匹配"
+                        onClick={() => stepFind(1)}
+                        disabled={!findTotal}
+                      >
+                        <svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2.2" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">
+                          <polyline points="6 9 12 15 18 9" />
+                        </svg>
+                      </button>
+                      <button
+                        type="button"
+                        className="explorer-find-btn"
+                        title="关闭查找 (Esc)"
+                        aria-label="关闭查找"
+                        onClick={closeFind}
+                      >
+                        <svg width="11" height="11" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2.4" strokeLinecap="round" aria-hidden="true">
+                          <line x1="18" y1="6" x2="6" y2="18" />
+                          <line x1="6" y1="6" x2="18" y2="18" />
+                        </svg>
+                      </button>
+                      {mode === 'split' && <span className="explorer-find-hint">分栏模式只搜索预览区</span>}
+                      {mode === 'edit' && <span className="explorer-find-hint">编辑模式只定位匹配，高亮看预览</span>}
                     </div>
                   )}
+                  <div className="oc-kb-card-body">
+                    {mode !== 'preview' && (
+                      <div className="oc-kb-pane">
+                        <div className="oc-kb-pane-head">
+                          <span>编辑</span>
+                          <span className="oc-kb-pane-meta">{content.length} 字符 · Ctrl+S 保存 · Ctrl+F 查找</span>
+                        </div>
+                        <textarea
+                          ref={editorScrollRef}
+                          className="oc-kb-textarea"
+                          placeholder={readFailed ? '读取失败，已禁止编辑；请先重试读取' : '在这里写 Markdown 知识…'}
+                          spellCheck={false}
+                          value={content}
+                          disabled={readFailed}
+                          // 改名提交期间冻结编辑：避免改名 IPC 窗口内的新输入被旧文件名保存或在成功后覆盖
+                          readOnly={renaming && renameBusy}
+                          onChange={(e) => handleContentChange(e.target.value)}
+                          onScroll={onEditorScroll}
+                          onPointerDown={clearScrollLock}
+                          onWheel={clearScrollLock}
+                        />
+                      </div>
+                    )}
+                    {mode !== 'edit' && (
+                      <div className="oc-kb-pane">
+                        <div className="oc-kb-pane-head">
+                          <span>预览</span>
+                          <span className="oc-kb-pane-meta">
+                            {mode === 'preview' ? 'Markdown · 双击进入分栏' : 'Markdown · 与左栏同步滚动'}
+                          </span>
+                        </div>
+                        <div
+                          ref={previewScrollRef}
+                          className="oc-kb-preview memory-md-preview"
+                          onScroll={onPreviewScroll}
+                          onPointerDown={clearScrollLock}
+                          onWheel={clearScrollLock}
+                          onDoubleClick={handlePreviewDoubleClick}
+                          title={mode === 'preview' ? '双击切换到编辑 + 预览分栏' : undefined}
+                        >
+                          {content.trim() ? (
+                            <MarkdownView text={content} />
+                          ) : (
+                            <p className="oc-kb-preview-empty">在编辑区输入 Markdown，这里会实时预览。</p>
+                          )}
+                        </div>
+                      </div>
+                    )}
+                  </div>
+                  <footer className="oc-kb-card-foot">
+                    <span className="oc-kb-foot-meta">
+                      最近编辑 {selectedInfo ? formatTime(selectedInfo.updatedAt) : '—'} · 自动保存
+                    </span>
+                    <span className="spacer" />
+                    <span className={`oc-kb-status-tag${status === 'error' ? ' is-error' : status === 'saving' || status === 'loading' ? ' is-saving' : dirty ? ' is-dirty' : ' is-ok'}`}>
+                      <span className={`oc-kb-status-dot${status === 'error' ? ' is-error' : status === 'saving' || status === 'loading' ? ' is-saving' : dirty ? ' is-dirty' : ' is-ok'}`} aria-hidden="true" />
+                      {status === 'loading' ? '读取中…' : status === 'error' ? '保存出错' : status === 'saving' ? '保存中…' : dirty ? '未保存' : '已同步'}
+                    </span>
+                  </footer>
                 </div>
               </>
             ) : (
-              <div className="prompts-empty">
-                <div className="prompts-empty-title">
+              <div className="oc-kb-empty">
+                <div className="oc-kb-empty-title">
                   {loadError
                     ? '无法加载知识'
                     : items.length === 0
@@ -1875,10 +2130,10 @@ export default function PromptsPage({ onNav }: Props): JSX.Element {
                       ? '新建一份 Markdown 知识，之后在 CLI 编排的 CLI 执行节点或判断节点里按名称引用；执行时应用会自动读取全文并随任务下发。'
                       : filteredItems.length === 0
                         ? '可以给已有文档打上这个标签，或直接新建一篇并勾选它。'
-                        : '从左侧列表选择一篇知识查看与编辑。'}
+                        : '从左侧选择一篇知识，或点右上角新建。'}
                 </p>
                 {!loadError && (
-                  <button type="button" className="secondary" onClick={startCreate}>
+                  <button type="button" className="oc-kb-btn is-primary" onClick={startCreate}>
                     + 新建知识
                   </button>
                 )}
@@ -1956,6 +2211,59 @@ export default function PromptsPage({ onNav }: Props): JSX.Element {
         </ModalFrame>
       )}
 
+      {tagManagerOpen && (
+        <ModalFrame
+          title="管理标签"
+          className="prompts-tag-manager-modal"
+          backdropClose
+          onClose={() => setTagManagerOpen(false)}
+        >
+          <div className="prompts-create">
+            <div className="prompts-create-hint">
+              共 {items.length} 篇知识 · {tags.length} 个标签 · {untaggedCount} 篇未打标签
+            </div>
+            <div className="prompts-tag-manager-list" role="group" aria-label="标签列表">
+              {tags.length === 0 ? (
+                <div className="prompts-list-empty">还没有标签，点「新建标签」添加。</div>
+              ) : (
+                tags.map((tag) => (
+                  <div key={tag.id} className="prompts-tag-manager-row">
+                    <span className="prompts-tag-manager-name" title={tag.name}>{tag.name}</span>
+                    <span className="prompts-tag-manager-count">{tagCounts.get(tag.id) ?? 0} 篇</span>
+                    <span className="spacer" />
+                    <button
+                      type="button"
+                      className="prompts-row-icon"
+                      title="重命名标签"
+                      aria-label={`重命名标签「${tag.name}」`}
+                      onClick={() => { setTagManagerOpen(false); openTagRename(tag) }}
+                    >
+                      <svg width="13" height="13" viewBox="0 0 16 16" aria-hidden="true">
+                        <path d="M11.3 2.4a1.4 1.4 0 0 1 2 2L5 12.7 2.5 13.5l.8-2.5 8-8.6Z" fill="none" stroke="currentColor" strokeWidth="1.3" strokeLinejoin="round" />
+                      </svg>
+                    </button>
+                    <button
+                      type="button"
+                      className="prompts-row-icon"
+                      title="删除标签"
+                      aria-label={`删除标签「${tag.name}」`}
+                      onClick={() => { setTagManagerOpen(false); setPendingTagDelete(tag.id) }}
+                    >
+                      <svg width="13" height="13" viewBox="0 0 16 16" aria-hidden="true">
+                        <path d="M3.5 4.5h9M6.5 4.5V3h3v1.5M4.8 4.5l.5 8h5.4l.5-8" fill="none" stroke="currentColor" strokeWidth="1.3" strokeLinecap="round" strokeLinejoin="round" />
+                      </svg>
+                    </button>
+                  </div>
+                ))
+              )}
+            </div>
+            <div className="prompts-create-actions">
+              <button type="button" className="primary" onClick={() => setTagManagerOpen(false)}>完成</button>
+            </div>
+          </div>
+        </ModalFrame>
+      )}
+
       {tagEdit && (
         <ModalFrame
           title={tagEdit.mode === 'create' ? '新建标签' : '重命名标签'}
@@ -1996,9 +2304,9 @@ export default function PromptsPage({ onNav }: Props): JSX.Element {
         </ModalFrame>
       )}
 
-      {tagPickerOpen && selected && (
+      {tagPickerOpen && tagPickerName && (
         <ModalFrame
-          title={`${promptTitle(selected)} · 标签`}
+          title={`${promptTitle(tagPickerName)} · 标签`}
           className="prompt-tag-picker-modal"
           backdropClose
           onClose={closeTagPicker}

@@ -1,13 +1,14 @@
 // 内置长期记忆技能定义
 import { RULE_ADVICE_MAX, RULE_HARD_MAX } from '../../shared/memoryLimits'
+import { MEMORY_ADMISSION_RULE_LINE, MEMORY_SCOPE_RULE_LINE } from '../../shared/skillPrompts'
 import type { SkillFile } from './templates'
 
 export const MEMORY_SKILL: SkillFile = {
   name: 'myclis-memory',
-  description: '项目与全局跨会话长期记忆：检索历史防错规则(PITFALLS)、近期任务归档，严格遵守前人防错准则。',
-  body: `# 项目与全局长期记忆协议 (Memory Protocol)
+  description: '项目跨会话长期记忆：检索历史防错规则(PITFALLS)、用户画像与近期任务归档，严格遵守前人防错准则。',
+  body: `# 项目长期记忆协议 (Memory Protocol)
 
-通过 MyClis 本地 HTTP Bridge 检索跨会话长期记忆（包含全局与当前项目的防错规则 PITFALLS、近期任务归档 INDEX）。
+通过 MyClis 本地 HTTP Bridge 检索跨会话长期记忆（当前项目的防错规则 PITFALLS、用户画像与近期任务归档 INDEX）。
 
 从环境读取 \`MYCLIS_BRIDGE_URL\`，本会话 id 为当前工作任务 session。通过 HTTP 请求调用记忆端点。
 
@@ -19,11 +20,11 @@ export const MEMORY_SKILL: SkillFile = {
 - **禁止写 \`--data-binary @-\`**：它靠 shell 重定向喂正文，重定向漏掉（改写命令、丢进后台跑）curl 就一直等 stdin，永久挂死，加 \`--max-time\` 也救不回来。真要用，同一条命令里必须带 \`< 文件\` 或 \`< /dev/null\`。
 
 ## 1. 会话启动首轮动作：加载热记忆 (Context)
-若本会话的启动注入里已经带有「长期记忆快照」（写着【全局防错规则】【项目防错规则】），说明规则已在上下文中，**跳过本节**，直接开工，不要为了看规则再请求一次。
+若本会话的启动注入里已经带有「长期记忆快照」（写着【用户画像】【项目防错规则】），说明规则已在上下文中，**跳过本节**，直接开工，不要为了看规则再请求一次。
 若没有快照，或快照标注了「已截断」，才调用下面的端点获取完整规则与近期任务索引：
 - **GET /memory/context?workDir=<工作目录绝对路径>**
-- 响应：\`{ "ok": true, "userProfile": "...", "globalPitfalls": "...", "projectPitfalls": "...", "tasksIndex": "...", "entries": [ { "id": "p-xxx", "scope": "project", "kind": "pitfall", "category": "环境与构建", "content": "...", "usedCount": 3 } ], "globalDir": "...", "projectDir": "..." }\`
-- \`globalPitfalls\` / \`projectPitfalls\` / \`userProfile\` 是由 SQLite 条目渲染的 Markdown；\`entries\` 是同一批条目的结构化形态，带 id 与使用次数，编辑与删除都要用这里的 id。
+- 响应：\`{ "ok": true, "userProfile": "...", "projectPitfalls": "...", "tasksIndex": "...", "entries": [ { "id": "p-xxx", "scope": "project", "kind": "pitfall", "category": "环境与构建", "content": "...", "usedCount": 3 } ], "globalDir": "...", "projectDir": "..." }\`
+- \`projectPitfalls\` / \`userProfile\` 是由 SQLite 条目渲染的 Markdown；\`entries\` 是同一批条目的结构化形态，带 id 与使用次数，编辑与删除都要用这里的 id。
 - 拿到输出后，严格遵守 \`PITFALLS\` 中的防错操作规则，避免在同类问题上反复试错。
 
 ## 2. 深度检索冷记忆 (Search)
@@ -33,11 +34,11 @@ export const MEMORY_SKILL: SkillFile = {
 
 ## 3. 记忆条目：读取、新增、编辑、删除（SQLite 为唯一数据源）
 
-条目统一存在 SQLite：\`scope\` + \`kind\` 决定归属，\`category\` 是分组，\`content\` 是单条正文。不要直接改 PITFALLS.md / USER.md（它们只是自动导出的人读镜像）。
+条目统一存在 SQLite：\`scope\` + \`kind\` 决定归属，\`category\` 是分组，\`content\` 是单条正文。防错规则只有项目层（scope 固定 project），用户画像只有全局层（kind 固定 user）。不要直接改 PITFALLS.md / USER.md（它们只是自动导出的人读镜像）。
 
-- **GET /memory/entries?workDir=<工作目录绝对路径>&scope=project|global&kind=pitfall|user**
-  - \`scope\` / \`kind\` 可省略；省略时返回「全局 + 当前项目」。
-  - 响应 \`{ "ok": true, "entries": [ { "id", "scope", "kind", "category", "content", "usedCount", "lastUsedAt" } ] }\`。
+- **GET /memory/entries?workDir=<工作目录绝对路径>&kind=pitfall|user**
+  - \`kind\` 可省略；省略时返回「当前项目规则 + 用户画像」。
+  - 响应 \`{ "ok": true, "entries": [ { "id", "scope", "kind", "category", "content", "usedCount", "lastUsedAt", "createdAt" } ] }\`。
 - **POST /memory/entry**（新增或修改一条）
 \`\`\`json
 {
@@ -52,15 +53,10 @@ export const MEMORY_SKILL: SkillFile = {
 }
 \`\`\`
   - 修改前必须先用 GET 拿到 id；不读现有条目就整组覆盖会冲掉别处刚写的规则。
-  - 该接口能更新分组，也能把误放进项目层的通用规则挪到 \`global\`。
 - **POST /memory/entry/delete**：正文 \`{ "workDir": "...", "id": "p-xxx" }\`；用户画像（\`kind: "user"\`）不能由 AI 删除，会直接拒绝。
-- **POST /memory/pitfall**（旧版兼容的便捷写入，仅新增防错规则）：正文 \`{ "workDir": "...", "scope": "project|global", "category": "...", "rule": "规则正文" }\`。它不能改归属、不能删除；需要这些能力请用 \`/memory/entry\` 与 \`/memory/entry/delete\`。
+- **POST /memory/pitfall**（旧版兼容的便捷写入，仅新增防错规则）：正文 \`{ "workDir": "...", "scope": "project", "category": "...", "rule": "规则正文" }\`。它不能改归属、不能删除；需要这些能力请用 \`/memory/entry\` 与 \`/memory/entry/delete\`。
 - **新增/编辑不因长度或数量被拒**：\`/memory/entry\` 与 \`/memory/pitfall\` 只校验空正文、scope/kind 与项目归属，不限制单条正文长度，也不限制条目数量。内容超长或条目过多时，由人或 AI 在下面的整组精简流程中处理，不要因为担心超限而拒绝写入。
-- **搬移条目层级（项目 ↔ 全局）**：仍走 \`POST /memory/entry\`，带原 \`id\`、\`content\`（必填，正文不能为空）并显式传 \`moveScope: true\`：
-\`\`\`json
-{ "workDir": "<工作目录绝对路径>", "entry": { "id": "p-xxx", "moveScope": true, "scope": "global", "kind": "pitfall", "category": "环境与构建", "content": "原正文" } }
-\`\`\`
-  - 不带 \`moveScope\` 时只改分组与正文，条目归属（scope/kind/项目）保持不变；不要用「删除 + 新增」代替搬移，那样会丢掉使用次数。
+- 编辑已有条目时默认只改分组与正文，归属保持不变；不需要也不支持把规则搬到别的层级（全局规则层已取消）。
 - **POST /memory/entries/replace**（批量精简回写）：正文 \`{ "workDir": "...", "scope": "project", "kind": "pitfall", "sessionId": "<当前会话ID>", "entries": [ { "id": "原 id 可省略", "category": "...", "content": "..." } ] }\`。
   - 整组替换：直接覆盖旧条目，未出现在 entries 里的旧条目会被删除。
   - 请求体上限 256KB，单条正文不超过 ${RULE_HARD_MAX} 字；这是整组精简回写的安全阀，超限时先精简正文，或改用 \`/memory/entry\` 逐条维护（逐条新增/编辑没有长度与数量上限），不要分批整组替换（后一批会把前一批没带上的条目删掉）。
@@ -71,11 +67,12 @@ export const MEMORY_SKILL: SkillFile = {
   - 响应会返回 \`deleted\`，请如实汇报。
 
 ### 3.1 条目的写法（去 AI 腔，宁可少写）
+- 准入先判：${MEMORY_ADMISSION_RULE_LINE}
 - 一条只讲一件事，格式：**触发场景 -> 必须遵守的做法**；整条建议不超过 ${RULE_ADVICE_MAX} 字（只是建议，不会拦截写入）。
 - 不要写 \`[标签]\` / \`【标签】\` 前缀（分组已由 category 表达），不要用「注意」「建议」「务必」「综上所述」开头或收尾。
-- 只写用户明确纠错、反复强调、排错返工暴露的教训；常规顺利的任务不写，严禁为凑数编造。
+- 只写准入通过的坑：用户明确纠错、反复强调、排错返工暴露的教训；常规顺利的任务和一次性功能实现都不写，严禁为凑数编造。
 - 现象、根因、排查过程写进 tasks/ 任务归档，不塞进条目。
-- \`scope\`：项目特有业务/模块/配置写 \`project\`；跨项目通用的环境、路径、并发、IPC 规范写 \`global\`。
+- \`scope\`：${MEMORY_SCOPE_RULE_LINE}
 
 ## 3.2 提交候选（用户画像 / 规则）
 
@@ -99,6 +96,7 @@ export const MEMORY_SKILL: SkillFile = {
 - Bridge 会直接拒绝 \`POST /memory/entry\` 写入 \`kind: "user"\` 的条目；用户画像只能走本节的候选流程，等用户在记忆页确认。
 
 ## 4. 任务总结归档与标记会话已总结 (Task & Session Status)
+开启「AI 自主总结」时（默认开启），每轮任务交付都要按本节登记任务归档并标记会话状态，不只是总结器会话；没有可归档内容就标 skipped。
 当你作为总结器执行完毕会话总结，或干活结束时沉淀了重要任务成果：
 - **登记任务归档**：
   - **POST /memory/task**
@@ -141,6 +139,7 @@ export const MEMORY_SKILL: SkillFile = {
 
 ## 5. 使用次数上报：列出本轮用到的条目 (Usage)
 
+本节对应「AI 自主评价」开关，只负责评分上报；「AI 自主总结」是另一个开关，负责第 4 节的归档与状态标记。
 任务交付前，如果本轮确实参考或遵守了长期记忆里的条目，调用下面的端点记录使用情况；这也决定 CLI 精简时的保留顺序。
 
 - **POST /memory/feedback**

@@ -1,5 +1,14 @@
 import { randomUUID } from 'crypto'
-import type { CliAdapter, PromptFileRef } from './types'
+import type { CliConfig } from '../../shared/types'
+import type { CliAdapter, CliTuning, PromptFileRef } from './types'
+
+/** 把档案里的调优字段与本次任务的上下文覆盖合成启动参数用的入参 */
+export function tuningOf(profile: Pick<CliConfig, 'reasoningEffort' | 'contextWindow'>, contextOverride?: number): CliTuning {
+  return {
+    reasoningEffort: profile.reasoningEffort,
+    contextWindow: contextOverride ?? profile.contextWindow
+  }
+}
 
 /**
  * 组装 CLI 启动行。能预分配原生 id 的（qoder/codebuddy/pi）在这里就把 id 定下来，
@@ -15,7 +24,8 @@ export function buildLaunch(
   resumeSessionId?: string,
   extraPrompt?: string,
   initialPrompt?: PromptFileRef,
-  hookScript?: string
+  hookScript?: string,
+  tuning?: CliTuning
 ): { args: string[]; nativeSessionId?: string } {
   // 层1：CLI 自己在启动时提交这条任务，应用不再往输入框粘贴
   const tail = initialPrompt ? (adapter.delivery?.initialPromptArgs?.(initialPrompt) ?? []) : []
@@ -23,18 +33,18 @@ export function buildLaunch(
   if (resumeSessionId) {
     if (!adapter.resumeArgs) throw new Error(`${adapter.label} 不支持恢复历史会话`)
     return {
-      args: adapter.resumeArgs(bin, model, permissionMode, resumeSessionId, extraPrompt).concat(hook, tail),
+      args: adapter.resumeArgs(bin, model, permissionMode, resumeSessionId, extraPrompt, tuning).concat(hook, tail),
       nativeSessionId: resumeSessionId
     }
   }
   const nativeSessionId = adapter.sessionIdArgs ? randomUUID() : undefined
   if (!nativeSessionId || !adapter.sessionIdArgs) {
-    return { args: adapter.launchArgs(bin, model, permissionMode, extraPrompt).concat(hook, tail) }
+    return { args: adapter.launchArgs(bin, model, permissionMode, extraPrompt, tuning).concat(hook, tail) }
   }
   // 位置参数必须在最后：先全局参数、上报扩展与 --session-id，再挂任务引用
   return {
     args: adapter
-      .launchArgs(bin, model, permissionMode, extraPrompt)
+      .launchArgs(bin, model, permissionMode, extraPrompt, tuning)
       .concat(adapter.sessionIdArgs(nativeSessionId), hook, tail),
     nativeSessionId
   }

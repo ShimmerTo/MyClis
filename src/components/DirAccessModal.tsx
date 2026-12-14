@@ -3,6 +3,7 @@ import { ModalFrame } from './approval'
 import { useSshAction, useSshScope, useSshStore, saveSshAction } from '../ssh/store'
 import { useDatabase, useDatabaseAction, saveDatabase } from '../database/store'
 import { kindLabels } from '../database/ConnectionEditor'
+import DbKindIcon from '../database/DbKindIcon'
 import { dirBase } from '../notes'
 
 /** 目录关联 SSH 弹窗：针对特定工作目录快速勾选允许访问的 SSH 服务器连接 */
@@ -38,12 +39,12 @@ export function DirSshModal(props: {
   return (
     <ModalFrame
       title={`关联 SSH · ${dirBase(props.workDir)}`}
-      className="dir-access-modal"
+      className="dir-access-modal oc-dir-access"
       backdropClose
       onClose={props.onClose}
     >
       <div className="dir-access-dialog">
-        <p className="dir-access-hint">
+        <p className="dir-access-hint oc-wd-hint">
           勾选允许在此项目目录下使用的 SSH 服务器。AI 执行任务时仅可访问已关联的服务器。
         </p>
         {(loadError || scopeError || action.error) && (
@@ -165,12 +166,12 @@ export function DirDbModal(props: {
   return (
     <ModalFrame
       title={`关联 Database · ${dirBase(props.workDir)}`}
-      className="dir-access-modal"
+      className="dir-access-modal oc-dir-access"
       backdropClose
       onClose={props.onClose}
     >
       <div className="dir-access-dialog">
-        <p className="dir-access-hint">
+        <p className="dir-access-hint oc-wd-hint">
           勾选允许在此项目目录下使用的数据库连接。AI 执行任务时仅可查询已关联的数据库。
         </p>
         {(dbError || scopeError || action.error) && (
@@ -208,6 +209,7 @@ export function DirDbModal(props: {
                   />
                   <div className="dir-access-info">
                     <div className="dir-access-name">
+                      <DbKindIcon kind={conn.kind} />
                       <strong>{conn.name}</strong>
                       <span className="dir-access-target">
                         {kindLabels[conn.kind]} · {conn.kind === 'sqlite' ? conn.filename : `${conn.database} (${conn.host}:${conn.port})`}

@@ -56,6 +56,25 @@ export function CliTeamPage({ cfg, clis, onSave }: CliTeamPageProps): JSX.Elemen
   const [draft, setDraft] = useState<CliTeam | null>(() => teams[0] ?? null)
   // 待确认的删除动作：弹窗开着时忽略新的删除请求，避免连按叠加
   const [pendingDelete, setPendingDelete] = useState<PendingDelete | null>(null)
+  // 工具栏「更多」菜单：新建/删除收进来，与编排页保持同一套结构与交互
+  const [moreOpen, setMoreOpen] = useState(false)
+  const moreWrapRef = useRef<HTMLDivElement>(null)
+  useEffect(() => {
+    if (!moreOpen) return
+    const onDown = (event: MouseEvent): void => {
+      if (moreWrapRef.current?.contains(event.target as Node)) return
+      setMoreOpen(false)
+    }
+    const onKey = (event: KeyboardEvent): void => {
+      if (event.key === 'Escape') setMoreOpen(false)
+    }
+    window.addEventListener('mousedown', onDown)
+    window.addEventListener('keydown', onKey)
+    return () => {
+      window.removeEventListener('mousedown', onDown)
+      window.removeEventListener('keydown', onKey)
+    }
+  }, [moreOpen])
   const askDelete = useCallback((request: PendingDelete) => {
     setPendingDelete((prev) => prev ?? request)
   }, [])
@@ -223,24 +242,52 @@ export function CliTeamPage({ cfg, clis, onSave }: CliTeamPageProps): JSX.Elemen
             }}
           />
 
-          <button type="button" className="flow-btn" onClick={handleCreate}>
-            + 新建团队
-          </button>
-          <button
-            type="button"
-            className="flow-btn flow-btn-muted"
-            disabled={!savedTeam}
-            onClick={requestDeleteTeam}
-          >
-            删除
-          </button>
+          {/* 与编排页同一套三态徽标：错误 > 未保存 > 已保存 */}
+          {draft && (errors.length > 0 ? (
+            <span className="flow-status-chip danger" title={errors[0]}>校验错误 {errors.length}</span>
+          ) : isDirty ? (
+            <span className="flow-status-chip">未保存修改</span>
+          ) : (
+            <span className="flow-status-chip ok">已保存</span>
+          ))}
         </div>
 
         <div className="flow-toolbar-right">
-          {isDirty && <span className="flow-toolbar-hint">有未保存修改</span>}
+          <button type="button" className="oc-btn" onClick={handleCreate}>
+            + 新建团队
+          </button>
+          <div className="flow-more-wrap" ref={moreWrapRef}>
+            <button
+              type="button"
+              className="oc-icon-btn"
+              aria-label="更多团队操作"
+              aria-haspopup="menu"
+              aria-expanded={moreOpen}
+              title="更多团队操作"
+              onClick={() => setMoreOpen((open) => !open)}
+            >
+              ⋯
+            </button>
+            {moreOpen && (
+              <div className="flow-more-menu" role="menu">
+                <button
+                  type="button"
+                  role="menuitem"
+                  className="danger"
+                  disabled={!savedTeam}
+                  onClick={() => {
+                    setMoreOpen(false)
+                    requestDeleteTeam()
+                  }}
+                >
+                  删除团队
+                </button>
+              </div>
+            )}
+          </div>
           <button
             type="button"
-            className="flow-btn-primary"
+            className="oc-btn-primary"
             disabled={!draft || errors.length > 0}
             onClick={handleSave}
             title={errors.length > 0 ? `存在校验错误：${errors[0]}` : '保存当前团队修改（Ctrl+S）'}
@@ -379,7 +426,7 @@ export function CliTeamPage({ cfg, clis, onSave }: CliTeamPageProps): JSX.Elemen
                           <textarea
                             id={`team-member-specialties-${member.id}`}
                             className="flow-textarea team-member-specialties"
-                            rows={3}
+                            rows={6}
                             maxLength={MAX_TEAM_SPECIALTIES}
                             value={member.specialties ?? ''}
                             placeholder="擅长的任务类型，如：方案校验、代码开发、测试、代码检查"

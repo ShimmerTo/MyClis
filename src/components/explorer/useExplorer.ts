@@ -3,6 +3,13 @@ import type { ExplorerFileContent, ExplorerItem } from '@shared/types'
 import type { ExplorerOpenEvent, TreeNodeData } from './types'
 import { toastFail } from '../ToastHost'
 
+/** 检查路径是否具有文件名扩展名 */
+function hasFileExtension(p: string): boolean {
+  const lastDot = p.lastIndexOf('.')
+  const lastSlash = Math.max(p.lastIndexOf('/'), p.lastIndexOf('\\'))
+  return lastDot > lastSlash && lastDot !== -1
+}
+
 type ExplorerListener = (event: ExplorerOpenEvent) => void
 const listeners = new Set<ExplorerListener>()
 
@@ -83,9 +90,12 @@ function setTreeNodeLoading(nodes: TreeNodeData[], targetPath: string, loading: 
   })
 }
 
-export function useExplorer(workDir: string) {
+/** initialMaximized：应用级全局默认，无记录的新浮窗按上次是否最大化开局（资源管理器无按目录 Map） */
+export function useExplorer(workDir: string, initialMaximized = false) {
   const [open, setOpen] = useState(false)
-  const [maximized, setMaximized] = useState(false)
+  const [maximized, setMaximizedState] = useState(initialMaximized)
+  /** 只接受布尔：整屏开关会被工作台再包一层写回全局记忆，函数式更新没有用武之地 */
+  const setMaximized = useCallback((value: boolean): void => setMaximizedState(value), [])
   const [selectedPath, setSelectedPath] = useState<string | null>(null)
   const [content, setContent] = useState<ExplorerFileContent | null>(null)
   const [isLoadingContent, setIsLoadingContent] = useState(false)
@@ -206,10 +216,20 @@ export function useExplorer(workDir: string) {
         return
       }
 
-      // 终端硬折行会把路径切两截：调用方给的 alternates 是拼回去的写法，按顺序交给主进程验证
-      const tries = [cleanTarget, ...(alternates ?? []).map((t) => t.trim().replace(/^@+/, ''))]
+      // 终端硬折行会把路径切两截：调用方给的 alternates 是拼回去的写法，按顺序验证；
+      // 优先尝试带文件名扩展名或更长、更完整的拼接候选，再尝试被截断的半截片段
+      const allCandidates = [cleanTarget, ...(alternates ?? []).map((t) => t.trim().replace(/^@+/, ''))]
         .filter((t) => Boolean(t))
         .filter((t, i, arr) => arr.indexOf(t) === i)
+
+      const tries = allCandidates
+        .sort((a, b) => {
+          const aExt = hasFileExtension(a)
+          const bExt = hasFileExtension(b)
+          if (aExt && !bExt) return -1
+          if (!aExt && bExt) return 1
+          return b.length - a.length
+        })
         .slice(0, 6)
 
       // 优先激活打开资源管理器抽屉
@@ -274,20 +294,48 @@ export function useExplorer(workDir: string) {
           }
         }
 
+        const findNodeInTree = (nodes: TreeNodeData[], path: string): TreeNodeData | null => {
+          for (const n of nodes) {
+            if (n.item.path === path) return n
+            if (n.children && n.children.length > 0) {
+              const hit = findNodeInTree(n.children, path)
+              if (hit) return hit
+            }
+          }
+          return null
+        }
+
         for (let i = 0; i < ancestors.length; i++) {
           const anc = ancestors[i]
-          const findNode = (nodes: TreeNodeData[]): TreeNodeData | null => {
-            for (const n of nodes) {
-              if (n.item.path === anc) return n
-              if (n.children && n.children.length > 0) {
-                const hit = findNode(n.children)
-                if (hit) return hit
+          const isLeafAncestor = i === ancestors.length - 1
+          let node = findNodeInTree(tree, anc)
+
+          // 若已有树中找不到该祖先节点（说明其父目录快照过旧，未包含新生成的会话或子目录），
+          // 则强制重载上一层目录（i === 0 时为根目录，否则为 ancestors[i-1]）
+          if (!node) {
+            const parentPath = i === 0 ? '' : ancestors[i - 1]
+            try {
+              const parentItems = await window.clichilds.fsListDir({
+                workDir: dir,
+                dirPath: parentPath || undefined
+              })
+              if (i === 0) {
+                tree = itemsToNodes(parentItems, 0)
+              } else {
+                const parentNode = findNodeInTree(tree, parentPath)
+                if (parentNode) {
+                  const subNodes = itemsToNodes(parentItems, parentNode.depth + 1)
+                  tree = updateTreeNodeChildren(tree, parentPath, subNodes)
+                }
               }
+              node = findNodeInTree(tree, anc)
+            } catch {
+              // 容错降级
             }
-            return null
           }
-          const node = findNode(tree)
-          if (node && node.item.isDirectory && !node.isLoaded) {
+
+          // 祖先目录尚未加载子项，或是直接父级目录（确保最新生成的文件在子项中）：拉取子项并挂载
+          if (node && node.item.isDirectory && (!node.isLoaded || isLeafAncestor)) {
             try {
               const subItems = await window.clichilds.fsListDir({ workDir: dir, dirPath: anc })
               const subNodes = itemsToNodes(subItems, node.depth + 1)
@@ -298,6 +346,8 @@ export function useExplorer(workDir: string) {
           }
         }
 
+        // 清空树过滤关键字，确保定位到的节点可见
+        setFilterKeyword('')
         setTreeData(tree)
         setExpandedDirs((prev) => {
           const next = new Set(prev)

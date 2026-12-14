@@ -278,6 +278,26 @@ export function FlowPage({ cfg, clis, onSave }: FlowPageProps): JSX.Element {
 
   // 工具栏添加节点弹层
   const [addMenuOpen, setAddMenuOpen] = useState(false)
+  // 工具栏「更多」菜单：复制/删除/自动布局/导入导出收进来，避免一排按钮挤满顶部
+  const [moreOpen, setMoreOpen] = useState(false)
+  const moreWrapRef = useRef<HTMLDivElement>(null)
+  useEffect(() => {
+    if (!moreOpen) return
+    const onDown = (event: MouseEvent): void => {
+      // 触发按钮与菜单本体都要排除：排除按钮否则点一下会先关再开、永远关不掉
+      if (moreWrapRef.current?.contains(event.target as Node)) return
+      setMoreOpen(false)
+    }
+    const onKey = (event: KeyboardEvent): void => {
+      if (event.key === 'Escape') setMoreOpen(false)
+    }
+    window.addEventListener('mousedown', onDown)
+    window.addEventListener('keydown', onKey)
+    return () => {
+      window.removeEventListener('mousedown', onDown)
+      window.removeEventListener('keydown', onKey)
+    }
+  }, [moreOpen])
   /** 导入 JSON 用的隐藏文件选择框 */
   const importInputRef = useRef<HTMLInputElement>(null)
 
@@ -532,45 +552,14 @@ export function FlowPage({ cfg, clis, onSave }: FlowPageProps): JSX.Element {
             }}
           />
 
-          <button type="button" className="flow-btn" onClick={handleCreateFlow}>
-            + 新建编排
-          </button>
-          <button
-            type="button"
-            className="flow-btn"
-            disabled={errors.length > 0}
-            onClick={handleDuplicateFlow}
-            title={errors.length > 0 ? `修复校验错误后才能复制：${errors[0]}` : '复制当前编排的全部节点与连线'}
-          >
-            复制编排
-          </button>
-          <button
-            type="button"
-            className="flow-btn flow-btn-muted"
-            disabled={flows.length <= 1}
-            onClick={handleDeleteFlow}
-          >
-            删除
-          </button>
-          <button type="button" className="flow-btn" onClick={autoLayout} title="分层排列节点，不影响执行顺序">
-            自动布局
-          </button>
-          <button
-            type="button"
-            className="flow-btn"
-            onClick={handleExportFlow}
-            title="把当前编排导出为 JSON 文件"
-          >
-            导出 JSON
-          </button>
-          <button
-            type="button"
-            className="flow-btn"
-            onClick={() => importInputRef.current?.click()}
-            title="从 JSON 文件导入一份新编排，不会覆盖现有编排"
-          >
-            导入 JSON
-          </button>
+          {/* 保存状态：错误 > 未保存 > 已保存，三态只占一个徽标位 */}
+          {errors.length > 0 ? (
+            <span className="flow-status-chip danger" title={errors[0]}>校验错误 {errors.length}</span>
+          ) : isDirty ? (
+            <span className="flow-status-chip">未保存修改</span>
+          ) : (
+            <span className="flow-status-chip ok">已保存</span>
+          )}
           <input
             ref={importInputRef}
             type="file"
@@ -585,11 +574,87 @@ export function FlowPage({ cfg, clis, onSave }: FlowPageProps): JSX.Element {
         </div>
 
         <div className="flow-toolbar-right">
-          {isDirty && <span className="flow-toolbar-hint">有未保存修改</span>}
+          <button type="button" className="oc-btn" onClick={handleCreateFlow}>
+            + 新建编排
+          </button>
+          <div className="flow-more-wrap" ref={moreWrapRef}>
+            <button
+              type="button"
+              className="oc-icon-btn"
+              aria-label="更多编排操作"
+              aria-haspopup="menu"
+              aria-expanded={moreOpen}
+              title="更多编排操作"
+              onClick={() => setMoreOpen((open) => !open)}
+            >
+              ⋯
+            </button>
+            {moreOpen && (
+              <div className="flow-more-menu" role="menu">
+                <button
+                  type="button"
+                  role="menuitem"
+                  disabled={errors.length > 0}
+                  title={errors.length > 0 ? `修复校验错误后才能复制：${errors[0]}` : '复制当前编排的全部节点与连线'}
+                  onClick={() => {
+                    setMoreOpen(false)
+                    handleDuplicateFlow()
+                  }}
+                >
+                  复制编排
+                </button>
+                <button
+                  type="button"
+                  role="menuitem"
+                  title="分层排列节点，不影响执行顺序"
+                  onClick={() => {
+                    setMoreOpen(false)
+                    autoLayout()
+                  }}
+                >
+                  自动布局
+                </button>
+                <button
+                  type="button"
+                  role="menuitem"
+                  title="把当前编排导出为 JSON 文件"
+                  onClick={() => {
+                    setMoreOpen(false)
+                    handleExportFlow()
+                  }}
+                >
+                  导出 JSON
+                </button>
+                <button
+                  type="button"
+                  role="menuitem"
+                  title="从 JSON 文件导入一份新编排，不会覆盖现有编排"
+                  onClick={() => {
+                    setMoreOpen(false)
+                    importInputRef.current?.click()
+                  }}
+                >
+                  导入 JSON
+                </button>
+                <button
+                  type="button"
+                  role="menuitem"
+                  className="danger"
+                  disabled={flows.length <= 1}
+                  onClick={() => {
+                    setMoreOpen(false)
+                    handleDeleteFlow()
+                  }}
+                >
+                  删除编排
+                </button>
+              </div>
+            )}
+          </div>
           <div className="flow-add-wrap">
             <button
               type="button"
-              className="flow-btn flow-add-btn"
+              className="oc-icon-btn"
               title="添加节点（接在当前选中节点之后）"
               aria-label="添加节点"
               onClick={() => setAddMenuOpen((open) => !open)}
@@ -598,6 +663,7 @@ export function FlowPage({ cfg, clis, onSave }: FlowPageProps): JSX.Element {
             </button>
             {addMenuOpen && (
               <AddNodeMenu
+                ignoreSelector=".flow-add-wrap"
                 onPick={(kind) => {
                   setAddMenuOpen(false)
                   addNode(kind)
@@ -608,7 +674,7 @@ export function FlowPage({ cfg, clis, onSave }: FlowPageProps): JSX.Element {
           </div>
           <button
             type="button"
-            className="flow-btn-primary"
+            className="oc-btn-primary"
             disabled={errors.length > 0}
             onClick={handleSave}
             title={errors.length > 0 ? `存在校验错误：${errors[0]}` : '保存当前编排修改（Ctrl+S）'}

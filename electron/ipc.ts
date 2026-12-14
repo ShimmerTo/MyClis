@@ -1,4 +1,5 @@
 import { app, BrowserWindow, clipboard, dialog, ipcMain, Menu, Notification, shell } from 'electron'
+import type { WebContents } from 'electron'
 import { randomUUID } from 'crypto'
 import { existsSync, mkdirSync, readdirSync, readFileSync, renameSync, rmSync, statSync, writeFileSync } from 'fs'
 import { stat } from 'fs/promises'
@@ -16,39 +17,48 @@ import type {
   FlowRunState,
   GitActResult,
   GitChangeAction,
-  NoteAssetResult,
+  GitLogQuery,
+  GitResetMode,
+  GitResolveSide,
+  MobileConfig,
+  MobileTunnelState,
   NoteKind,
   NoteRemarkLink,
   NoteStatus,
   NoteWindowDraftPayload,
+  NotifyRobotKind,
+  OutputBundle,
   ScheduledTask,
   SessionStartPayload,
   SessionSummary,
   SkillDialect,
   TermMenuAction,
+  TerminalInfo,
   TerminalKind,
   TerminalPhase,
   TranscriptReq,
   WslStatus
 } from '../shared/types'
 import { permissionLabelOf, profileLabel } from '../shared/profile'
-import { buildChildControlInjection, buildFlowBubbleProtocol, buildFlowInjection, buildMemoryFeedbackInjection, buildMemoryInjection, buildMemoryOptimizePrompt, buildMemorySummarizePrompt, buildMemoryWriteInjection, buildPresentInjection, buildRenameInjection, buildTeamInjection, memoryInjectionEnabled } from '../shared/skillPrompts'
+import { buildChildControlInjection, buildFlowBubbleProtocol, buildFlowInjection, buildMemoryAutoSummaryInjection, buildMemoryFeedbackInjection, buildMemoryInjection, buildMemoryOptimizePrompt, buildMemorySummarizePrompt, buildMemoryWriteInjection, buildPresentInjection, buildRenameInjection, buildTeamInjection, memoryInjectionEnabled } from '../shared/skillPrompts'
 import { validateFlow } from '../shared/flow'
 import { validateTeam } from '../shared/team'
+import { NOTIFY_KINDS } from '../shared/notify'
 import { flowTaskName } from '../shared/sessionTitle'
 import { loadConfig, saveConfig } from './config/store'
+import { refreshUiZoom } from './uiZoom'
 import { cancelDataDirectoryMigration, dataDirectoryErrorMessage, getDataDirectory, prepareDataDirectoryMigration } from './config/dataDirectory'
-import { DEFAULT_CONFIG, validateAppConfig } from './config/schema'
+import { DEFAULT_CONFIG, normalizeNotifications, validateAppConfig } from './config/schema'
 import { UpdateManager } from './update/manager'
 import { detectAll, getCliBin, invalidateCliResolved } from './cli/detect'
 import { applyLatest, attachLatest, installWslNode, manageCli } from './cli/management'
 import { detectCliModels, testCliModel } from './cli/models'
-import { buildLaunch } from './cli/launch'
+import { buildLaunch, tuningOf } from './cli/launch'
 import { allEnvs, bridgeClientOf, cachedFsHomes, canonWorkDir, envForShell, envKey, envLabelOf, hookEnvs, invalidateWslEnv, probeBridgeFromWsl, windowsEnv, type CliEnv } from './cli/env'
 import { getAdapter } from './cli/registry'
 import { TerminalManager } from './pty/terminals'
 import { clearHookScripts, installManagedHooks, piExtensionPath, uninstallManagedHooks, writeEndpoint } from './hooks/managed'
-import { decideApproval, parseHookReport } from './hooks/report'
+import { decideApproval, isQuestionToolEvent, parseHookReport } from './hooks/report'
 import { openNativeTerminal } from './pty/external'
 import { wslStatus } from './pty/shells'
 import { releaseWake, setAwake } from './wake'
@@ -57,6 +67,23 @@ import { LATEST_TTL, readCache, readLatest, writeCache, writeLatest } from './cl
 import { toShellLine, warnOnce } from './util'
 import { startBridge, bridgePort } from './bridge/server'
 import type { BridgeHandlers } from './bridge/server'
+import { writeBridgeInfo } from './bridge/info'
+import { mobileInfo, mobileStatus, notifyMobile, startMobile, stopMobile } from './bridge/mobileServer'
+import type { MobileHandlers } from './bridge/mobileServer'
+import { configureNotify, disposeNotify, notifyStatus, notifyTask, setNotifyListener, testNotify } from './notify/robots'
+import type { TaskNotifyInfo } from './notify/robots'
+import {
+  disposeTunnel,
+  installTunnel,
+  markTunnelError,
+  resolveTunnelTool,
+  setTunnelListener,
+  startTunnel,
+  stopTunnel,
+  tunnelInstalled,
+  tunnelRunning,
+  tunnelState
+} from './bridge/tunnel'
 import {
   disposeHud,
   executeAction,
@@ -93,6 +120,7 @@ import {
   listTaskArchives,
   replaceTaskArchives
 } from './memory/service'
+import { applyOptimizeProposal, discardOptimizeProposal, listOptimizeProposals, stageOptimizeProposal, viewOptimizeProposal } from './memory/proposals'
 import { buildMemorySnapshot } from './memory/snapshot'
 import { resolveProjectMemoryDir } from './memory/paths'
 import { memoryIndexStatus, rebuildMemoryIndex } from './memory/index'
@@ -106,6 +134,36 @@ import { generateSkillFiles } from './skills/generator'
 import { injectSkills } from './skills/injector'
 import { clearCliRules, writeCliRules } from './skills/rules'
 import { branchOf, ChangesService } from './git/changes'
+import { commitStaged, pendingPushCommits, pushBranch, resetCommits } from './git/commit'
+import { commitDetail, commitFileDiff, logPage } from './git/log'
+import {
+  applyPatch,
+  createPatches,
+  deletePatches,
+  listPatches,
+  readPatch
+} from './git/patch'
+import {
+  branchList,
+  createAndSwitchBranch,
+  createBranch,
+  deleteBranch,
+  fetchAll,
+  mergeBranchIntoCurrent,
+  pullCurrent,
+  pushNamedBranch,
+  renameBranch,
+  switchBranch
+} from './git/branch'
+import { applyCompareResult, compareBranchFile, compareBranchList } from './git/compare'
+import {
+  abortMergeOf,
+  conflictContent,
+  listConflicts,
+  mergeStateOf,
+  resolveConflicts,
+  saveConflictResult
+} from './git/conflict'
 import { repairWorktreeGitDir } from './git/worktree'
 import { registerStartupTask, runStartupTasks } from './startup'
 import { WorkDirInitService } from './startup/workdirs'
@@ -117,8 +175,8 @@ import { readTranscript } from './sessions/transcripts'
 import { OutputStore } from './outputs/store'
 import { installOutputsProtocol } from './outputs/protocol'
 import { PROMPT_LEAD, removePromptFile, writePromptFile } from './prompts/promptFile'
-import { createPrompt, createPromptTag, deletePrompt, deletePromptTag, listPromptHistory, listPrompts, listPromptTags, readPrompt, readPromptHistory, renamePrompt, renamePromptTag, restorePromptHistory, safePromptName, savePrompt, setPromptTags } from './prompts/store'
-import { PROMPT_SEARCH_MAX_QUERY_LENGTH, searchPrompts } from './prompts/search'
+import { createPrompt, createPromptTag, deletePrompt, deletePromptTag, listPromptHistory, listPrompts, listPromptTags, readPrompt, readPromptHistory, renamePrompt, renamePromptTag, restorePromptHistory, safePromptName, savePrompt, savePromptForced, setPromptTags } from './prompts/store'
+import { PROMPT_SEARCH_MAX_QUERY_LENGTH, knowledgeSnippet, searchPrompts } from './prompts/search'
 import {
   applyPromptOptimize,
   discardPromptOptimize,
@@ -135,7 +193,8 @@ import { ScheduledTaskService } from './scheduled'
 import { noteFilePathOf, resolveNotePath } from './notes/paths'
 import { registerNoteCapture } from './notes/capture'
 import { disposeNoteWindow, openNoteWindow, setNoteWindowPinned, takeNoteDraft } from './notes/window'
-import { cleanupUnusedAssets, clipboardFilePaths, exportNoteTempFile, installNotesProtocol, readClipboardForNote, readInlineImage, readNoteAsset, saveClipboardImage } from './notes/assets'
+import { disposePromptWindow, notifyPromptWindowFlushed, openPromptWindow, takePromptWindowTarget } from './prompts/window'
+import { cleanupUnusedAssets, clipboardFilePaths, exportNoteTempFile, readClipboardForNote, readInlineImage, saveClipboardImage } from './notes/assets'
 import { explorerService, installExplorerProtocol } from './explorer'
 import { registerSsh } from './ssh'
 import { registerDatabase } from './database'
@@ -322,7 +381,7 @@ export function registerIpc(getWin: () => BrowserWindow | null): () => void {
       if (!cfg.agentHooks.enabled) {
         for (const env of await hookEnvs(cfg.terminal, cfg.wslDistro)) uninstallManagedHooks(env)
         clearHookScripts()
-        // 规则文件与 hooks 同进同退：任务上报关了，塞进用户全局规则里的 bridge 地址也该一并撤掉
+        // 规则文件与 hooks 同进同退：任务上报关了，塞进用户级 rules 文件里的 bridge 地址也该一并撤掉
         clearCliRules((await allEnvs(cfg.terminal, cfg.wslDistro)).map((env) => env.home).filter((home): home is string => !!home))
         hookNotes.clear()
         return
@@ -370,6 +429,11 @@ export function registerIpc(getWin: () => BrowserWindow | null): () => void {
     getWin()?.webContents.send(channel, body)
     // 会话状态一变就重算「要不要阻止系统睡眠」；全部结束或退出应用必须释放
     if (channel === CH.sessionsChanged) syncWake(body as SessionSummary[])
+    // 手机端只收信号不收数据：由手机页面收到后自己回拉对应接口
+    if (channel === CH.sessionsChanged) notifyMobile('sessions')
+    else if (channel === CH.notesChanged) notifyMobile('notes')
+    else if (channel === CH.historyChanged) notifyMobile('history')
+    else if (channel === CH.outputsChanged) notifyMobile('outputs')
   }
   const terminals = new TerminalManager(send)
   manager = terminals
@@ -384,12 +448,13 @@ export function registerIpc(getWin: () => BrowserWindow | null): () => void {
   })
   const notes = new NotesStore(send)
   const noteCapture = registerNoteCapture(getWin)
-  // 自定义协议只在 ready 之后能接管；它只按 noteId 查路径，渲染层传不了任意路径
-  installNotesProtocol((id) => notes.list().find((item) => item.id === id))
   const memorySummaryTermIds = new Set<string>()
-  // CLI 精简会话的一次性授权：凭该会话 id 回写时免掉「删除过半」安全阀。
-  // 用户点过精简就等于授权了大删，但授权只对本目录、本目标生效、用一次即失效，
-  // 且会话结束时立刻撤销（resume 复用 workspaceSessionId 也不能继承旧授权）。
+  /** 明确「不纳入长期记忆」的会话 termId：启动时登记、退出后清理，不依赖可被删除/裁剪的 history 记录 */
+  const memoryDisabledTermIds = new Set<string>()
+  // CLI 精简会话的授权：凭该会话 id 回写时才允许暂存提案。
+  // 授权只对本目录、本目标生效，且会话结束时立刻撤销（resume 复用 workspaceSessionId 也不能继承旧授权）。
+  // 注意授权不再消费：任务归档 merge 允许分批连续提交，每批都走同一份授权。提案真正写入前
+  // 仍要用户在记忆页点「同意」，所以授权本身不再承担「大删放行」的职责。
   const memoryOptimizeGrants = new Map<string, { workDir: string; target: MemoryOptimizeTarget; expiresAt: number }>()
   const grantMemoryOptimize = (sessionId: string, workDir: string, target: MemoryOptimizeTarget): void => {
     if (!sessionId) return
@@ -409,8 +474,8 @@ export function registerIpc(getWin: () => BrowserWindow | null): () => void {
   const revokeMemoryOptimize = (sessionId?: string): void => {
     if (sessionId) memoryOptimizeGrants.delete(sessionId)
   }
-  /** 一次性消费：命中即删除，重试或 resume 复用同一会话 id 都不能再次绕过删除确认 */
-  const consumeMemoryOptimizeGrant = (sessionId: string, workDir: string, target: MemoryOptimizeTarget): boolean => {
+  /** 只校验不消费：同一次精简会话可以分批提交，授权仍在主终端退出时撤销 */
+  const verifyMemoryOptimizeGrant = (sessionId: string, workDir: string, target: MemoryOptimizeTarget): boolean => {
     if (!sessionId) return false
     const grant = memoryOptimizeGrants.get(sessionId)
     if (!grant || grant.expiresAt <= Date.now() || grant.workDir !== canonWorkDir(workDir)) return false
@@ -420,11 +485,12 @@ export function registerIpc(getWin: () => BrowserWindow | null): () => void {
         return false
       }
     }
-    memoryOptimizeGrants.delete(sessionId)
     return true
   }
 
   terminals.onTerminalExit((info) => {
+    // 终端都没了就不再补发开始通知：60 秒兜底定时器不能给已退出的任务发消息
+    takePendingStart(info.id)
     // 纯 shell 会话不是任务，不进历史
     if (info.role !== 'shell') history.recordExit(info)
     // 主终端退出：该工作目录不再需要实时监听变更
@@ -439,7 +505,8 @@ export function registerIpc(getWin: () => BrowserWindow | null): () => void {
       try {
         const rec = history.find(info.id)
         const nativeId = info.nativeSessionId || rec?.nativeSessionId
-        if (nativeId) {
+        // 明确「不纳入长期记忆」的会话，退出时也不要补登记
+        if (nativeId && !memoryDisabledTermIds.has(info.id)) {
           const cfg = loadConfig()
           const isSummary = memorySummaryTermIds.has(info.id) || rec?.isMemorySummary === true
           registerSession(cfg, {
@@ -456,6 +523,7 @@ export function registerIpc(getWin: () => BrowserWindow | null): () => void {
       } catch {
         // 容错防崩
       }
+      memoryDisabledTermIds.delete(info.id)
     }
   })
   terminals.onNativeId((termId, nativeSessionId) => {
@@ -466,15 +534,18 @@ export function registerIpc(getWin: () => BrowserWindow | null): () => void {
         const cfg = loadConfig()
         const rec = history.find(termId)
         const isSummary = memorySummaryTermIds.has(termId) || rec?.isMemorySummary === true
-        registerSession(cfg, {
-          id: nativeSessionId,
-          workDir: term.workDir,
-          startedAt: rec?.startedAt || Date.now(),
-          status: isSummary ? 'skipped' : 'pending',
-          title: rec?.manualName || rec?.title || rec?.initialQuery || (isSummary ? '长期记忆复盘归档' : nativeSessionId),
-          cli: term.cli,
-          nativeSessionId
-        })
+        // 明确「不纳入长期记忆」的会话，拿到原生 id 时也不要补登记
+        if (!memoryDisabledTermIds.has(termId)) {
+          registerSession(cfg, {
+            id: nativeSessionId,
+            workDir: term.workDir,
+            startedAt: rec?.startedAt || Date.now(),
+            status: isSummary ? 'skipped' : 'pending',
+            title: rec?.manualName || rec?.title || rec?.initialQuery || (isSummary ? '长期记忆复盘归档' : nativeSessionId),
+            cli: term.cli,
+            nativeSessionId
+          })
+        }
       }
     } catch {
       // 容错防崩
@@ -501,6 +572,9 @@ export function registerIpc(getWin: () => BrowserWindow | null): () => void {
     } catch {
       // 容错防崩
     }
+    // 首问触发的 head 只有 initialQuery、没有 title：要等真正的标题落地再补发，
+    // 否则开始通知又会退化成提问首行
+    if ((head.title ?? '').trim()) flushPendingStartNotify(termId)
   })
   // CLI 停止输出：走系统通知提醒用户回来（开关在设置页，默认开）
   terminals.onIdle((info, silentMs) => {
@@ -519,6 +593,59 @@ export function registerIpc(getWin: () => BrowserWindow | null): () => void {
       win.focus()
     })
     note.show()
+  })
+  // 任务开始/结束：只推主 CLI 每一轮；标题优先手动名与历史标题，其次本轮提问首行
+  const taskNotifyInfo = (info: TerminalInfo, prompt: string): TaskNotifyInfo => {
+    const rec = history.find(info.id)
+    const askLine = prompt.split(/\r?\n/).map((line) => line.trim()).find(Boolean) ?? ''
+    return {
+      title: rec?.manualName || rec?.title || rec?.initialQuery || info.flowTask || askLine,
+      cliLabel: `${info.profileLabel ?? info.cli}${info.model ? `（${info.model}）` : ''}`,
+      workDir: info.workDir,
+      sessionId: info.workspaceSessionId || info.id
+    }
+  }
+  /** 开始通知挂起队列：等 CLI 上报真实标题再发，避免通知里只有提问首行 */
+  const pendingStartNotifies = new Map<string, { info: TerminalInfo; prompt: string; timer: ReturnType<typeof setTimeout> }>()
+  const TITLE_WAIT_MS = 60_000
+  const takePendingStart = (termId: string): { info: TerminalInfo; prompt: string } | null => {
+    const pending = pendingStartNotifies.get(termId)
+    if (!pending) return null
+    pendingStartNotifies.delete(termId)
+    clearTimeout(pending.timer)
+    return { info: pending.info, prompt: pending.prompt }
+  }
+  const sendStartNotify = (info: TerminalInfo, prompt: string): void => {
+    const task = taskNotifyInfo(info, prompt)
+    for (const kind of NOTIFY_KINDS) void notifyTask(kind, 'start', task)
+  }
+  /** 标题已经落地：把这一轮挂起的开始通知补发（onSessionHead 回调执行时本函数已完成初始化） */
+  const flushPendingStartNotify = (termId: string): void => {
+    const pending = takePendingStart(termId)
+    if (pending) sendStartNotify(pending.info, pending.prompt)
+  }
+  /** 已经有真实任务名（手动名 / CLI 上报标题 / 编排任务名）；提问首行只作超时兜底 */
+  const hasSettledTitle = (info: TerminalInfo): boolean => {
+    const rec = history.find(info.id)
+    return Boolean((rec?.manualName || rec?.title || info.flowTask || '').trim())
+  }
+  terminals.onTaskStart((info, prompt) => {
+    if (hasSettledTitle(info)) {
+      sendStartNotify(info, prompt)
+      return
+    }
+    takePendingStart(info.id)
+    const timer = setTimeout(() => {
+      const pending = takePendingStart(info.id)
+      if (pending) sendStartNotify(pending.info, pending.prompt)
+    }, TITLE_WAIT_MS)
+    pendingStartNotifies.set(info.id, { info, prompt, timer })
+  })
+  terminals.onTaskEnd((info, prompt, durationMs) => {
+    // 没等到标题就结束的任务只发结束通知，不补发已经过期的开始通知
+    takePendingStart(info.id)
+    const task = taskNotifyInfo(info, prompt)
+    for (const kind of NOTIFY_KINDS) void notifyTask(kind, 'end', task, durationMs)
   })
   const outputs = new OutputStore(terminals, send)
   // 视频产物的播放：协议只按 artifactId 反查已发布的视频路径，渲染层传不了任意路径
@@ -571,6 +698,21 @@ export function registerIpc(getWin: () => BrowserWindow | null): () => void {
       // 记忆目录异常不应影响改名本身
     }
     return { sessionId: id, name }
+  }
+  /** 知识库桥接接口的标签入参：只保留非空字符串 id，其余静默丢弃 */
+  const knowledgeTagIds = (raw: unknown): string[] =>
+    Array.isArray(raw)
+      ? raw.filter((id): id is string => typeof id === 'string' && id.trim() !== '').map((id) => id.trim())
+      : []
+  /** 知识库桥接的统一错误口径：业务/参数错误回 {ok:false}，不抛成 500 */
+  const knowledgeCall = async (run: () => Promise<object>): Promise<{ ok: boolean; error?: string } & object> => {
+    try {
+      const data = await run()
+      // ok 固定放最后：成功路径的语义只有一种，避免依赖被测对象的字段展开顺序
+      return { ...data, ok: true }
+    } catch (error) {
+      return { ok: false, error: error instanceof Error ? error.message : String(error) }
+    }
   }
   const bridgeHandlers: BridgeHandlers = {
     onTrigger: (kind, request) => runner.run(kind, request),
@@ -628,6 +770,12 @@ export function registerIpc(getWin: () => BrowserWindow | null): () => void {
         }
         return undefined
       }
+      // 提问不是「要不要执行命令」：自动同意绝不能替用户回答，命中提问工具时不回 allow。
+      // plain 协议（agy）在 PreToolUse 缺裁决会被判 Fail-Closed，所以回 ask 转交原生问询；
+      // Claude 系回 undefined，让 bridge 回空对象、CLI 照常弹自己的提问框。
+      if (isQuestionToolEvent(event, adapter.hookQuestionTools)) {
+        return event.name === 'PreToolUse' && !isClaudeStyle ? { decision: 'ask' } : undefined
+      }
       // 放行要同时满足三件事：上报认领到了某个终端、开关开着、这一家认裁决（codex / pi 卡在最后一条）
       const cfg = loadConfig().agentHooks
       const allow = cfg.enabled && cfg.autoApprove[cli] === true
@@ -656,7 +804,6 @@ export function registerIpc(getWin: () => BrowserWindow | null): () => void {
           code: 'NO_WORKDIR',
           message: '缺少 workDir：请传当前工作目录的绝对路径',
           userProfile: '',
-          globalPitfalls: '',
           projectPitfalls: '',
           tasksIndex: '',
           entries: [],
@@ -718,45 +865,82 @@ export function registerIpc(getWin: () => BrowserWindow | null): () => void {
     },
     onMemoryEntriesReplace: async (payload) => {
       if (!payload || typeof payload !== 'object') {
-        return { ok: false, count: 0, message: '请求体必须是 JSON 对象' }
+        return { ok: false, code: 'BAD_REQUEST', message: '请求体必须是 JSON 对象' }
       }
       const p = payload as {
         workDir?: string
         scope?: MemoryScope
         kind?: MemoryEntryKind
-        entries?: MemoryEntryInput[]
+        entries?: unknown
         sessionId?: string
         confirmDeleteAll?: boolean
-        confirmLargeDelete?: boolean
       }
-      // 只有防错规则支持按组精简授权；用户画像的整组请求本来就会被服务层拒绝
-      const grantTarget: MemoryOptimizeTarget | undefined =
-        p.kind === 'pitfall' ? { target: 'entries', scope: p.scope as MemoryScope, kind: 'pitfall' } : undefined
-      const authorized = grantTarget
-        ? consumeMemoryOptimizeGrant(String(p.sessionId ?? '').trim(), p.workDir ?? '', grantTarget)
-        : false
-      return replaceAllMemoryEntries(loadConfig(), {
-        workDir: p.workDir,
-        scope: p.scope as MemoryScope,
-        kind: p.kind as MemoryEntryKind,
-        entries: Array.isArray(p.entries) ? p.entries : [],
-        // 安全阀的显式确认由调用方给出：空提交/删除过半都必须显式传 true 才放行
-        confirmDeleteAll: p.confirmDeleteAll === true,
-        confirmLargeDelete: p.confirmLargeDelete === true,
-        largeDeleteAuthorized: authorized
-      })
+      if (p.scope !== 'global' && p.scope !== 'project') {
+        return { ok: false, code: 'BAD_REQUEST', message: 'scope 只能是 global 或 project' }
+      }
+      if (p.kind !== 'pitfall' && p.kind !== 'user') {
+        return { ok: false, code: 'BAD_REQUEST', message: 'kind 只能是 pitfall 或 user' }
+      }
+      // 用户画像必须逐条确认，不允许 AI 整组改写；这里保留原有拒绝口径
+      if (p.kind === 'user') {
+        return {
+          ok: false,
+          code: 'BAD_REQUEST',
+          message: '用户画像不支持整组替换：请在记忆页逐条维护，或提交候选由用户确认'
+        }
+      }
+      // 全局规则层已移除：整组替换只对项目防错规则开放
+      if (p.scope !== 'project') {
+        return { ok: false, code: 'BAD_REQUEST', message: '防错规则只能存在项目层：scope 必须是 project' }
+      }
+      const workDir = String(p.workDir ?? '').trim()
+      if (!workDir) return { ok: false, code: 'NO_WORKDIR', message: '项目条目缺少 workDir' }
+      const sessionId = String(p.sessionId ?? '').trim()
+      const target: MemoryOptimizeTarget = { target: 'entries', scope: p.scope, kind: 'pitfall' }
+      // 精简回写只允许由记忆页发起的精简会话提交；授权只校验不消费，成功后也只暂存提案
+      if (!verifyMemoryOptimizeGrant(sessionId, workDir, target)) {
+        return {
+          ok: false,
+          code: 'NO_OPTIMIZE_GRANT',
+          message: '精简提案只能由记忆页发起的精简会话提交'
+        }
+      }
+      try {
+        const staged = stageOptimizeProposal(loadConfig(), workDir, {
+          sessionId,
+          target,
+          entries: p.entries,
+          clearedAll: p.confirmDeleteAll === true
+        })
+        send(CH.memoryOptimizeProposalStaged, { workDir, proposalId: staged.proposal.id })
+        return {
+          ok: true,
+          staged: true,
+          proposalId: staged.proposal.id,
+          count: staged.count,
+          deleted: staged.deleted,
+          message: '已生成待确认提案，用户在记忆页点「同意」后才会写入'
+        }
+      } catch (error) {
+        return {
+          ok: false,
+          code: 'BAD_REQUEST',
+          message: `暂存精简提案失败：${error instanceof Error ? error.message : String(error)}`
+        }
+      }
     },
     onMemoryPitfall: async (payload) => {
       if (!payload || typeof payload !== 'object') {
         return { ok: false, code: 'BAD_REQUEST', message: '请求体必须是 JSON 对象' }
       }
       const cfg = loadConfig()
-      const p = payload as { workDir?: string; category: string; rule: string; scope: 'global' | 'project' }
-      if (p.scope !== 'global' && p.scope !== 'project') {
-        return { ok: false, code: 'BAD_REQUEST', message: 'scope 只能是 global 或 project' }
+      const p = payload as { workDir?: string; category: string; rule: string; scope?: string }
+      // 全局规则层已移除：防错规则只能写进当前项目，旧调用传 global 时明确拒绝并给出正确写法
+      if (p.scope !== 'project') {
+        return { ok: false, code: 'BAD_REQUEST', message: '防错规则只能存在项目层：scope 必须是 project' }
       }
       try {
-        return upsertPitfallEntry(cfg, p)
+        return upsertPitfallEntry(cfg, { workDir: p.workDir, category: p.category, rule: p.rule, scope: 'project' })
       } catch (error) {
         // 写盘异常仍回 200 + ok:false：让 AI 知道「这条没写进去」但不诱导它反复重试
         return {
@@ -811,25 +995,50 @@ export function registerIpc(getWin: () => BrowserWindow | null): () => void {
     },
     onMemoryTasksReplace: async (payload) => {
       if (!payload || typeof payload !== 'object') {
-        return { ok: false, message: '请求体必须是 JSON 对象' }
+        return { ok: false, code: 'BAD_REQUEST', message: '请求体必须是 JSON 对象' }
       }
       const p = payload as {
         workDir?: string
-        files?: { name: string; content: string }[]
+        files?: unknown
         sessionId?: string
         mode?: string
         confirmDeleteAll?: boolean
-        confirmLargeDelete?: boolean
       }
-      const authorized = consumeMemoryOptimizeGrant(String(p.sessionId ?? '').trim(), p.workDir ?? '', { target: 'tasks' })
-      return replaceTaskArchives(loadConfig(), {
-        workDir: p.workDir,
-        files: Array.isArray(p.files) ? p.files : [],
-        mode: p.mode === 'merge' ? 'merge' : 'replace',
-        confirmDeleteAll: p.confirmDeleteAll === true,
-        confirmLargeDelete: p.confirmLargeDelete === true,
-        largeDeleteAuthorized: authorized
-      })
+      const workDir = String(p.workDir ?? '').trim()
+      if (!workDir) return { ok: false, code: 'NO_WORKDIR', message: '缺少 workDir：任务归档没有写入' }
+      const sessionId = String(p.sessionId ?? '').trim()
+      const target: MemoryOptimizeTarget = { target: 'tasks' }
+      if (!verifyMemoryOptimizeGrant(sessionId, workDir, target)) {
+        return {
+          ok: false,
+          code: 'NO_OPTIMIZE_GRANT',
+          message: '精简提案只能由记忆页发起的精简会话提交'
+        }
+      }
+      try {
+        const staged = stageOptimizeProposal(loadConfig(), workDir, {
+          sessionId,
+          target,
+          files: p.files,
+          mode: p.mode === 'merge' ? 'merge' : 'replace',
+          clearedAll: p.confirmDeleteAll === true
+        })
+        send(CH.memoryOptimizeProposalStaged, { workDir, proposalId: staged.proposal.id })
+        return {
+          ok: true,
+          staged: true,
+          proposalId: staged.proposal.id,
+          count: staged.count,
+          deleted: staged.deleted,
+          message: '已生成待确认提案，用户在记忆页点「同意」后才会写入'
+        }
+      } catch (error) {
+        return {
+          ok: false,
+          code: 'BAD_REQUEST',
+          message: `暂存精简提案失败：${error instanceof Error ? error.message : String(error)}`
+        }
+      }
     },
     onMemorySessionStatus: async (payload) => {
       if (!payload || typeof payload !== 'object') {
@@ -852,6 +1061,78 @@ export function registerIpc(getWin: () => BrowserWindow | null): () => void {
       }
       const cfg = loadConfig()
       return addMemoryFeedback(cfg, payload as MemoryFeedbackInput, history.list())
+    },
+    // 知识库：AI 通过 bridge 检索/查看/新建/修改文档。
+    // 参数/文件类错误转成 {ok:false}（仍回 200），避免 CLI 把一次性错误当可重试故障反复重试。
+    onKnowledgeList: async (query) =>
+      knowledgeCall(async () => {
+        const names = await searchPrompts(query)
+        const infos = await listPrompts()
+        const byName = new Map(infos.map((item) => [item.name, item]))
+        const items: Array<{ name: string; size: number; updatedAt: number; tags: unknown; snippet: string }> = []
+        for (const name of names) {
+          const info = byName.get(name)
+          let content = ''
+          try {
+            content = (await readPrompt(name)).content
+          } catch {
+            // 单个文件读不到只丢摘要，不让整次检索失败
+          }
+          items.push({
+            name,
+            size: info?.size ?? 0,
+            updatedAt: info?.updatedAt ?? 0,
+            tags: info?.tags ?? [],
+            snippet: knowledgeSnippet(content, query)
+          })
+        }
+        return { total: items.length, items }
+      }),
+    onKnowledgeRead: async (name) => knowledgeCall(async () => readPrompt(name)),
+    onKnowledgeCreate: async (payload) => {
+      if (!payload || typeof payload !== 'object') {
+        return { ok: false, error: '请求体必须是 JSON 对象' }
+      }
+      const p = payload as { name?: string; content?: unknown; tagIds?: unknown }
+      if (p.content !== undefined && typeof p.content !== 'string') {
+        return { ok: false, error: 'content 必须是字符串' }
+      }
+      return knowledgeCall(async () =>
+        createPrompt({
+          name: String(p.name ?? ''),
+          content: typeof p.content === 'string' ? p.content : '',
+          tagIds: knowledgeTagIds(p.tagIds)
+        })
+      )
+    },
+    onKnowledgeSave: async (payload) => {
+      if (!payload || typeof payload !== 'object') {
+        return { ok: false, error: '请求体必须是 JSON 对象' }
+      }
+      const p = payload as { name?: string; content?: unknown }
+      if (typeof p.content !== 'string') {
+        return { ok: false, error: '缺少 content：保存必须提交完整正文' }
+      }
+      const content = p.content
+      // 必须用 savePromptForced：留档失败宁可报错，也不能覆盖掉唯一的历史版本
+      return knowledgeCall(async () => savePromptForced({ name: String(p.name ?? ''), content }))
+    },
+    onKnowledgeTags: async () => knowledgeCall(async () => ({ tags: await listPromptTags() })),
+    onKnowledgeCreateTag: async (payload) => {
+      if (!payload || typeof payload !== 'object') {
+        return { ok: false, error: '请求体必须是 JSON 对象' }
+      }
+      const p = payload as { name?: string }
+      return knowledgeCall(async () => ({ tag: await createPromptTag(String(p.name ?? '')) }))
+    },
+    onKnowledgeSetTags: async (payload) => {
+      if (!payload || typeof payload !== 'object') {
+        return { ok: false, error: '请求体必须是 JSON 对象' }
+      }
+      const p = payload as { name?: string; tagIds?: unknown }
+      return knowledgeCall(async () => ({
+        prompt: await setPromptTags({ name: String(p.name ?? ''), tagIds: knowledgeTagIds(p.tagIds) })
+      }))
     },
     // 编排上报：引擎只认当前 running 的总结节点，其余 200 丢弃，避免 CLI 侧报错
     onFlowNode: (payload) => flowEngine.report(payload as FlowNodeReport),
@@ -904,12 +1185,16 @@ export function registerIpc(getWin: () => BrowserWindow | null): () => void {
   })
   ipcMain.handle(CH.configGet, () => noteCapture.config())
   ipcMain.handle(CH.configSet, async (event, cfg: AppConfig) => {
+    // 保存前的磁盘快照：既决定哪些重活必须重跑，也用来兜住渲染层旧快照回写的 lastTarget
+    const previous = loadConfig()
     const win = getWin()
     if (cfg.notes?.selectionCaptureEnabled !== (await noteCapture.config()).notes.selectionCaptureEnabled &&
       (!win || event.sender !== win.webContents || event.senderFrame !== win.webContents.mainFrame)) {
       throw new Error('不允许从此窗口设置全局便签收集')
     }
     const errors = validateAppConfig(cfg)
+    // 通知凭证/目标来自用户输入：保存前统一 trim 与结构归一，避免带空格或坏结构落盘
+    cfg.notifications = normalizeNotifications(cfg.notifications)
     for (const [i, profile] of cfg.cliConfigs.entries()) {
       const adapter = getAdapter(profile.cli)
       if (adapter && !adapter.permissionOptions.some((option) => option.id === profile.permissionMode)) {
@@ -919,17 +1204,67 @@ export function registerIpc(getWin: () => BrowserWindow | null): () => void {
     if (errors.length > 0) {
       throw new Error(errors.join('；'))
     }
-    await startBridge(bridgeHandlers)
+    // 每个 await 步骤都记耗时：日志只含步骤名与毫秒数，用来定位「保存卡顿」卡在哪一步
+    const timed = async <T>(label: string, fn: () => Promise<T>): Promise<T> => {
+      const startedAt = Date.now()
+      try {
+        return await fn()
+      } finally {
+        const ms = Date.now() - startedAt
+        if (ms > 500) console.warn('[configSet] 慢步骤', label, ms + 'ms')
+      }
+    }
+    await timed('bridge', () => startBridge(bridgeHandlers))
+    // CLI 命令注入内部要探测 WSL 环境，单次可能等上几十秒：只有会改变注入结果、或需要摘除旧 CLI 命令时才重跑
+    const skillsChanged =
+      JSON.stringify(previous.cliConfigs) !== JSON.stringify(cfg.cliConfigs) ||
+      JSON.stringify(previous.launch.mainCliId) !== JSON.stringify(cfg.launch.mainCliId) ||
+      JSON.stringify(previous.launch.designCliIds) !== JSON.stringify(cfg.launch.designCliIds) ||
+      JSON.stringify(previous.launch.codeWriterCliIds) !== JSON.stringify(cfg.launch.codeWriterCliIds) ||
+      JSON.stringify(previous.launch.codeReviewCliIds) !== JSON.stringify(cfg.launch.codeReviewCliIds) ||
+      JSON.stringify(previous.commands) !== JSON.stringify(cfg.commands) ||
+      JSON.stringify(previous.injections) !== JSON.stringify(cfg.injections) ||
+      JSON.stringify(previous.memory?.enabled) !== JSON.stringify(cfg.memory?.enabled) ||
+      JSON.stringify(previous.terminal) !== JSON.stringify(cfg.terminal) ||
+      JSON.stringify(previous.wslDistro) !== JSON.stringify(cfg.wslDistro)
     // CLI 档案被删除或改类型时，也要到旧 CLI 目录删除不再启用的命令。
-    const previous = loadConfig()
-    await syncSkills(cfg, [], removedCliIds(previous, cfg))
+    const removed = removedCliIds(previous, cfg)
+    if (skillsChanged || removed.length > 0) await timed('skills', () => syncSkills(cfg, [], removed))
     // hooks 只在开关/策略真的变了时动用户配置，避免每次保存都重写一遍 settings.json
-    if (JSON.stringify(previous.agentHooks) !== JSON.stringify(cfg.agentHooks)) await syncManagedHooks(cfg)
-    await ssh.revokeRemovedProjects(previous.workDirs, cfg.workDirs)
-    await database.revokeRemovedProjects(previous.workDirs, cfg.workDirs)
-    const saved = await noteCapture.save(cfg)
+    if (JSON.stringify(previous.agentHooks) !== JSON.stringify(cfg.agentHooks)) {
+      await timed('hooks', () => syncManagedHooks(cfg))
+    }
+    // 目录撤销只和目录清单有关：保存通知等其它配置时跳过，避免白等 SSH / 数据库快照
+    const workDirsChanged = JSON.stringify(previous.workDirs) !== JSON.stringify(cfg.workDirs)
+    if (workDirsChanged) {
+      await timed('sshRevoke', () => ssh.revokeRemovedProjects(previous.workDirs, cfg.workDirs))
+      await timed('dbRevoke', () => database.revokeRemovedProjects(previous.workDirs, cfg.workDirs))
+    }
+    // lastTarget 只由主进程在收到机器人消息时写入。前面的 await 期间机器人可能刚写了新会话，
+    // previous 是旧快照引用，据它覆盖会冲掉新值：落盘前重新读一次磁盘，以最新值为准。
+    const latestNotify = loadConfig().notifications
+    cfg.notifications.dingtalk.lastTarget = latestNotify.dingtalk.lastTarget
+    cfg.notifications.feishu.lastTarget = latestNotify.feishu.lastTarget
+    const saved = await timed('noteCapture', () => noteCapture.save(cfg))
+    // 界面缩放改了要立刻作用到已打开的应用窗口：便签、知识库浮窗与主窗口同一份配置
+    if (previous.ui.zoom !== saved.ui.zoom) refreshUiZoom()
+    // 机器人长连接随配置更新：凭证/开关变化会重建；force 让「保存」同时成为失败连接的重试信号
+    await timed('notify', async () => {
+      configureNotify(saved, true)
+    })
     // 目录清单变了就重跑后台初始化；防抖兜住设置页逐字编辑路径的写入
-    if (JSON.stringify(previous.workDirs) !== JSON.stringify(cfg.workDirs)) workDirInit.schedule(cfg.workDirs)
+    if (workDirsChanged) workDirInit.schedule(cfg.workDirs)
+    // 手机端段（端口/域名/口令/开关）变了才重启服务，放在 save 之后：服务此时读到的是新配置。
+    // restartMobile 内部吞掉端口占用等失败，绝不让预期状态阻断整份配置保存。
+    // 只比服务自身字段：仅切换穿透开关不该重启 HTTP 服务、断掉所有 SSE 连接
+    const serverChanged = previous.mobile.port !== cfg.mobile.port ||
+      previous.mobile.host !== cfg.mobile.host ||
+      previous.mobile.token !== cfg.mobile.token ||
+      previous.mobile.enabled !== cfg.mobile.enabled
+    if (serverChanged) void restartMobile().then(() => syncTunnel(previous.mobile, cfg.mobile))
+    else if (JSON.stringify(previous.mobile.tunnel) !== JSON.stringify(cfg.mobile.tunnel)) {
+      syncTunnel(previous.mobile, cfg.mobile)
+    }
     return saved
   })
 
@@ -1011,7 +1346,10 @@ export function registerIpc(getWin: () => BrowserWindow | null): () => void {
       return {
         ...status,
         hookDecision: adapter?.hookSupportsDecision !== false,
-        hookEnvAvailable: installable && envAllowed
+        hookEnvAvailable: installable && envAllowed,
+        // 调优能力每轮都从适配器补：缓存里的旧状态可能没有这两个字段
+        effortOptions: adapter?.effortOptions ?? [],
+        contextWindow: adapter?.contextWindow
       }
     })
     return note ? detailed.map((status) => ({ ...status, diagnostics: [...(status.diagnostics ?? []), note] })) : detailed
@@ -1118,8 +1456,18 @@ export function registerIpc(getWin: () => BrowserWindow | null): () => void {
     return installWslNode(env, request?.cli, () => detectFresh(env, true))
   })
   // 模型测试：起一次 CLI 子进程拿结果，失败原因一律回给渲染层展示
-  ipcMain.handle(CH.cliModelTest, async (_e, req: { cli: CliId; model: string }) =>
-    testCliModel({ cli: req.cli, model: typeof req.model === 'string' ? req.model : '' }, await detectEnv())
+  ipcMain.handle(
+    CH.cliModelTest,
+    async (_e, req: { cli: CliId; model: string; reasoningEffort?: string; contextWindow?: number }) =>
+      testCliModel(
+        {
+          cli: req.cli,
+          model: typeof req.model === 'string' ? req.model : '',
+          reasoningEffort: typeof req.reasoningEffort === 'string' ? req.reasoningEffort : undefined,
+          contextWindow: typeof req.contextWindow === 'number' ? req.contextWindow : undefined
+        },
+        await detectEnv()
+      )
   )
   // 模型检测：执行各 CLI 适配器声明的官方列模型命令，获取可用模型列表
   ipcMain.handle(CH.cliDetectModels, async (_e, cli: CliId) =>
@@ -1130,7 +1478,9 @@ export function registerIpc(getWin: () => BrowserWindow | null): () => void {
   // 定时任务没有渲染层调用方，用 event=null 复用同一套启动逻辑；此时不允许跨目录便签，也不抢焦点
   const sessionStartHandler = async (
     event: Electron.IpcMainInvokeEvent | null,
-    payload: SessionStartPayload
+    payload: SessionStartPayload,
+    /** 手机端发布任务时置 true：让桌面主窗口弹出并切到该会话；定时任务与 IPC 启动不传 */
+    opts?: { focusDesktop?: boolean }
   ): Promise<{ sessionId: string }> => {
       if (payload.allowCrossDirNotes === true) {
         const win = getWin()
@@ -1274,6 +1624,11 @@ export function registerIpc(getWin: () => BrowserWindow | null): () => void {
         : undefined
       const workspaceSessionId = prior?.workspaceSessionId ?? prior?.sessionId ?? termId
       ensureSessionWorkspace(workDir, workspaceSessionId)
+      // 端口兜底：历史会话里的旧端口已失效，注入让 CLI 连不上时读这份文件取当前地址
+      writeBridgeInfo(workDir, bridgeUrl())
+      // 会话级「不纳入长期记忆」要在注入组装前解析：默认开启的自主总结 / 评价 / 写入协议
+      // 都必须在会话关闭时一并撤掉，否则 AI 仍会归档、登记，与「不纳入」的承诺冲突。
+      const sessionMemoryOn = (payload.memoryEnabled ?? prior?.memoryEnabled) !== false
       // CLI 精简要按启动环境（PowerShell / WSL）生成命令，渲染层拿不到最终方言，统一在这里组装
       const optimizeTarget = !payload.resumeSessionId ? payload.memoryOptimize : undefined
       // 用户画像必须逐条确认，不参与整组精简；渲染层已不提供入口，这里再拦一道防手改请求
@@ -1326,17 +1681,20 @@ export function registerIpc(getWin: () => BrowserWindow | null): () => void {
         ? `本次任务同时关联以下子项目目录（绝对路径）：${extraWorkDirs.map((d) => d.replace(/\\/g, '/')).join('、')}。主项目就是当前工作目录 ${workDir.replace(/\\/g, '/')}；子项目不在当前工作目录内，需要读写它们的文件时直接用上面的绝对路径，不要 cd 过去，也不要把它们当作当前工作目录。`
         : ''
       const memoryEnabled = cfg.memory?.enabled === true
-      const memoryWriteEnabled = memoryInjectionEnabled(cfg) && !optimizeTarget && !isMemorySummary
-      // 自主评价随长期记忆总开关生效；条目内联进注入，配置被清空时回落默认四条。
+      const memoryWriteEnabled = memoryInjectionEnabled(cfg) && sessionMemoryOn && !optimizeTarget && !isMemorySummary
+      // 自主评价随长期记忆总开关与会话记忆开关生效；条目内联进注入，配置被清空时回落默认四条。
       // 编排会话的主 CLI 只做调度、不碰业务代码，评价条目（是否检查出问题/帮助开发）必然失真；
       // 复盘与精简会话本身就在整理记忆，同样不能自我评价，因此只给普通会话与团队会话注入。
       const memoryFeedbackEnabled =
-        memoryEnabled && cfg.memory?.feedback?.enabled === true && !flow && !isMemorySummary && !optimizeTarget
+        memoryEnabled && sessionMemoryOn && cfg.memory?.feedback?.enabled === true && !flow && !isMemorySummary && !optimizeTarget
+      // AI 自主总结独立开关，默认开启；编排 / 复盘 / 精简会话不注入，口径与自主评价一致
+      const memoryAutoSummaryEnabled =
+        memoryEnabled && sessionMemoryOn && cfg.memory?.feedback?.autoSummary !== false && !flow && !isMemorySummary && !optimizeTarget
 
       // agy 没有 --append-system-prompt，注入落在它每次会话都会加载的全局 rules 文件里；
-      // 那份文件对该 CLI 的所有会话生效，所以只写全局层，避免把本项目的规则带进别的项目。
+      // 那份文件对该 CLI 的所有会话生效，所以只写用户画像，避免把本项目的规则带进别的项目。
       const memorySnapshot = memoryEnabled
-        ? buildMemorySnapshot(cfg, workDir, adapter.rulesFile ? 'global' : 'full')
+        ? buildMemorySnapshot(cfg, workDir, adapter.rulesFile ? 'user' : 'full')
         : undefined
       const extraPrompt = [
         `本会话目录是 ${sessionDir}，已在工作目录下创建。所有临时文件、请求、审批和产出只写这里，requests、results、prompts 在其下。命令文档中的 <本会话目录> 必须替换为这个路径，不要扫描其他会话目录或旧的公共目录。`,
@@ -1345,9 +1703,12 @@ export function registerIpc(getWin: () => BrowserWindow | null): () => void {
         present ? buildPresentInjection(bridgeUrl(), termId, dialect, sessionDir) : '',
         shouldInjectRename ? buildRenameInjection(bridgeUrl(), termId, dialect, sessionDir) : '',
         memoryEnabled ? buildMemoryInjection(memorySnapshot?.text ?? '', bridgeUrl(), workDir, dialect) : '',
-        memoryWriteEnabled ? buildMemoryWriteInjection(bridgeUrl(), workDir, termId, dialect, sessionDir) : '',
+        memoryWriteEnabled ? buildMemoryWriteInjection(bridgeUrl(), workDir, termId, dialect, sessionDir, cfg.memory?.prompts?.write) : '',
+        memoryAutoSummaryEnabled
+          ? buildMemoryAutoSummaryInjection(bridgeUrl(), workDir, termId, dialect, sessionDir, cfg.memory?.prompts?.autoSummary)
+          : '',
         memoryFeedbackEnabled
-          ? buildMemoryFeedbackInjection(bridgeUrl(), workDir, workspaceSessionId, dialect, sessionDir)
+          ? buildMemoryFeedbackInjection(bridgeUrl(), workDir, termId, dialect, sessionDir, cfg.memory?.prompts?.feedback)
           : '',
         flow
           ? buildFlowInjection(bridgeUrl(), termId, dialect, sessionDir)
@@ -1410,7 +1771,8 @@ export function registerIpc(getWin: () => BrowserWindow | null): () => void {
         extraPrompt,
         promptFile ? { file: promptFile.rel, lead: PROMPT_LEAD } : undefined,
         // 上报扩展只在开了「任务上报」时才挂进命令行（pi 这类没有 settings hooks 的 CLI）
-        cfg.agentHooks.enabled ? piExtensionPath(env) : undefined
+        cfg.agentHooks.enabled ? piExtensionPath(env) : undefined,
+        tuningOf(profile)
       )
       // 精简会话的启动提示词里带着 sessionId，AI 可能在 create 返回后立刻回写，
       // 所以授权先登记、起不来再撤销，避免抢在登记前被安全阀拦下。
@@ -1469,18 +1831,22 @@ export function registerIpc(getWin: () => BrowserWindow | null): () => void {
       if (isMemorySummary) {
         memorySummaryTermIds.add(termId)
       }
+      // sessionMemoryOn 已在注入组装前解析：写历史与启动登记共用同一个值，避免两处口径分叉。
+      if (!sessionMemoryOn) memoryDisabledTermIds.add(termId)
 
       history.recordStart(info, {
         permissionMode: profile.permissionMode,
         resumedFrom: payload.resumeSessionId,
         isMemorySummary,
+        memoryEnabled: sessionMemoryOn,
         // 编排 / 团队已删除时用空串覆盖旧值，否则历史会一直指向不存在的配置
         flowId: flow?.id ?? (payload.resumeSessionId ? '' : undefined),
         // 与 flowId 同口径：恢复时编排已不存在就清空旧任务名，让历史回退到原生标题
         flowTask: flow ? nextFlowTask : payload.resumeSessionId ? '' : undefined,
         teamId: activeTeam?.id ?? (payload.resumeSessionId ? '' : undefined)
       })
-      if (info.nativeSessionId) {
+      // 明确「不纳入长期记忆」的会话不登记：否则待总结清单、侧栏计数与概览都会把它算进去
+      if (info.nativeSessionId && sessionMemoryOn) {
         try {
           registerSession(cfg, {
             id: info.nativeSessionId,
@@ -1524,10 +1890,12 @@ export function registerIpc(getWin: () => BrowserWindow | null): () => void {
       }
       // 主终端一拉起就开始盯着工作目录的 git 变更
       changes.track(workDir)
-      // 便签窗口这类独立窗口拉起的会话：主窗口可能不在前台（甚至在工作台里），
-      // 推它一把直接打开这个终端，否则用户点完「发送」看不到任何反应。
+      // 便签窗口这类独立窗口、以及手机端发布的任务，都要让桌面主窗口弹出并切到该会话：
+      // 统一到这一处判定，避免同一优先级在多处各写一套（定时任务 event=null 且不传 opts，保持后台不抢焦点）。
       const mainWin = getWin()
-      if (event && mainWin && event.sender !== mainWin.webContents) {
+      const focusFromOtherWindow = Boolean(event && mainWin && event.sender !== mainWin.webContents)
+      const shouldFocus = Boolean(mainWin) && (focusFromOtherWindow || opts?.focusDesktop === true)
+      if (shouldFocus && mainWin) {
         if (mainWin.isMinimized()) mainWin.restore()
         mainWin.show()
         mainWin.focus()
@@ -1537,6 +1905,211 @@ export function registerIpc(getWin: () => BrowserWindow | null): () => void {
   }
   ipcMain.handle(CH.sessionStart, (event, payload: SessionStartPayload) => sessionStartHandler(event, payload))
 
+  // ---- 手机端独立服务：监听局域网固定端口，提供移动端页面与开放接口 ----
+  /** 首次启动生成访问口令并落盘：不能放 normalizeMobile，否则每次 loadConfig 都会变 */
+  const ensureMobileToken = (): void => {
+    const cfg = loadConfig()
+    if (!cfg.mobile.token) {
+      cfg.mobile.token = randomUUID()
+      saveConfig(cfg)
+    }
+  }
+  ensureMobileToken()
+
+  /** 产出按会话 id 存放：全局视图要合并所有活会话与历史会话名下已知的产出 */
+  const outputSessionIds = (): string[] => {
+    const ids = new Set<string>()
+    for (const session of terminals.sessions()) {
+      ids.add(session.id)
+      if (session.workspaceSessionId) ids.add(session.workspaceSessionId)
+    }
+    for (const record of history.list()) {
+      ids.add(record.sessionId)
+      if (record.workspaceSessionId) ids.add(record.workspaceSessionId)
+    }
+    return [...ids]
+  }
+  const allOutputBundles = (sessionId?: string): OutputBundle[] => {
+    if (sessionId) return outputs.list(sessionId)
+    const seen = new Set<string>()
+    const list: OutputBundle[] = []
+    for (const id of outputSessionIds()) {
+      for (const bundle of outputs.list(id)) {
+        if (seen.has(bundle.id)) continue
+        seen.add(bundle.id)
+        list.push(bundle)
+      }
+    }
+    return list.sort((a, b) => b.createdAt - a.createdAt).slice(0, 30)
+  }
+  // artifactId 全局唯一：按请求的 sessionId 找不到时，在已知会话里反查所属会话再读一次
+  const readOutput = (sessionId: string, artifactId: string): ReturnType<OutputStore['read']> => {
+    try {
+      return outputs.read(sessionId, artifactId)
+    } catch {
+      for (const id of outputSessionIds()) {
+        if (id === sessionId) continue
+        try {
+          return outputs.read(id, artifactId)
+        } catch {
+          // 继续找下一个会话
+        }
+      }
+      throw new Error('输出文件不存在')
+    }
+  }
+
+  const mobileHandlers: MobileHandlers = {
+    config: () => loadConfig(),
+    sessions: () => decorateSessions(terminals.sessions()),
+    history: () => history.list(),
+    notes: () => notes.list(),
+    transcript: (req) => readTranscript(req),
+    outputs: (sessionId) => allOutputBundles(sessionId),
+    output: (sessionId, artifactId) => readOutput(sessionId, artifactId),
+    videoPath: (sessionId, artifactId) => {
+      const bundle = outputs.list(sessionId).find((item) => item.artifacts.some((a) => a.id === artifactId))
+      const artifact = bundle?.artifacts.find((item) => item.id === artifactId)
+      return artifact?.media === 'video' ? outputs.locate(sessionId, artifactId) : undefined
+    },
+    readAsset: (sessionId, artifactId, src) => outputs.readAsset(sessionId, artifactId, src),
+    notesAdd: (input) => notes.add(input),
+    notesUpdate: (input) => notes.update(input),
+    notesRemove: (id) => notes.remove(id),
+    // 手机端发布：沿用定时任务同款后台启动路径，但带 focusDesktop 让桌面自动弹出并切到该会话
+    launch: (input) => sessionStartHandler(null, {
+      workDir: input.workDir,
+      profileId: input.profileId,
+      initialPrompt: input.initialPrompt,
+      noteIds: input.noteIds,
+      flowId: input.flowId,
+      teamId: input.teamId,
+      flowTask: input.flowTask
+    }, { focusDesktop: true }),
+    kill: (sessionId) => terminals.kill(sessionId),
+    // 手机端对话输入：必须走 sendChatMessage（粘贴正文 + 单独回车），
+    // 直接用 terminals.write 把「正文+\r」一次写进去，TUI 会把回车当换行吞掉，消息停在输入框
+    input: (sessionId, data) => terminals.sendChatMessage(sessionId, data),
+    onStatus: (status) => send(CH.mobileStatusChanged, status),
+    tunnelUrl: () => tunnelState(loadConfig()).publicUrl
+  }
+  /** 配置里手机端段变化后重启服务：失败不抛（端口占用是预期状态，不能阻断 configSet） */
+  function restartMobile(): Promise<void> {
+    // 不要先同步 stopMobile：doStart 内的 closeCurrent 会等旧 server 真正释放端口再 listen，
+    // 同步 close 后立即 listen 同端口会自撞 EADDRINUSE。
+    return startMobile(mobileHandlers)
+  }
+
+  /**
+   * 手机端配置变化后同步隧道：关掉开关就杀进程；端口换了按新端口重连；
+   * 刚打开开关但工具还没装时保持安静，绝不擅自下载 50MB。
+   */
+  function syncTunnel(previous: MobileConfig, next: MobileConfig): void {
+    // 服务关了或端口没监听成功：隧道指向空端口没有意义，直接收掉
+    if (!next.enabled || !mobileStatus().ok) {
+      if (tunnelRunning()) void stopTunnel()
+      return
+    }
+    if (next.tunnel?.enabled !== true) {
+      if (tunnelRunning()) void stopTunnel()
+      return
+    }
+    if (tunnelRunning()) {
+      if (previous.port === next.port) return
+      const targetPort = next.port
+      void stopTunnel().then(() => {
+        // stop 最长 4 秒才落地，期间用户可能又改端口、关开关或关服务；
+        // 这里必须重读最新配置，不能拿旧快照把隧道重新拉起来
+        const now = loadConfig()
+        if (!now.mobile.enabled || now.mobile.tunnel?.enabled !== true) return
+        if (now.mobile.port !== targetPort || !mobileStatus().ok) return
+        void startTunnel(targetPort)
+      })
+      return
+    }
+    // 开关从关到开是明确意图：现场重探一次，避免 30 秒缓存把刚装好的工具挡掉；
+    // 其它配置变化保持缓存，减少无谓的探测子进程
+    const opening = previous.tunnel?.enabled !== true && next.tunnel?.enabled === true
+    void resolveTunnelTool(opening).then((tool) => {
+      if (!tool) return
+      const now = loadConfig()
+      if (!now.mobile.enabled || now.mobile.tunnel?.enabled !== true) return
+      if (now.mobile.port !== next.port || !mobileStatus().ok) return
+      void startTunnel(now.mobile.port)
+    })
+  }
+
+  // 下载进度会连续回调：200ms 合并一次，避免每次 emit 都读配置 + 推 IPC
+  let tunnelNotifyTimer: ReturnType<typeof setTimeout> | null = null
+  function notifyTunnel(): void {
+    if (tunnelNotifyTimer) return
+    tunnelNotifyTimer = setTimeout(() => {
+      tunnelNotifyTimer = null
+      send(CH.mobileTunnelChanged, tunnelState(loadConfig()))
+      notifyMobile('tunnel')
+    }, 200)
+  }
+  setTunnelListener(notifyTunnel)
+
+  const tunnelStateNow = (): MobileTunnelState => tunnelState(loadConfig())
+  ipcMain.handle(CH.mobileTunnelInfo, () => tunnelStateNow())
+  ipcMain.handle(CH.mobileTunnelInstall, async () => {
+    await installTunnel()
+    const cfg = loadConfig()
+    // 装完顺手跑一次：用户点「安装并启动」就是现在要用
+    if (tunnelInstalled() && cfg.mobile.tunnel?.enabled === true && mobileStatus().ok) {
+      await startTunnel(cfg.mobile.port)
+    }
+    return tunnelStateNow()
+  })
+  ipcMain.handle(CH.mobileTunnelStart, async () => {
+    const cfg = loadConfig()
+    if (!mobileStatus().ok) {
+      // 写进模块状态：否则离开页面再回来就只剩「已安装，未运行」，用户看不到原因
+      markTunnelError('手机端服务未运行，请先启用手机端服务')
+      return tunnelStateNow()
+    }
+    await startTunnel(cfg.mobile.port)
+    return tunnelStateNow()
+  })
+  ipcMain.handle(CH.mobileTunnelStop, async () => {
+    await stopTunnel()
+    return tunnelStateNow()
+  })
+
+  // 机器人长连接：状态变化推渲染层，配置在启动时拉起，保存配置后按需重连
+  setNotifyListener((status) => send(CH.notifyStatusChanged, status))
+  ipcMain.handle(CH.notifyStatus, () => notifyStatus())
+  ipcMain.handle(CH.notifyTest, (_e, kind: NotifyRobotKind) => {
+    if (!NOTIFY_KINDS.includes(kind)) throw new Error('未知的通知渠道')
+    return testNotify(kind)
+  })
+  configureNotify(loadConfig())
+
+  // 随应用启动：配置开着且工具已装才拉起，启动失败只影响设置页状态，不阻断应用
+  void startMobile(mobileHandlers).then(() => {
+    const cfg = loadConfig()
+    if (!cfg.mobile.enabled || cfg.mobile.tunnel?.enabled !== true || !mobileStatus().ok) return
+    // 系统里可能已经装过 cloudflared（PATH / winget / MSI），先异步解析再决定是否拉起
+    void resolveTunnelTool().then((tool) => {
+      if (!tool) return
+      const now = loadConfig()
+      if (!now.mobile.enabled || now.mobile.tunnel?.enabled !== true || !mobileStatus().ok) return
+      void startTunnel(now.mobile.port)
+    })
+  })
+  ipcMain.handle(CH.mobileInfo, () => mobileInfo(loadConfig(), tunnelStateNow()))
+  ipcMain.handle(CH.mobileResetToken, () => {
+    const cfg = loadConfig()
+    cfg.mobile.token = randomUUID()
+    saveConfig(cfg)
+    // 重启让服务换用新口令（旧链接立即失效），并推状态刷新页面
+    void restartMobile()
+    // 公网链接里带口令：重置后必须立刻推一次，桌面与手机地址条才不会继续显示旧 token
+    notifyTunnel()
+    return mobileInfo(loadConfig(), tunnelStateNow())
+  })
+
   // ---- 定时任务：任务由数据目录独立落盘；到点后复用会话启动逻辑，后台拉起、不抢焦点 ----
   const scheduled = new ScheduledTaskService(
     send,
@@ -1544,7 +2117,8 @@ export function registerIpc(getWin: () => BrowserWindow | null): () => void {
       sessionStartHandler(null, {
         workDir: task.workDir,
         profileId: task.profileId,
-        initialPrompt: task.prompt
+        initialPrompt: task.prompt,
+        memoryEnabled: task.memoryEnabled
       }),
     // 会话拉起只代表 pty 已创建；这里把终端 runtime 的投递失败原因交回调度器落盘
     (sessionId) => {
@@ -1669,6 +2243,11 @@ export function registerIpc(getWin: () => BrowserWindow | null): () => void {
   ipcMain.handle(CH.promptRename, (_e, payload: { from?: string; to?: string }) =>
     renamePrompt({ from: String(payload?.from ?? ''), to: String(payload?.to ?? '') }))
   ipcMain.handle(CH.promptDelete, (_e, name: string) => deletePrompt(String(name ?? '')))
+  // 知识库浮窗：打开/切换文档、页面就绪后取走待打开的文档名
+  ipcMain.handle(CH.promptWindowOpen, (_e, name: string) => openPromptWindow(String(name ?? '')))
+  ipcMain.handle(CH.promptWindowTake, () => takePromptWindowTarget())
+  // 关窗握手：浮窗页面写完未落盘内容后回执，主进程才真正关窗（有超时兜底）
+  ipcMain.on(CH.promptWindowFlushed, () => notifyPromptWindowFlushed())
   ipcMain.handle(CH.promptSearch, (_e, query: unknown) => {
     if (typeof query !== 'string') throw new Error('搜索关键词必须是字符串')
     const text = query.trim()
@@ -1751,12 +2330,6 @@ export function registerIpc(getWin: () => BrowserWindow | null): () => void {
   )
   ipcMain.handle(CH.notesRemove, (_e, id: string) => notes.remove(id))
   ipcMain.handle(CH.notesClear, (_e, payload?: { workDir?: string }) => notes.clear(payload?.workDir))
-  // 预览：只接受 noteId，路径由主进程从便签表里取 —— 渲染层拿不到「按路径读文件」的能力
-  ipcMain.handle(CH.notesAsset, async (_e, payload: { noteId: string }) => {
-    const note = notes.list().find((item) => item.id === payload.noteId)
-    if (!note) return { media: 'binary', reason: 'missing' } satisfies NoteAssetResult
-    return readNoteAsset(note)
-  })
   // 正文内图片：只读图片扩展名，渲染层拿到的是 dataUrl，不接触 file://
   ipcMain.handle(CH.notesInlineImage, (_e, payload?: { src?: string; workDir?: string }) =>
     readInlineImage(payload?.src ?? '', payload?.workDir)
@@ -1766,7 +2339,7 @@ export function registerIpc(getWin: () => BrowserWindow | null): () => void {
   // 打开/定位便签引用的文件：路径同样由主进程从便签表里取，渲染层只给 id
   ipcMain.handle(CH.notesOpenFile, async (_e, payload: { noteId: string; reveal?: boolean }) => {
     const note = notes.list().find((item) => item.id === payload.noteId)
-    // file 类正文就是路径；remark 类取关联的产出文档（文件或网址）
+    // remark 类取关联的产出文档（文件或网址）
     const raw = note ? noteFilePathOf(note) : null
     if (!note || !raw) throw new Error('这条便签没有可打开的文件')
     // 网址不能按本地路径补全，直接交给系统浏览器
@@ -1879,6 +2452,60 @@ export function registerIpc(getWin: () => BrowserWindow | null): () => void {
   })
   // ---- 工作目录变更清单与单文件 diff ----
   ipcMain.handle(CH.gitChangesList, (_e, workDir: string) => changes.list(workDir))
+  /**
+   * 渲染层持有的目录监听引用：Git 面板可见时申请、隐藏时释放，与主终端共用 ChangesService 的引用计数，
+   * 终端退出后面板仍能收到推送。按发送方窗口记账并去重：同一窗口对同一目录只 track 一次，
+   * 窗口销毁时统一回收，避免渲染层 effect cleanup 丢失（崩溃 / 强刷）后引用永久泄漏。
+   */
+  const panelWatched = new Map<WebContents, Set<string>>()
+  const panelWatchedRegistered = new WeakSet<WebContents>()
+  const releasePanelWatches = (wc: WebContents): void => {
+    const dirs = panelWatched.get(wc)
+    if (!dirs) return
+    panelWatched.delete(wc)
+    for (const dir of dirs) changes.untrack(dir)
+  }
+  const gitDirArg = (value: unknown): string => {
+    const dir = typeof value === 'string' ? value.trim() : ''
+    return dir && isAbsolute(dir) ? dir : ''
+  }
+  ipcMain.handle(CH.gitChangesWatch, (e, workDir: unknown) => {
+    const dir = gitDirArg(workDir)
+    if (!dir) return
+    let dirs = panelWatched.get(e.sender)
+    if (!dirs) {
+      dirs = new Set()
+      panelWatched.set(e.sender, dirs)
+      if (!panelWatchedRegistered.has(e.sender)) {
+        panelWatchedRegistered.add(e.sender)
+        e.sender.once('destroyed', () => releasePanelWatches(e.sender))
+        // 渲染进程崩溃但窗口没关时 WebContents 仍然存活，destroyed 不会来；同样要回收
+        e.sender.once('render-process-gone', () => releasePanelWatches(e.sender))
+        // 主 frame 重新导航（含开发期 Ctrl+R 热重载）时旧渲染层的 cleanup 不会执行，这里统一回收；
+        // 同文档内导航（hash 变化）页面不会重新挂载，不能释放，否则之后没人重新 watch
+        e.sender.on('did-start-navigation', (_event, _url, isInPlace, isMainFrame) => {
+          if (isMainFrame && !isInPlace) releasePanelWatches(e.sender)
+        })
+      }
+    }
+    if (dirs.has(dir)) return
+    dirs.add(dir)
+    changes.track(dir)
+  })
+  ipcMain.handle(CH.gitChangesUnwatch, (e, workDir: unknown) => {
+    const dir = gitDirArg(workDir)
+    if (!dir) return
+    const dirs = panelWatched.get(e.sender)
+    // 只释放本窗口真正持有的引用：重复或伪造的 unwatch 不能把终端的监听一起减掉
+    if (!dirs || !dirs.delete(dir)) return
+    changes.untrack(dir)
+  })
+  // 兜底轮询 / 聚焦补拉走主进程串行化重算，清单只由 git:changes 推送进入渲染层，避免与 watcher 推送乱序覆盖；
+  // 清单没变时不重推，避免周期性重建右侧 diff
+  ipcMain.handle(CH.gitChangesRefresh, async (_e, workDir: unknown) => {
+    const dir = gitDirArg(workDir)
+    if (dir) await changes.refreshList(dir, true)
+  })
   ipcMain.handle(
     CH.gitDiff,
     (_e, req: { workDir: string; path: string; origPath?: string }) =>
@@ -1896,6 +2523,224 @@ export function registerIpc(getWin: () => BrowserWindow | null): () => void {
       changes.act(req.workDir, req.action, req.paths ?? [])
   )
   ipcMain.handle(CH.gitBranch, (_e, workDir: string): Promise<string | null> => branchOf(workDir))
+  // ---- Git 窗口：提交 / 推送 / 日志 / 冲突解决 ----
+  ipcMain.handle(CH.gitCommit, async (_e, req: { workDir: string; message: string }) => {
+    const root = await changes.repoRoot(req.workDir)
+    if (!root) return { ok: false, error: '当前目录不在 git 仓库里' }
+    const result = await commitStaged(root, String(req.message ?? ''))
+    if (result.ok) await changes.refreshList(req.workDir)
+    return result
+  })
+  ipcMain.handle(CH.gitPush, async (_e, workDir: string) => {
+    const root = await changes.repoRoot(workDir)
+    if (!root) return { ok: false, error: '当前目录不在 git 仓库里' }
+    return pushBranch(root)
+  })
+  ipcMain.handle(CH.gitPendingPush, async (_e, workDir: string) => {
+    const root = await changes.repoRoot(workDir)
+    if (!root) return { branch: null, commits: [] }
+    return pendingPushCommits(root)
+  })
+  ipcMain.handle(
+    CH.gitResetCommits,
+    async (_e, req: { workDir: string; hashes: string[]; mode: GitResetMode }) => {
+      const root = await changes.repoRoot(req.workDir)
+      if (!root) return { ok: false, error: '当前目录不在 git 仓库里' }
+      const result = await resetCommits(root, req.hashes ?? [], req.mode)
+      // 回退会动工作区与暂存区，清单必须立刻重算
+      await changes.refreshList(req.workDir)
+      return result
+    }
+  )
+  ipcMain.handle(CH.gitPatchList, async (_e, workDir: string) => {
+    const root = await changes.repoRoot(workDir)
+    if (!root) return []
+    return listPatches(root)
+  })
+  ipcMain.handle(CH.gitPatchCreate, async (_e, req: { workDir: string; hashes: string[] }) => {
+    const root = await changes.repoRoot(req.workDir)
+    if (!root) return { ok: false, error: '当前目录不在 git 仓库里' }
+    return createPatches(root, req.hashes ?? [])
+  })
+  ipcMain.handle(CH.gitPatchApply, async (_e, req: { workDir: string; name: string }) => {
+    const root = await changes.repoRoot(req.workDir)
+    if (!root) return { ok: false, error: '当前目录不在 git 仓库里' }
+    const result = await applyPatch(root, String(req.name ?? ''))
+    // 应用成功会改工作区，清单要跟着重算
+    await changes.refreshList(req.workDir)
+    return result
+  })
+  ipcMain.handle(CH.gitPatchDelete, async (_e, req: { workDir: string; names: string[] }) => {
+    const root = await changes.repoRoot(req.workDir)
+    if (!root) return { ok: false, error: '当前目录不在 git 仓库里' }
+    return deletePatches(root, req.names ?? [])
+  })
+  ipcMain.handle(CH.gitPatchRead, async (_e, req: { workDir: string; name: string }) => {
+    const root = await changes.repoRoot(req.workDir)
+    if (!root) return { ok: false, error: '当前目录不在 git 仓库里' }
+    return readPatch(root, String(req.name ?? ''))
+  })
+  ipcMain.handle(CH.gitLog, async (_e, query: GitLogQuery) => {
+    const root = await changes.repoRoot(query.workDir)
+    if (!root) throw new Error('当前目录不在 git 仓库里')
+    return logPage(root, query)
+  })
+  ipcMain.handle(CH.gitBranchList, async (_e, workDir: string) => {
+    const root = await changes.repoRoot(workDir)
+    if (!root) return { current: null, local: [], remote: [] }
+    return branchList(root)
+  })
+  ipcMain.handle(
+    CH.gitBranchCreate,
+    async (_e, req: { workDir: string; name: string; base: string }) => {
+      const root = await changes.repoRoot(req.workDir)
+      if (!root) return { ok: false, error: '当前目录不在 git 仓库里' }
+      return createBranch(root, String(req.name ?? ''), String(req.base ?? ''))
+    }
+  )
+  ipcMain.handle(
+    CH.gitBranchCreateSwitch,
+    async (_e, req: { workDir: string; name: string; base: string }) => {
+      const root = await changes.repoRoot(req.workDir)
+      if (!root) return { ok: false, error: '当前目录不在 git 仓库里' }
+      const result = await createAndSwitchBranch(root, String(req.name ?? ''), String(req.base ?? ''))
+      // 切换了工作区，变更清单必须立刻重算（与 gitBranchSwitch 保持一致）
+      if (result.ok) await changes.refreshList(req.workDir)
+      return result
+    }
+  )
+  ipcMain.handle(
+    CH.gitBranchRename,
+    async (_e, req: { workDir: string; from: string; to: string }) => {
+      const root = await changes.repoRoot(req.workDir)
+      if (!root) return { ok: false, error: '当前目录不在 git 仓库里' }
+      return renameBranch(root, String(req.from ?? ''), String(req.to ?? ''))
+    }
+  )
+  ipcMain.handle(CH.gitFetch, async (_e, workDir: string) => {
+    const root = await changes.repoRoot(workDir)
+    if (!root) return { ok: false, error: '当前目录不在 git 仓库里' }
+    return fetchAll(root)
+  })
+  ipcMain.handle(
+    CH.gitBranchSwitch,
+    async (_e, req: { workDir: string; name: string; remote: boolean; stashFirst?: boolean }) => {
+      const root = await changes.repoRoot(req.workDir)
+      if (!root) return { ok: false, error: '当前目录不在 git 仓库里' }
+      const result = await switchBranch(
+        root,
+        String(req.name ?? ''),
+        req.remote === true,
+        req.stashFirst === true
+      )
+      if (result.ok) await changes.refreshList(req.workDir)
+      return result
+    }
+  )
+  ipcMain.handle(CH.gitBranchDelete, async (_e, req: { workDir: string; name: string }) => {
+    const root = await changes.repoRoot(req.workDir)
+    if (!root) return { ok: false, error: '当前目录不在 git 仓库里' }
+    return deleteBranch(root, String(req.name ?? ''))
+  })
+  ipcMain.handle(CH.gitBranchMerge, async (_e, req: { workDir: string; name: string }) => {
+    const root = await changes.repoRoot(req.workDir)
+    if (!root) return { ok: false, error: '当前目录不在 git 仓库里' }
+    const result = await mergeBranchIntoCurrent(root, String(req.name ?? ''))
+    // 冲突失败时工作区也被改动了，必须同样刷新，冲突页才能立刻看到文件
+    await changes.refreshList(req.workDir)
+    return result
+  })
+  ipcMain.handle(CH.gitBranchPush, async (_e, req: { workDir: string; name: string }) => {
+    const root = await changes.repoRoot(req.workDir)
+    if (!root) return { ok: false, error: '当前目录不在 git 仓库里' }
+    return pushNamedBranch(root, String(req.name ?? ''))
+  })
+  ipcMain.handle(CH.gitBranchPull, async (_e, workDir: string) => {
+    const root = await changes.repoRoot(workDir)
+    if (!root) return { ok: false, error: '当前目录不在 git 仓库里' }
+    const result = await pullCurrent(root)
+    // 拉取产生冲突时同样要刷新，冲突页才能立刻看到未合并条目
+    await changes.refreshList(workDir)
+    return result
+  })
+  ipcMain.handle(CH.gitCompareBranchList, async (_e, req: { workDir: string; right: string }) => {
+    const root = await changes.repoRoot(req.workDir)
+    if (!root) throw new Error('当前目录不在 git 仓库里')
+    return compareBranchList(root, String(req.right ?? ''))
+  })
+  ipcMain.handle(
+    CH.gitCompareBranchFile,
+    async (_e, req: { workDir: string; right: string; path: string }) => {
+      const root = await changes.repoRoot(req.workDir)
+      if (!root) throw new Error('当前目录不在 git 仓库里')
+      return compareBranchFile(root, String(req.right ?? ''), String(req.path ?? ''))
+    }
+  )
+  ipcMain.handle(
+    CH.gitCompareApply,
+    async (_e, req: { workDir: string; right: string; path: string; content: string; delete?: boolean }) => {
+      const root = await changes.repoRoot(req.workDir)
+      if (!root) return { ok: false, error: '当前目录不在 git 仓库里' }
+      try {
+        const result = await applyCompareResult(
+          root,
+          String(req.right ?? ''),
+          String(req.path ?? ''),
+          String(req.content ?? ''),
+          req.delete === true
+        )
+        if (result.ok) await changes.refreshList(req.workDir)
+        return result
+      } catch (e) {
+        return { ok: false, error: e instanceof Error ? e.message : String(e) }
+      }
+    }
+  )
+  ipcMain.handle(CH.gitCommitDetail, async (_e, req: { workDir: string; hash: string }) => {
+    const root = await changes.repoRoot(req.workDir)
+    if (!root) throw new Error('当前目录不在 git 仓库里')
+    return commitDetail(root, req.hash)
+  })
+  ipcMain.handle(
+    CH.gitCommitFileDiff,
+    async (_e, req: { workDir: string; hash: string; path: string; origPath?: string }) => {
+      const root = await changes.repoRoot(req.workDir)
+      if (!root) return { path: req.path, oldText: '', newText: '' }
+      return commitFileDiff(root, req.hash, req.path, req.origPath)
+    }
+  )
+  ipcMain.handle(CH.gitConflictList, (_e, workDir: string) => listConflicts(workDir))
+  ipcMain.handle(CH.gitConflictContent, (_e, req: { workDir: string; path: string }) =>
+    conflictContent(req.workDir, req.path)
+  )
+  ipcMain.handle(CH.gitConflictStatus, (_e, workDir: string) => mergeStateOf(workDir))
+  ipcMain.handle(
+    CH.gitConflictResolve,
+    async (_e, req: { workDir: string; paths: string[]; side: GitResolveSide }) => {
+      const result = await resolveConflicts(req.workDir, req.paths ?? [], req.side)
+      if (result.done.length > 0) await changes.refreshList(req.workDir)
+      return result
+    }
+  )
+  ipcMain.handle(
+    CH.gitConflictSave,
+    async (_e, req: { workDir: string; path: string; content: string; markResolved: boolean }) => {
+      const result = await saveConflictResult(
+        req.workDir,
+        req.path,
+        String(req.content ?? ''),
+        req.markResolved === true
+      )
+      if (result.done.length > 0) await changes.refreshList(req.workDir)
+      return result
+    }
+  )
+  ipcMain.handle(CH.gitMergeAbort, async (_e, workDir: string) => {
+    const result = await abortMergeOf(workDir)
+    // 终止合并会回滚工作区，变更清单必须立刻重算
+    if (result.ok) await changes.refreshList(workDir)
+    return result
+  })
   ipcMain.handle(CH.workDirInitGet, () => workDirInit.get())
   ipcMain.handle(CH.workDirInitRefresh, async (_e, dirs: string[]) => {
     // 只接受已配置的工作目录，避免渲染层借刷新接口对任意路径派生 git 进程。
@@ -2045,9 +2890,13 @@ export function registerIpc(getWin: () => BrowserWindow | null): () => void {
   ipcMain.handle(CH.computerGetEmergency, () => isEmergencyTripped())
 
   // ---- 长期记忆 ----
+  /** 供长期记忆服务使用的会话历史：排除明确「不纳入长期记忆」的会话，避免被自动补全成待总结、计入侧栏红点 */
+  const memoryEligibleHistory = (): ReturnType<typeof history.list> =>
+    history.list().filter((rec) => rec.memoryEnabled !== false)
+
   ipcMain.handle(CH.memoryGetOverview, async (_e, p?: { workDir?: string }) => {
     const cfg = loadConfig()
-    return getMemoryOverview(cfg, p?.workDir, history.list(), async (cli, nativeSessionId) => {
+    return getMemoryOverview(cfg, p?.workDir, memoryEligibleHistory(), async (cli, nativeSessionId) => {
       const adapter = getAdapter(cli as any)
       if (!adapter) return undefined
       for (const home of cachedFsHomes()) {
@@ -2060,12 +2909,12 @@ export function registerIpc(getWin: () => BrowserWindow | null): () => void {
 
   ipcMain.handle(CH.memoryGetGlobalPendingCount, async () => {
     const cfg = loadConfig()
-    return getGlobalPendingMemoryCount(cfg, history.list())
+    return getGlobalPendingMemoryCount(cfg, memoryEligibleHistory())
   })
 
   ipcMain.handle(CH.memoryGetDirPendingCount, async (_e, req: { workDir: string }) => {
     const cfg = loadConfig()
-    return getDirPendingMemoryCount(cfg, req?.workDir || '', history.list())
+    return getDirPendingMemoryCount(cfg, req?.workDir || '', memoryEligibleHistory())
   })
 
   ipcMain.handle(CH.memoryGetPendingCandidatesCount, async (_e, p?: { workDir?: string }) => {
@@ -2160,6 +3009,36 @@ export function registerIpc(getWin: () => BrowserWindow | null): () => void {
     }
   )
 
+  ipcMain.handle(CH.memoryOptimizeProposals, async (_e, req: { workDir?: string }) => {
+    const workDir = String(req?.workDir ?? '').trim()
+    if (!workDir) throw new Error('缺少工作目录：无法读取待确认的精简提案')
+    return listOptimizeProposals(workDir)
+  })
+
+  ipcMain.handle(CH.memoryOptimizeProposalView, async (_e, req: { workDir?: string; id?: string }) => {
+    const workDir = String(req?.workDir ?? '').trim()
+    const id = String(req?.id ?? '').trim()
+    if (!workDir) throw new Error('缺少工作目录：无法打开精简提案对比')
+    if (!id) throw new Error('缺少提案 id')
+    return viewOptimizeProposal(loadConfig(), workDir, id)
+  })
+
+  ipcMain.handle(CH.memoryOptimizeApply, async (_e, req: { workDir?: string; id?: string; updatedAt?: number }) => {
+    const workDir = String(req?.workDir ?? '').trim()
+    const id = String(req?.id ?? '').trim()
+    if (!workDir) return { ok: false, message: '缺少工作目录：提案没有应用' }
+    if (!id) return { ok: false, message: '缺少提案 id' }
+    return applyOptimizeProposal(loadConfig(), workDir, id, req?.updatedAt)
+  })
+
+  ipcMain.handle(CH.memoryOptimizeDiscard, async (_e, req: { workDir?: string; id?: string }) => {
+    const workDir = String(req?.workDir ?? '').trim()
+    const id = String(req?.id ?? '').trim()
+    if (!workDir) return { ok: false, message: '缺少工作目录：提案没有删除' }
+    if (!id) return { ok: false, message: '缺少提案 id' }
+    return discardOptimizeProposal(workDir, id)
+  })
+
   ipcMain.handle(CH.memoryResolveCandidate, async (_e, req: { workDir: string; id: string; action: 'accept' | 'reject' }) => {
     const cfg = loadConfig()
     return resolveMemoryCandidate(cfg, req, (candidate) => {
@@ -2228,6 +3107,16 @@ export function registerIpc(getWin: () => BrowserWindow | null): () => void {
   // 退出应用必须把 blocker 放掉，否则系统会一直不睡
   return () => {
     disposed = true
+    // 手机端服务监听 0.0.0.0，必须显式关掉，否则端口/句柄残留会让下次启动误报占用
+    stopMobile()
+    // 穿透进程是外部二进制，不主动杀会在退出后继续占着连接
+    disposeTunnel()
+    // 钉钉/飞书长连接是 ws，退出不断开会拖住退出
+    disposeNotify()
+    if (tunnelNotifyTimer) {
+      clearTimeout(tunnelNotifyTimer)
+      tunnelNotifyTimer = null
+    }
     // 退出前终止所有优化任务，避免后台 CLI 进程拖住退出
     shutdownPromptOptimizer()
     clearInterval(cliRefreshTimer)
@@ -2236,7 +3125,11 @@ export function registerIpc(getWin: () => BrowserWindow | null): () => void {
     releaseWake()
     updates?.dispose()
     noteCapture.dispose()
+    // 还没等到标题的挂起通知：退出后没有发送通道，定时器也要清掉
+    for (const pending of pendingStartNotifies.values()) clearTimeout(pending.timer)
+    pendingStartNotifies.clear()
     disposeNoteWindow()
+    disposePromptWindow()
     database.dispose()
     ssh.dispose()
     disposeHud()

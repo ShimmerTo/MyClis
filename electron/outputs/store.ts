@@ -1,21 +1,125 @@
 import { randomUUID } from 'crypto'
-import { existsSync, readFileSync, realpathSync, statSync } from 'fs'
+import { existsSync, mkdirSync, readFileSync, realpathSync, renameSync, statSync, writeFileSync } from 'fs'
 import { basename, dirname, extname, isAbsolute, join, relative, resolve, sep } from 'path'
 import { CH } from '../../shared/types'
 import type { OutputArtifact, OutputBundle, OutputMedia, OutputProducer, PresentRequest, TerminalInfo } from '../../shared/types'
 import type { TerminalManager } from '../pty/terminals'
 import { getAdapter } from '../cli/registry'
+import { getDataDirectory } from '../config/dataDirectory'
 import { IMAGES, VIDEOS, toDataUrl } from '../media'
 import { OUTPUT_SCHEME } from './protocol'
 
 type Emitter = (channel: string, payload: unknown) => void
 const MARKDOWN = new Set(['.md', '.markdown'])
 const URL_RE = /^https?:\/\//i
+/** 归属键要拼进文件名：只放行 UUID 那类字符，挡掉来自渲染层与 bridge 的路径穿越 */
+const SAFE_KEY = /^[A-Za-z0-9_-]{1,80}$/
+/** 落盘清单里允许出现的产物类型 */
+const MEDIA_KINDS = new Set(['markdown', 'image', 'video', 'url'])
+/** 单个会话最多保留多少组产出 */
+const KEEP_BUNDLES = 100
+
+/** 落盘清单里的一条产物是否还能用：读回来的旧文件不能把输出区搞崩 */
+function isArtifact(value: unknown): value is OutputArtifact {
+  if (!value || typeof value !== 'object') return false
+  const item = value as Partial<OutputArtifact>
+  return (
+    typeof item.id === 'string' &&
+    typeof item.path === 'string' &&
+    typeof item.label === 'string' &&
+    typeof item.media === 'string' &&
+    MEDIA_KINDS.has(item.media) &&
+    typeof item.bytes === 'number' &&
+    typeof item.mtime === 'number'
+  )
+}
+
+/** 落盘清单里的产物路径是否仍落在该会话的工作目录内（网址产出没有本地文件，不参与校验） */
+function withinWorkDir(workDir: string, target: string): boolean {
+  const rel = relative(resolve(workDir), resolve(target))
+  return !!rel && !rel.startsWith('..') && !isAbsolute(rel)
+}
+
+/** 落盘清单里的一条是否还是能用的 bundle：读回来的旧文件不能把输出区搞崩 */
+function isBundle(value: unknown): value is OutputBundle {
+  if (!value || typeof value !== 'object') return false
+  const item = value as Partial<OutputBundle>
+  return (
+    typeof item.id === 'string' &&
+    typeof item.workDir === 'string' &&
+    typeof item.title === 'string' &&
+    typeof item.createdAt === 'number' &&
+    (item.source === 'main-cli' || item.source === 'reviewer') &&
+    typeof item.producer?.cliLabel === 'string' &&
+    Array.isArray(item.artifacts) &&
+    item.artifacts.length > 0 &&
+    item.artifacts.every(isArtifact) &&
+    // 清单在用户数据目录里，可能被手改：定位与视频播放都直接吃这里的路径，越界的整组丢掉
+    item.artifacts.every((artifact) => artifact.media === 'url' || withinWorkDir(item.workDir as string, artifact.path))
+  )
+}
 
 export class OutputStore {
   private bundles = new Map<string, OutputBundle[]>()
+  /** 清单读失败（不是不存在）的会话：本次运行内不落盘，免得用空清单覆盖掉盘上原有产出 */
+  private unreadable = new Set<string>()
 
   constructor(private terminals: TerminalManager, private emit: Emitter) {}
+
+  /**
+   * 归属键：优先用 workspaceSessionId（恢复历史会话后不变），没有才退回本次 pty id。
+   * 传入的既可能是 pty id 也可能是 workspaceSessionId，两种都能落到同一份清单上。
+   */
+  private keyOf(sessionId: string): string {
+    return this.terminals.get(sessionId)?.workspaceSessionId?.trim() || sessionId
+  }
+
+  /** 清单落在数据目录里：按会话身份一个文件，不做工作目录级共享清单（那会让新会话顶出别人的文档） */
+  private fileOf(key: string): string | undefined {
+    return SAFE_KEY.test(key) ? join(getDataDirectory(), 'outputs', `${key}.json`) : undefined
+  }
+
+  /** 内存未命中就按需读盘：重启应用后继续历史会话，之前的产出仍能在输出区看到 */
+  private ensure(key: string): OutputBundle[] {
+    const cached = this.bundles.get(key)
+    if (cached) return cached
+    // 读失败过的会话每次都重试：文件修好或删掉后要能恢复，不能一次失败就永久当没有
+    const loaded = this.load(key, !this.unreadable.has(key))
+    if (!loaded) {
+      this.unreadable.add(key)
+      return []
+    }
+    this.unreadable.delete(key)
+    this.bundles.set(key, loaded)
+    return loaded
+  }
+
+  /** 读不出来时返回 undefined，与「清单确实为空」区分开 */
+  private load(key: string, report: boolean): OutputBundle[] | undefined {
+    const file = this.fileOf(key)
+    if (!file || !existsSync(file)) return []
+    try {
+      const raw = JSON.parse(readFileSync(file, 'utf-8')) as unknown
+      return Array.isArray(raw) ? raw.filter(isBundle).slice(-KEEP_BUNDLES) : undefined
+    } catch (error) {
+      // 单个坏文件只影响它自己那个会话；同一个坏文件只在第一次报错，免得轮询时刷屏
+      if (report) console.error(`读取输出清单失败：${file}`, error)
+      return undefined
+    }
+  }
+
+  private flush(key: string, list: OutputBundle[]): void {
+    const file = this.fileOf(key)
+    if (!file) return
+    try {
+      mkdirSync(dirname(file), { recursive: true })
+      const tmp = `${file}.tmp`
+      writeFileSync(tmp, JSON.stringify(list), 'utf-8')
+      renameSync(tmp, file)
+    } catch (error) {
+      console.error(`写输出清单失败：${file}`, error)
+    }
+  }
 
   publish(
     request: PresentRequest,
@@ -29,8 +133,9 @@ export class OutputStore {
     // 会话标识命中就用它，产物根目录也以该会话的工作目录为准；否则按目录回退
     const main = this.terminals.mainForWorkDir(given, want)
     const workDir = resolve(main.workDir)
+    const key = this.keyOf(main.id)
     // 同一路径已在输出区就不再重复成组：主 CLI 汇总时把子 CLI 结果文件二次 /present 会撞到这里
-    const existing = this.list(main.id)
+    const existing = this.ensure(key)
     const known = new Set(existing.flatMap((b) => b.artifacts.map((a) => a.path)))
     const artifacts = request.files
       .slice(0, 50)
@@ -39,7 +144,7 @@ export class OutputStore {
     if (artifacts.length === 0) {
       // 全是已发布过的路径：幂等返回最近一组，不新建、不覆盖既有来源与命名
       const last = existing.at(-1)
-      if (last) return last
+      if (last) return this.copies([last])[0]
       throw new Error('files 至少要包含一个 Markdown、图片或网址')
     }
     const bundle: OutputBundle = {
@@ -53,9 +158,15 @@ export class OutputStore {
       producer: producer ?? this.producerOf(main),
       artifacts
     }
-    const list = [...existing, bundle].slice(-100)
-    this.bundles.set(main.id, list)
-    this.emit(CH.outputsChanged, { sessionId: main.id, bundles: list })
+    const list = [...existing, bundle].slice(-KEEP_BUNDLES)
+    if (this.unreadable.has(key)) {
+      // 清单读失败时既不缓存也不落盘：缓存会让修好后的文件读不回来，落盘会用空清单覆盖盘上产出
+      console.error(`输出清单不可读，本次产出只显示不落盘：${key}`)
+    } else {
+      this.bundles.set(key, list)
+      this.flush(key, list)
+    }
+    this.emit(CH.outputsChanged, { sessionId: main.id, bundles: this.copies(list) })
     return bundle
   }
 
@@ -79,10 +190,14 @@ export class OutputStore {
     return { cliLabel: adapter?.label ?? info.cli, model: info.model?.trim() || undefined }
   }
 
-  /** 输出只属于产生它的那个会话：不做跨会话/跨启动的落盘回填，否则新会话会顶出别人的文档 */
+  /** 输出只属于产生它的那个会话：按会话身份分文件落盘，不做跨会话回填，否则新会话会顶出别人的文档 */
   list(sessionId: string): OutputBundle[] {
-    const hit = this.bundles.get(sessionId) ?? []
-    return hit.map((item) => ({ ...item, artifacts: item.artifacts.map((a) => ({ ...a })) }))
+    return this.copies(this.ensure(this.keyOf(sessionId)))
+  }
+
+  /** 交出去的永远是副本：渲染层改了也不许写回主进程的清单 */
+  private copies(list: OutputBundle[]): OutputBundle[] {
+    return list.map((item) => ({ ...item, artifacts: item.artifacts.map((a) => ({ ...a })) }))
   }
 
   read(sessionId: string, artifactId: string): { media: OutputMedia; text?: string; dataUrl?: string; url?: string } {

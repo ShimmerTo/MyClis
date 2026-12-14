@@ -1,4 +1,4 @@
-import { useEffect, useState } from 'react'
+import { useEffect, useCallback, useState } from 'react'
 import type { CliId, SessionSummary, TerminalProgram } from '@shared/types'
 import LauncherPage from './pages/LauncherPage'
 import NotesPage from './pages/NotesPage'
@@ -12,17 +12,19 @@ import PromptsPage from './pages/PromptsPage'
 import { DatabaseHost } from './database/DatabaseHost'
 import WelcomePage from './pages/WelcomePage'
 import WorkbenchPage from './pages/WorkbenchPage'
-import { applyTheme, useSessions, useSettings } from './store'
+import { applyTheme, saveConfig, useSessions, useSettings } from './store'
 import { ErrorBoundary } from './components/ErrorBoundary'
 import { ShellRail, WindowBar } from './components/AppShell'
 import { toastFail, ToastHost } from './components/ToastHost'
-import { ipcErrorText } from './notes'
+import { ipcErrorText, sameDir } from './notes'
 import { NewTabModal } from './components/NewTabModal'
-import { LaunchModal } from './components/LaunchModal'
 import { TranscriptModal } from './components/TranscriptModal'
 import type { TranscriptTab } from './components/TranscriptModal'
-import { FlowRunner } from './components/flow'
+import { FlowRunner, TeamRunner } from './components/flow'
 import NoteEditorPage from './pages/NoteEditorPage'
+import PromptWindowPage from './pages/PromptWindowPage'
+import MobilePage from './pages/MobilePage'
+import NotificationPage from './pages/NotificationPage'
 import type { View } from './components/AppShell'
 import { SshGlobalHost } from './ssh'
 import { NOTE_SESSION_EVENT } from './noteSessionNavigation'
@@ -30,6 +32,7 @@ import { useLocalNoteSelection } from './noteSelection'
 import { buildHandoffText, handoffPrompt } from './handoff'
 import { rememberMemoryWorkDir } from './memoryDir'
 import { ConfirmDialog } from './components/ConfirmDialog'
+import { ApprovalFloatBanner } from './components/approval'
 import {
   cardName,
   cliLabel,
@@ -41,6 +44,11 @@ import {
 } from './components/historyCards'
 import type { HistoryCard } from './components/historyCards'
 import { setRailCurrentTaskWorkDir, setRailLaunchOpener, setRailSessionId, setRailTaskActions } from './railState'
+import { sessionTaskDir } from './sessionDir'
+import type { LaunchPrefill } from './launchPrefill'
+
+/** 历史回放没有实时子终端：稳定的空数组避免每次渲染都让画布重算节点 */
+const NO_LIVE_CHILDREN: SessionSummary[] = []
 
 interface Active {
   /** 空 = 进入时新建会话；有值 = 复用在跑的会话 */
@@ -56,6 +64,8 @@ interface Active {
   /** 编排任务名：便签启动时由渲染层结构化计算，避免历史列表显示通用表头 */
   flowTask?: string
   noteIds?: string[]
+  /** 勾选的便签里有不属于主工作目录的（便签页跨目录带入） */
+  allowCrossDirNotes?: boolean
   /** 子项目目录：不在其中执行，只把绝对路径写进提示词并在任务栏并列展示 */
   extraWorkDirs?: string[]
   /** 编排流程 id（省略 = 普通会话） */
@@ -69,47 +79,62 @@ function isNoteWindow(): boolean {
   return window.location.hash === '#/note'
 }
 
+/** 知识库浮窗与主窗口同一份 index.html，靠 hash 区分（主进程开窗口时带 #/prompt） */
+function isPromptWindow(): boolean {
+  return window.location.hash === '#/prompt'
+}
+
 export default function App(): JSX.Element {
   const noteWindow = isNoteWindow()
+  const promptWindow = isPromptWindow()
   useLocalNoteSelection()
   const { cfg, clis } = useSettings()
   const [view, setView] = useState<View | null>(null)
   const [active, setActive] = useState<Active | null>(null)
-  const [approvalTarget, setApprovalTarget] = useState<{ sessionId: string; container: HTMLDivElement } | null>(null)
   /** 左侧导轨点开的历史会话：铺在主区看正文 */
   const [detail, setDetail] = useState<HistoryCard | null>(null)
+  /** 便签页执行时带到新版启动工作台的预填；工作台读取后清空 */
+  const [launchPrefill, setLaunchPrefill] = useState<LaunchPrefill | null>(null)
   /** 编排归档缺失时，用户选择回退到对话正文的会话 id */
   const [transcriptDetailId, setTranscriptDetailId] = useState<string | null>(null)
   /** 「用其他 CLI 继续」：待交接的会话页签，非空时弹选择器 */
   const [handoff, setHandoff] = useState<TranscriptTab | null>(null)
   /** 待二次确认的移除目标：历史记录没了就找不回来 */
   const [pendingRemove, setPendingRemove] = useState<HistoryCard | null>(null)
-  /** 目录行「+」打开的启动弹窗：值为发起的目录，null = 关着 */
-  const [launchDir, setLaunchDir] = useState<string | null>(null)
+  /** 已访问过的菜单页：首次进入后常驻，切菜单只隐藏不卸载，选中项/草稿/翻页都保留 */
+  const [visitedViews, setVisitedViews] = useState<View[]>([])
+  useEffect(() => {
+    if (!view) return
+    setVisitedViews(prev => (prev.includes(view) ? prev : [...prev, view]))
+  }, [view])
+  // 当前 view 在 effect 落地前先算进渲染列表，避免首帧空白
+  const visited = view && !visitedViews.includes(view) ? [...visitedViews, view] : visitedViews
 
   useEffect(() => {
     if (noteWindow) return
     void window.clichilds.configGet().then((c) => {
-      applyTheme(c.theme)
+      applyTheme(c.theme, c.palette)
+      // 知识库浮窗只需要主题，不进主窗口的启动路由
+      if (promptWindow) return
       setView(c.workDirs.some((d) => d.trim()) ? 'launch' : 'welcome')
     })
-  }, [noteWindow])
+  }, [noteWindow, promptWindow])
 
   // 便签窗口里「发送到 CLI 执行」拉起的会话：主进程推过来，直接打开那个终端
   useEffect(() => {
-    if (noteWindow) return
+    if (noteWindow || promptWindow) return
     return window.clichilds.onSessionFocus(({ sessionId, workDir, cli, profileId }) => {
       setActive({ sessionId, workDir, cli, profileId })
     })
-  }, [noteWindow])
+  }, [noteWindow, promptWindow])
 
   // 该控制「进入长期记忆页时默认看哪个项目」的记忆目录：所有会话切换入口最终都会改
   // active / detail，这里统一记一笔，记忆页挂载时按它回填。
   useEffect(() => {
-    if (noteWindow) return
+    if (noteWindow || promptWindow) return
     const dir = active?.workDir || detail?.cwd
     if (dir) rememberMemoryWorkDir(dir)
-  }, [noteWindow, active?.workDir, detail?.cwd])
+  }, [noteWindow, promptWindow, active?.workDir, detail?.cwd])
 
   useEffect(() => {
     const show = (): void => {
@@ -127,6 +152,11 @@ export default function App(): JSX.Element {
     setDetail(null)
     setActive({ sessionId: s.id, workDir: s.workDir, cli: s.cli, profileId: s.profileId, flowId: s.flowId })
   }
+  /** 其它页面（如长期记忆）自行拉起会话后，把它直接带进终端，而不是跳到 CLI 编排页 */
+  const openStartedSession = (session: { sessionId: string; workDir: string; profileId: string; cli: CliId }): void => {
+    setDetail(null)
+    setActive(session)
+  }
   const launchSession = (
     workDir: string,
     profileId: string,
@@ -136,10 +166,17 @@ export default function App(): JSX.Element {
     extraWorkDirs?: string[],
     flowId?: string,
     teamId?: string,
-    flowTask?: string
-  ): void => setActive({ workDir, profileId, cli, initialPrompt, noteIds, extraWorkDirs, flowId, teamId, flowTask })
-  const resumeSession = (workDir: string, profileId: string, cli: CliId, nativeSessionId: string): void =>
-    setActive({ workDir, profileId, cli, resumeSessionId: nativeSessionId })
+    flowTask?: string,
+    allowCrossDirNotes?: boolean
+  ): void => setActive({ workDir, profileId, cli, initialPrompt, noteIds, allowCrossDirNotes, extraWorkDirs, flowId, teamId, flowTask })
+  const resumeSession = (
+    workDir: string,
+    profileId: string,
+    cli: CliId,
+    nativeSessionId: string,
+    flowId?: string,
+    teamId?: string
+  ): void => setActive({ workDir, profileId, cli, resumeSessionId: nativeSessionId, flowId, teamId })
 
   // 左侧导轨的任务区隔了好几层组件：动作与「当前在看哪个会话」走模块级状态，不逐层透传。
   // 两个出口只用到 setState，注册一次就够
@@ -203,10 +240,26 @@ export default function App(): JSX.Element {
     setView('launch')
   }
 
-  // 目录行的 + ：弹启动弹窗并默认选中那个目录。启动菜单撤掉后，这是各目录起会话的入口
+  /** 进入新版启动工作台；带目录时把它设为启动页默认主项目（目录行的 + 与便签执行共用） */
+  const openLaunchWorkbench = useCallback((dir?: string): void => {
+    setDetail(null)
+    setActive(null)
+    setView('launch')
+    if (!dir || !cfg) return
+    // 统一写配置里的原始目录条目：便签侧目录可能只有大小写 / 尾分隔符不同
+    const target = cfg.workDirs.find((item) => sameDir(item, dir))
+    if (!target) return
+    // 已经是唯一选中项就不必再写配置；否则落盘后启动页会跟随后端广播回到该目录
+    if (cfg.launch.workDirs.length === 1 && sameDir(cfg.launch.workDirs[0], target)) return
+    void saveConfig({ ...cfg, launch: { ...cfg.launch, workDir: target, workDirs: [target] } }).catch(
+      (e: unknown) => toastFail(ipcErrorText(e))
+    )
+  }, [cfg])
+
+  // 目录行的 + ：进入新版启动工作台，并把该目录设为默认选中（不再弹旧版启动表单）
   useEffect(() => {
-    setRailLaunchOpener((dir) => setLaunchDir(dir))
-  }, [])
+    setRailLaunchOpener((dir) => openLaunchWorkbench(dir))
+  }, [openLaunchWorkbench])
 
   /** 详情面板里「继续此会话」：仍然要按 CLI 档案与终端环境判一次能不能恢复 */
   const resumeDetail = (): void => {
@@ -215,7 +268,13 @@ export default function App(): JSX.Element {
     const reason = reasonOf(detail, profile, clis, cfg.terminal)
     if (reason || !profile || !detail.nativeSessionId) return
     setDetail(null)
-    resumeSession(detail.cwd, profile.id, profile.cli, detail.nativeSessionId)
+    // 恢复时要带上原来的编排/团队配置：引擎靠它们重建运行上下文，配置已被删掉就退回普通会话
+    const record = detail.record
+    const flowId =
+      record?.flowId && cfg.flows.some((flow) => flow.id === record.flowId) ? record.flowId : undefined
+    const teamId =
+      record?.teamId && cfg.teams.some((team) => team.id === record.teamId) ? record.teamId : undefined
+    resumeSession(detail.cwd, profile.id, profile.cli, detail.nativeSessionId, flowId, teamId)
   }
 
   /** 历史详情里「恢复会话并继续 / 重试」是否可用：不能恢复时把原因透给运行画布，别给点了没反应的按钮 */
@@ -225,6 +284,12 @@ export default function App(): JSX.Element {
       ? '原编排配置已删除，无法恢复运行上下文'
       : reasonOf(detail, targetOf(detail, cfg, clis), clis, cfg.terminal)
     : ''
+
+  /** 历史详情对应的落盘记录：画布回放的身份与产出都从这里取 */
+  const detailRecord = detail?.record
+  const detailTeamName = detailRecord?.teamId
+    ? cfg?.teams?.find((team) => team.id === detailRecord.teamId)?.name
+    : undefined
 
   /**
    * 「用其他 CLI 继续」：先把被交接会话的问答整理成 txt 落盘，
@@ -268,7 +333,9 @@ export default function App(): JSX.Element {
     }
   }
 
-  const page = active ? (
+  // 覆盖层是否打开：取自状态而不是 JSX 元素真值，常驻页据此判断自己是否真正可见
+  const overlayOpen = Boolean(active || (detail && cfg))
+  const overlay = active ? (
     // 终端视图：左侧导轨常驻（任务区里点任务即可切换会话），右侧整幅是终端
     <>
       <ShellRail view={view ?? 'launch'} onNav={(v) => { setActive(null); setView(v) }} />
@@ -282,10 +349,10 @@ export default function App(): JSX.Element {
         initialPrompt={active.initialPrompt}
         flowTask={active.flowTask}
         noteIds={active.noteIds}
+        allowCrossDirNotes={active.allowCrossDirNotes}
         extraWorkDirs={active.extraWorkDirs}
         flowId={active.flowId}
         teamId={active.teamId}
-        onApprovalTargetChange={setApprovalTarget}
         onMainSessionChange={(id) => setRailSessionId(id || undefined)}
         onBack={() => {
           // 只退出工作台：view 还停在进入前点的那页（启动/便签/SSH/…），返回就回到那页，不固定回启动页
@@ -315,6 +382,19 @@ export default function App(): JSX.Element {
             onResumeSession={detail.live || flowResumeReason ? undefined : resumeDetail}
             resumeBlockedReason={flowResumeReason || undefined}
           />
+        ) : detailRecord?.teamId && detail.role !== 'child' && !detail.live &&
+          transcriptDetailId !== detailRecord.sessionId ? (
+          // 团队会话的历史详情回放团队画布：运行上下文与终端都已销毁，
+          // 只传 history.json 里的记录，节点/连线/产出都按快照重建。
+          <TeamRunner
+            key={`team-${detailRecord.sessionId}`}
+            sessionId={detailRecord.sessionId}
+            children={NO_LIVE_CHILDREN}
+            historyChildren={detailRecord.children}
+            historyMain={detailRecord}
+            teamName={detailTeamName}
+            onShowTranscript={() => setTranscriptDetailId(detailRecord.sessionId)}
+          />
         ) : (
           <TranscriptModal
             inline
@@ -332,39 +412,44 @@ export default function App(): JSX.Element {
               setHandoff(t)
             }}
             onRemove={detail.record ? () => setPendingRemove(detail) : undefined}
+            taskDir={
+              detail.record && !detail.dirMissing
+                ? sessionTaskDir(detail.cwd, detail.record.workspaceSessionId ?? detail.record.sessionId)
+                : undefined
+            }
             onClose={() => setDetail(null)}
           />
         )}
       </div>
     </>
-  ) : !view ? (
+  ) : null
+
+  /** 菜单页按 view 分别常驻：切菜单只切显隐，页面内部状态不丢 */
+  const renderView = (current: View): JSX.Element => {
+    if (current === 'welcome') return <WelcomePage onDone={() => setView('launch')} onSettings={() => setView('run')} />
+    if (current === 'launch') return <LauncherPage onNav={setView} onLaunch={launchSession} prefill={launchPrefill} onPrefillConsumed={() => setLaunchPrefill(null)} />
+    if (current === 'notes') return <NotesPage onNav={setView} onLaunchNotes={(payload) => { setLaunchPrefill(payload); openLaunchWorkbench(payload.workDir) }} />
+    if (current === 'ssh') return <SshPage onNav={setView} />
+    if (current === 'database') return <DatabasePage onNav={setView} />
+    if (current === 'computer') return <ComputerPage onNav={setView} />
+    // 常驻页面只有真正可见时才算 active：切菜单回来或关掉终端/详情覆盖层都算重新可见
+    if (current === 'memory') return <MemoryPage onNav={setView} onOpenSession={openStartedSession} active={current === view && !overlayOpen} />
+    if (current === 'schedules') return <ScheduledTasksPage onNav={setView} />
+    if (current === 'knowledge') return <PromptsPage onNav={setView} />
+    if (current === 'mobile') return <MobilePage onNav={setView} />
+    if (current === 'notify') return <NotificationPage onNav={setView} />
+    return <SettingsPage view={current} onNav={setView} onOpenTerminal={openDirTerminal} />
+  }
+
+  const page = !view ? (
     <div className="boot">加载中…</div>
-  ) : view === 'welcome' ? (
-    <WelcomePage onDone={() => setView('launch')} onSettings={() => setView('run')} />
-  ) : view === 'launch' ? (
-    <LauncherPage onNav={setView} onLaunch={launchSession} />
-  ) : view === 'notes' ? (
-    <NotesPage
-      onNav={setView}
-      onOpenSession={(target) => {
-        setDetail(null)
-        setActive(target)
-      }}
-    />
-  ) : view === 'ssh' ? (
-    <SshPage onNav={setView} />
-  ) : view === 'database' ? (
-    <DatabasePage onNav={setView} />
-  ) : view === 'computer' ? (
-    <ComputerPage onNav={setView} />
-  ) : view === 'memory' ? (
-    <MemoryPage onNav={setView} />
-  ) : view === 'schedules' ? (
-    <ScheduledTasksPage onNav={setView} />
-  ) : view === 'knowledge' ? (
-    <PromptsPage onNav={setView} />
   ) : (
-    <SettingsPage view={view} onNav={setView} onOpenTerminal={openDirTerminal} />
+    <>
+      <div className="app-page-slots" hidden={overlayOpen}>
+        {visited.map(current => <div className="app-page-slot" key={current} hidden={current !== view}>{renderView(current)}</div>)}
+      </div>
+      {overlay && <div className="app-page-slots">{overlay}</div>}
+    </>
   )
   // 便签窗口只有编辑这一件事：不带标题栏、侧栏和各类全局宿主
   if (noteWindow) {
@@ -378,13 +463,31 @@ export default function App(): JSX.Element {
     )
   }
 
+  // 知识库浮窗同样只有编辑这一件事
+  if (promptWindow) {
+    return (
+      <div className="app-root">
+        <div className="app-page">
+          <ErrorBoundary label="知识库浮窗"><PromptWindowPage /></ErrorBoundary>
+        </div>
+        <ToastHost />
+      </div>
+    )
+  }
+
   return (
     <div className="app-root">
       {/* 顶部标题栏常驻：终端页也保留它（页卡栏在它下面），窗口到处都能拖 */}
+      {/* 任务图标回到启动页：收起终端视图与历史详情，终端本身不杀，可从任务面板再进 */}
       <WindowBar
         openTerminalsCount={openTerminalsCount}
         isTerminalActive={Boolean(active)}
         onOpenTerminal={handleToggleTerminal}
+        onOpenLaunch={() => {
+          setActive(null)
+          setDetail(null)
+          setView('launch')
+        }}
       />
       <div className="app-page">
         <ErrorBoundary label="当前页面">{page}</ErrorBoundary>
@@ -418,32 +521,15 @@ export default function App(): JSX.Element {
           onClose={() => setHandoff(null)}
         />
       )}
-      {launchDir && cfg && (
-        <LaunchModal
-          defaultDir={launchDir}
-          onClose={() => setLaunchDir(null)}
-          onNav={(v) => {
-            // 弹窗里的「管理 / 编辑配置」跳页：与导轨导航同样先退出终端与详情
-            setLaunchDir(null)
-            setActive(null)
-            setDetail(null)
-            setView(v)
-          }}
-          onLaunch={(workDir, profileId, cli, initialPrompt, noteIds, extraWorkDirs, flowId, teamId, flowTask) => {
-            launchSession(workDir, profileId, cli, initialPrompt, noteIds, extraWorkDirs, flowId, teamId, flowTask)
-            setLaunchDir(null)
-          }}
-        />
-      )}
       <ToastHost />
       <ErrorBoundary label="Database 待处理面板">
-        <DatabaseHost activeSessionId={active ? approvalTarget?.sessionId : undefined} inlineContainer={active ? approvalTarget?.container : null} />
+        <DatabaseHost />
       </ErrorBoundary>
       <ErrorBoundary label="SSH 待处理面板">
-        <SshGlobalHost
-          activeSessionId={active ? approvalTarget?.sessionId : undefined}
-          inlineContainer={active ? approvalTarget?.container : null}
-        />
+        <SshGlobalHost />
+      </ErrorBoundary>
+      <ErrorBoundary label="审批浮层横幅">
+        <ApprovalFloatBanner />
       </ErrorBoundary>
     </div>
   )

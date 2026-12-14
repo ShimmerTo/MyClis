@@ -22,6 +22,10 @@ export function NoteList(props: {
   onToggleSelection?: (id: string) => void
   /** 管理页跨目录拖动：把其他分组的便签移到本组，beforeId 为落点条目 */
   onMoveToWorkDir?: (id: string, workDir: string, beforeId?: string) => void
+  /** 卡片视图（便签管理页 3 列网格用）；不传保持原有行形态 */
+  variant?: 'row' | 'card'
+  /** 默认展开正文：管理页「列表模式」下让每条便签直接显示内容 */
+  defaultOpen?: boolean
 }): JSX.Element {
   const sessions = useSessions()
   const history = useHistory()
@@ -42,7 +46,7 @@ export function NoteList(props: {
     const session = link ? sessions.find((item) => item.role === 'main' && (item.workspaceSessionId ?? item.id) === link.workspaceSessionId) : undefined
     const record = link ? history.find((item) => (item.workspaceSessionId ?? item.sessionId) === link.workspaceSessionId) : undefined
     const state = session ? session.runtime.approval ? '等待审批' : PHASE_LABEL[session.runtime.phase] : record ? '已结束' : '记录不可用'
-    return <div key={note.id} className={`note-sort-row ${over === note.id ? 'drop-target' : ''}`}
+    return <div key={note.id} className={`note-sort-row ${props.variant === 'card' ? 'card' : ''} ${over === note.id ? 'drop-target' : ''}`}
       onDragOver={(event) => {
         if (!event.dataTransfer.types.includes(NOTE_DRAG_TYPE)) return
         event.preventDefault(); event.stopPropagation()
@@ -68,7 +72,7 @@ export function NoteList(props: {
         void window.clichilds.notesReorder({ workDir: note.workDir, ids })
           .catch((error: unknown) => toastFail(ipcErrorText(error))).finally(() => setSorting(false))
       }}>
-      <NoteItem note={note} autoEdit={props.freshId === note.id}
+      <NoteItem note={note} autoEdit={props.freshId === note.id} variant={props.variant} defaultOpen={props.defaultOpen}
         leading={<>
           {props.checkedIds && props.onToggleSelection && <input type="checkbox" className="note-select"
             aria-label={`选择便签：${note.title}`} title={note.kind !== 'remark' ? '选择便签' : '备注类便签不可直接执行'}

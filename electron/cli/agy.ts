@@ -1,8 +1,8 @@
 import { closeSync, existsSync, openSync, readdirSync, readFileSync, readSync, statSync } from 'fs'
 import { join } from 'path'
 import type { CliDetectedModel } from '../../shared/types'
-import { MODEL_TEST_PROMPT } from './types'
-import type { CliAdapter, DeliveryProfile, SessionHead } from './types'
+import { effortOptions, MODEL_TEST_PROMPT } from './types'
+import type { CliAdapter, CliTuning, DeliveryProfile, SessionHead } from './types'
 import { num, stamp, str, tryParse } from './transcript'
 
 /** agy 的家：CUI 自己的数据目录（会话正文、标题、索引都在这下面） */
@@ -18,9 +18,22 @@ function agyPermissionFlags(permissionMode?: string): string[] {
   return []
 }
 
-function agyFlags(model: string, permissionMode?: string): string[] {
-  const flags = model ? ['--model', model] : []
-  return [...flags, ...agyPermissionFlags(permissionMode)]
+function agyFlags(model: string, permissionMode?: string, tuning?: CliTuning): string[] {
+  return [...agyModelArgs(model, tuning?.reasoningEffort), ...agyPermissionFlags(permissionMode)]
+}
+
+/** 模型 id 末尾的强度后缀：agy 既接受带后缀的模型名，也接受 --effort 单独指定 */
+const AGY_EFFORT_SUFFIX = /-(low|medium|high|xhigh|max)$/i
+
+/**
+ * 思考强度：官方 1.5.10 起支持 `--effort low|medium|high|xhigh|max`，
+ * 效果是把模型解析成带后缀的 id（实测 base + `--effort high` 会话里就是 `-high`）。
+ * 模型本身已带后缀时必须先剥离，否则会报 `--model ... conflicts with --effort`。
+ */
+function agyModelArgs(model: string, effort?: string): string[] {
+  if (!effort) return model ? ['--model', model] : []
+  const base = model.replace(AGY_EFFORT_SUFFIX, '')
+  return [...(base ? ['--model', base] : []), '--effort', effort]
 }
 
 
@@ -323,9 +336,15 @@ export const agyAdapter: CliAdapter = {
     { id: 'acceptEdits', label: '批准编辑', description: '自动批准文件编辑（--mode accept-edits）' },
     { id: 'skipPermissions', label: '完全权限', description: '跳过一切权限询问', dangerous: true }
   ],
+  // 取值来自 agy --help 的 --effort
+  effortOptions: effortOptions(['low', 'medium', 'high', 'xhigh', 'max']),
   // agy 没有追加系统提示的参数：启动注入由 rulesFile（~/.gemini/GEMINI.md）承载，命令行不掺东西
-  launchArgs: (bin, model, permissionMode) => [bin, ...agyFlags(model, permissionMode)],
-  // 恢复会话用的是 --conversation；历史会话内部已持久化原模型，不强制覆盖 --model，避免启动初期模型解析未就绪导致 plan model 错误
+  launchArgs: (bin, model, permissionMode, _extraPrompt, tuning) => [
+    bin,
+    ...agyFlags(model, permissionMode, tuning)
+  ],
+  // 恢复会话用的是 --conversation；历史会话内部已持久化原模型与思考强度，不覆盖 --model/--effort，
+  // 避免启动初期模型解析未就绪导致 plan model 错误，也避免与已保存的强度后缀冲突
   resumeArgs: (bin, _model, permissionMode, sessionId) => [
     bin,
     '--conversation',
@@ -366,17 +385,17 @@ export const agyAdapter: CliAdapter = {
    * --sandbox / --mode plan 同样被拒，--mode accept-edits 时通时不通，只有这个档位实测稳定；
    * 测试只跑在系统临时目录、只要求模型回一句话，风险可控。Windows 侧加不加都能过。
    */
-  testArgs: (bin, model) => [
+  testArgs: (bin, model, tuning) => [
     bin,
-    ...(model ? ['--model', model] : []),
+    ...agyModelArgs(model, tuning?.reasoningEffort),
     '--dangerously-skip-permissions',
     '-p',
     MODEL_TEST_PROMPT
   ],
   // 一次性格式优化：headless 下 jetski 必须全权限才能读工具与命令，与能力表的 full-access 一致
-  oneShotArgs: (bin, model, ref) => [
+  oneShotArgs: (bin, model, ref, tuning) => [
     bin,
-    ...(model ? ['--model', model] : []),
+    ...agyModelArgs(model, tuning?.reasoningEffort),
     '--dangerously-skip-permissions',
     '--disable-slash-commands',
     '-p',

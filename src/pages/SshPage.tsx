@@ -13,7 +13,7 @@ export default function SshPage({ onNav }: { onNav: (view: View) => void }): JSX
       onNav={onNav}
       title="SSH"
       desc="添加服务器、测试连接、打开终端；并决定哪个项目的 AI 可以用哪台服务器"
-      actions={<button className="primary" type="button" onClick={() => setSshUi({ newConnection: true })}>新建连接</button>}
+      actions={<button className="primary" type="button" onClick={() => setSshUi({ newConnection: true })}>添加服务器</button>}
     >
       {loadError && <p className="error" role="alert">{loadError}</p>}
       <ErrorBoundary label="SSH 页面">

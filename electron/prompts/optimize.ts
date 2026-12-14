@@ -54,6 +54,10 @@ interface StoredJob extends PromptOptimizeJob {
   nonce: string
   /** 本次运行的身份令牌：runner 写回前必须与当前任务一致 */
   token: string
+  /** 档案的思考强度，随任务一起持久化，重跑仍按同一口径 */
+  reasoningEffort?: string
+  /** 档案的上下文长度（tokens） */
+  contextWindow?: number
   /** 已进入应用流程：进程重启后据此提示人工检查正文 */
   applying?: boolean
   /** 已被丢弃：runner 不得再写回（不落盘，目录会一并删除） */
@@ -169,6 +173,8 @@ function storedRecord(job: StoredJob): Record<string, unknown> {
     baseHash: job.baseHash,
     nonce: job.nonce,
     token: job.token,
+    reasoningEffort: job.reasoningEffort,
+    contextWindow: job.contextWindow,
     applying: job.applying === true
   }
 }
@@ -302,6 +308,8 @@ function parseStoredJob(raw: unknown, folderId: string): StoredJob | null {
     baseHash,
     nonce,
     token,
+    reasoningEffort: str(value.reasoningEffort) || undefined,
+    contextWindow: num(value.contextWindow) ?? undefined,
     applying: value.applying === true
   }
 }
@@ -483,7 +491,10 @@ async function runJob(job: StoredJob, env: CliEnv, adapter: CliAdapter, bin: str
   try {
     const result = await runOneShot({
       env,
-      args: oneShot(bin, job.model ?? '', { file: TASK_FILE, lead: OPTIMIZE_LEAD }),
+      args: oneShot(bin, job.model ?? '', { file: TASK_FILE, lead: OPTIMIZE_LEAD }, {
+        reasoningEffort: job.reasoningEffort,
+        contextWindow: job.contextWindow
+      }),
       cwd: runDir(job.id),
       timeoutMs: PROMPT_OPTIMIZE_TIMEOUT_MS,
       maxOutputBytes: PROMPT_OPTIMIZE_MAX_OUTPUT_BYTES,
@@ -559,6 +570,8 @@ export async function startPromptOptimize(payload: { name: string; profileId: st
     profileLabel: profileLabel(profile, adapter.label, permissionLabel),
     cli: profile.cli,
     model: profile.model?.trim() || undefined,
+    reasoningEffort: profile.reasoningEffort,
+    contextWindow: profile.contextWindow,
     status: 'running',
     startedAt: Date.now(),
     sizeBefore: 0,

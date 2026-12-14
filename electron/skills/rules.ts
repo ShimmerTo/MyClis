@@ -11,7 +11,7 @@
  * - 卸载时整块摘掉：摘完文件只剩空白就把文件删了，不留一个空壳给 CLI 加载。
  *
  * 注意这份文件对该 CLI 的所有会话生效，不局限于本应用拉起的那些 —— 所以应用退出必须清干净，
- * 别把带着失效端口的协议留在用户机器上的全局规则里。
+ * 别把带着失效端口的协议留在用户机器上的用户级 rules 文件里。
  */
 import { existsSync, mkdirSync, readFileSync, renameSync, rmSync, writeFileSync } from 'fs'
 import { join } from 'path'

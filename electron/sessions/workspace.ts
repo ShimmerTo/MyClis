@@ -15,8 +15,10 @@ export function ensureSessionWorkspace(workDir: string, id: string): string {
 }
 
 /**
- * 为 WSL 等终端写入脚本化启动引导，避开 Shell 单行输入缓冲区截断与巨长命令刷屏。
- * 成功写入后返回简短的 `bash ./.clichilds/<id>/boot.sh`，失败或非 WSL 则原样返回原命令。
+ * 写入脚本化启动引导，避开 Shell 单行输入缓冲区截断与巨长命令刷屏：
+ * WSL 写 boot.sh 返回 `bash ./.clichilds/<id>/boot.sh`（原有方式，保持不动）；
+ * PowerShell 写 boot.ps1 返回读回执行的短命令（见下方注释）。
+ * 成功写入后返回短命令，失败或其它终端则原样返回原命令。
  */
 export function writeBootScript(
   workDir: string,
@@ -25,6 +27,23 @@ export function writeBootScript(
   shell: string,
   suffix = ''
 ): string {
+  if (shell === 'powershell') {
+    try {
+      const rel = workspaceRelativePath(workspaceSessionId)
+      const scriptName = suffix ? `boot-${suffix}.ps1` : 'boot.ps1'
+      const scriptPath = join(workDir, rel, scriptName)
+      mkdirSync(join(workDir, rel), { recursive: true })
+      writeFileSync(scriptPath, command, 'utf-8')
+      const posixPath = `${rel.replace(/\\/g, '/')}/${scriptName}`
+      // PowerShell 默认执行策略会拦下 `& ./boot.ps1`；改成读出脚本文本再执行，不经过「运行脚本文件」。
+      // -Encoding UTF8 保证无 BOM 的中文正文不被当 GBK 读；整行是短命令，避开终端键盘输入缓冲区长度限制；
+      // 内部由 toShellLine 将 .cmd 脚本解包为 Win32 原生 node 进程执行，彻底规避 cmd.exe 8191 字符上限与 ExecutionPolicy。
+      return `Invoke-Expression (Get-Content -Raw -Encoding UTF8 -LiteralPath './${posixPath}')`
+    } catch (err) {
+      console.error('写入 PowerShell 启动引导脚本失败，回退直接命令行', err)
+      return command
+    }
+  }
   if (shell !== 'wsl') return command
   try {
     const rel = workspaceRelativePath(workspaceSessionId)

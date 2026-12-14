@@ -1,17 +1,18 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
-import type { DbBrowseQuery, DbProfile, DbResult, DbTable, DbTableCatalog, DbTableDetail, DbUiRequest } from '@shared/database'
-import { DB_METADATA_TTL, canUseRowKeyType } from '@shared/database'
+import type { DbBrowseFilter, DbBrowseQuery, DbFilterOp, DbProfile, DbResult, DbTable, DbTableCatalog, DbTableDetail, DbUiRequest } from '@shared/database'
+import { canUseRowKeyType } from '@shared/database'
 import { formatLocalDate } from '../components/approval'
 import { ConfirmDialog } from '../components/ConfirmDialog'
 import { SelectCombo } from '../components/SelectCombo'
+import DbKindIcon from './DbKindIcon'
 import { dbError, requestKey, showDatabaseRequest, stateLabels, useDatabase } from './store'
 import { formatRowsInsertSql, formatRowsJson } from './rowClipboard'
 import SqlEditor from './SqlEditor'
 
 const active = (request?: Pick<DbUiRequest, 'state'>) => !!request && ['checking', 'pending_approval', 'executing'].includes(request.state)
-const tableKey = (table: DbTable) => JSON.stringify([table.schema, table.name])
+export const tableKey = (table: DbTable) => JSON.stringify([table.schema, table.name])
 
-function isSystemSchema(kind: DbProfile['kind'], schema: string): boolean {
+export function isSystemSchema(kind: DbProfile['kind'], schema: string): boolean {
   const name = schema.toLowerCase()
   switch (kind) {
     case 'postgres': return name === 'information_schema' || name.startsWith('pg_')
@@ -21,11 +22,76 @@ function isSystemSchema(kind: DbProfile['kind'], schema: string): boolean {
   }
 }
 
-function isSystemTable(kind: DbProfile['kind'], table: DbTable): boolean {
+export function isSystemTable(kind: DbProfile['kind'], table: DbTable): boolean {
   return table.kind.startsWith('SYSTEM ') || (kind === 'sqlite' ? table.name.toLowerCase().startsWith('sqlite_') : isSystemSchema(kind, table.schema))
 }
 
-function usePanelRequest() {
+export interface TableGroup { schema: string; system: boolean; tables: DbTable[] }
+
+/**
+ * 按 schema 分组并过滤：搜索词命中 schema / 表名 / 注释，系统对象按开关隐藏，
+ * 业务 schema 排在系统 schema 之前；分组内部保留元数据原有顺序。
+ */
+export function groupTables(
+  kind: DbProfile['kind'],
+  tables: DbTable[],
+  query: string,
+  showSystemObjects: boolean
+): { groups: TableGroup[]; visibleCount: number; hiddenSystemCount: number } {
+  // schema 和 name 始终使用独立字段，Map 可安全处理 __proto__ 等特殊名称。
+  const bySchema = new Map<string, TableGroup>()
+  let visibleCount = 0, hiddenSystemCount = 0
+  for (const table of tables) {
+    if (!showSystemObjects && isSystemTable(kind, table)) {
+      hiddenSystemCount++
+      continue
+    }
+    if (query && ![table.schema, table.name, table.comment, `${table.schema}.${table.name}`].some(value => value.toLocaleLowerCase().includes(query))) continue
+    let group = bySchema.get(table.schema)
+    if (!group) {
+      group = { schema: table.schema, system: isSystemSchema(kind, table.schema), tables: [] }
+      bySchema.set(table.schema, group)
+    }
+    group.tables.push(table)
+    visibleCount++
+  }
+  const groups = [...bySchema.values()].sort((left, right) => Number(left.system) - Number(right.system))
+  return { groups, visibleCount, hiddenSystemCount }
+}
+
+/** 表目录：一个连接一份，缓存在内存里，应用退出才消失；force 用于「刷新」按钮。 */
+export function useTableCatalog(profile: DbProfile | undefined) {
+  const connectionId = profile?.id
+  const [catalog, setCatalog] = useState<DbTableCatalog>()
+  const [error, setError] = useState(''), [loading, setLoading] = useState(false)
+  const alive = useRef(false), inflight = useRef<string>(), seq = useRef(0)
+  const load = useCallback(async (force = false) => {
+    if (!connectionId || inflight.current === connectionId) return
+    inflight.current = connectionId
+    // ticket 让「切连接后旧库的结果」直接作废，不会把 A 的表贴到 B 上
+    const ticket = ++seq.current
+    setLoading(true); setError('')
+    try {
+      const value = await window.clichilds.database.listTables({ connectionId, force })
+      if (alive.current && ticket === seq.current) setCatalog(value)
+    } catch (cause) {
+      if (alive.current && ticket === seq.current) setError(dbError(cause))
+    } finally {
+      if (inflight.current === connectionId) inflight.current = undefined
+      if (alive.current && ticket === seq.current) setLoading(false)
+    }
+  }, [connectionId])
+  useEffect(() => {
+    alive.current = true
+    // 换连接时先清掉上一个库的表，避免短暂显示别的库的对象
+    setCatalog(undefined); setError('')
+    void load()
+    return () => { alive.current = false }
+  }, [load])
+  return { catalog, error, loading, load }
+}
+
+export function usePanelRequest() {
   const { snapshot } = useDatabase()
   const [request, setRequest] = useState<DbUiRequest>()
   const [error, setError] = useState(''), [submitting, setSubmitting] = useState(false)
@@ -72,7 +138,7 @@ function usePanelRequest() {
 
 type PanelRequest = ReturnType<typeof usePanelRequest>
 
-function RequestStatus({ execution }: { execution: PanelRequest }): JSX.Element {
+export function RequestStatus({ execution }: { execution: PanelRequest }): JSX.Element {
   const { current, error, submitting, cancel } = execution
   return <>
     {error && <p className="error" role="alert">{error}</p>}
@@ -95,7 +161,7 @@ interface GridSelection {
   onToggleAll: (checked: boolean) => void
 }
 
-function DataGrid({ result, sort, onSort, disabled = false, selection }: {
+export function DataGrid({ result, sort, onSort, disabled = false, selection }: {
   result: DbResult
   sort?: DbBrowseQuery['sort']
   onSort?: (column: string) => void
@@ -143,10 +209,35 @@ function rowDeleteReason(kind: DbProfile['kind'], table: DbTable, detail: DbTabl
 // 加载中的原因只放按钮 title，不再占一行说明文案；未选中行由按钮禁用表达。
 const transientDeleteReasons = new Set(['请等待表数据加载完成。'])
 
-function TableData({ profile, table, detail, detailError }: { profile: DbProfile; table: DbTable; detail?: DbTableDetail; detailError?: string }): JSX.Element {  // 写请求独立于浏览请求，审批和执行期间不覆盖已展示的结果。
+/** 表数据筛选的一行编辑态；enabled 为 false 或值不完整的行不参与查询 */
+interface FilterRow { id: string; enabled: boolean; column: string; op: DbFilterOp; value: string; join: 'and' | 'or' }
+
+const FILTER_OPS: { value: DbFilterOp; label: string }[] = [
+  { value: '=', label: '等于' },
+  { value: '!=', label: '不等于' },
+  { value: '>', label: '大于' },
+  { value: '>=', label: '大于等于' },
+  { value: '<', label: '小于' },
+  { value: '<=', label: '小于等于' },
+  { value: 'like', label: '包含' },
+  { value: 'notlike', label: '不包含' },
+  { value: 'begins', label: '开头是' },
+  { value: 'ends', label: '结尾是' },
+  { value: 'isnull', label: '为空' },
+  { value: 'notnull', label: '不为空' }
+]
+
+/** isnull / notnull 不需要用户填值 */
+const filterNeedsValue = (op: DbFilterOp): boolean => op !== 'isnull' && op !== 'notnull'
+
+export function TableData({ profile, table, detail, detailError }: { profile: DbProfile; table: DbTable; detail?: DbTableDetail; detailError?: string }): JSX.Element {  // 写请求独立于浏览请求，审批和执行期间不覆盖已展示的结果。
   const execution = usePanelRequest(), deletion = usePanelRequest()
   const [offsets, setOffsets] = useState([0]), [limit, setLimit] = useState(100)
   const [sort, setSort] = useState<DbBrowseQuery['sort']>(), [refresh, setRefresh] = useState(0)
+  // 筛选条件分「编辑中」和「已应用」两份：点应用才真正重查，切换页面时随组件常驻保留
+  const [filterOpen, setFilterOpen] = useState(false)
+  const [draftFilters, setDraftFilters] = useState<FilterRow[]>([])
+  const [appliedFilters, setAppliedFilters] = useState<DbBrowseFilter[]>([])
   const [selection, setSelection] = useState<{ source: string; indexes: Set<number> }>()
   const [copying, setCopying] = useState(false), [copyFeedback, setCopyFeedback] = useState<{ error: boolean; text: string }>()
   /** 删除选中行前的二次确认：库里真删数据，点错就找不回来 */
@@ -156,7 +247,7 @@ function TableData({ profile, table, detail, detailError }: { profile: DbProfile
   const handledDelete = useRef<string>(), deletionSource = useRef<string>()
   const postDeleteRefresh = useRef<{ requestId?: string }>()
   const offset = offsets[offsets.length - 1]
-  const browseKey = JSON.stringify([profile.id, table.schema, table.name, offset, limit, sort, refresh])
+  const browseKey = JSON.stringify([profile.id, table.schema, table.name, offset, limit, sort, refresh, appliedFilters])
   const { run } = execution
   const clearSelection = useCallback(() => {
     setSelection(undefined); setCopyFeedback(undefined); copyEpoch.current++
@@ -167,7 +258,7 @@ function TableData({ profile, table, detail, detailError }: { profile: DbProfile
       const requestId = crypto.randomUUID()
       browseRequest.current = { key: browseKey, requestId }
       if (postDeleteRefresh.current && !postDeleteRefresh.current.requestId) postDeleteRefresh.current.requestId = requestId
-      return window.clichilds.database.browseTable({ requestId, connectionId: profile.id, schema: table.schema, name: table.name, offset, limit, sort })
+      return window.clichilds.database.browseTable({ requestId, connectionId: profile.id, schema: table.schema, name: table.name, offset, limit, sort, filters: appliedFilters.length ? appliedFilters : undefined })
     })
   }, [profile.id, table.schema, table.name, offset, limit, sort, browseKey, run])
   const current = execution.current
@@ -206,6 +297,35 @@ function TableData({ profile, table, detail, detailError }: { profile: DbProfile
     if (busy) return
     clearSelection(); change()
   }
+  const filterColumns = useMemo(
+    () => (metadata?.columns ?? []).map(column => ({ value: column.name, label: column.name })),
+    [metadata]
+  )
+  const toggleFilterPanel = () => {
+    // 首次展开时用已应用条件回填编辑区；改完点「应用筛选」才真正重查
+    if (!filterOpen && !draftFilters.length && appliedFilters.length) {
+      setDraftFilters(appliedFilters.map(item => ({ id: crypto.randomUUID(), enabled: true, ...item })))
+    }
+    setFilterOpen(value => !value)
+  }
+  const updateFilter = (id: string, patch: Partial<FilterRow>) =>
+    setDraftFilters(rows => rows.map(row => (row.id === id ? { ...row, ...patch } : row)))
+  const addFilter = () => {
+    const column = metadata?.columns[0]?.name
+    if (!column) return
+    setDraftFilters(rows => [...rows, { id: crypto.randomUUID(), enabled: true, column, op: '=', value: '', join: 'and' }])
+  }
+  const removeFilter = (id: string) => setDraftFilters(rows => rows.filter(row => row.id !== id))
+  const applyFilters = () => {
+    const next: DbBrowseFilter[] = draftFilters
+      .filter(row => row.enabled && row.column && (!filterNeedsValue(row.op) || row.value !== ''))
+      .map(row => ({ column: row.column, op: row.op, value: filterNeedsValue(row.op) ? row.value : '', join: row.join }))
+    changeBrowse(() => { setAppliedFilters(next); setOffsets([0]) })
+  }
+  const resetFilters = () => {
+    setDraftFilters([])
+    changeBrowse(() => { setAppliedFilters([]); setOffsets([0]) })
+  }
   const updateSelection = (indexes: Set<number>) => {
     if (busy || !sourceKey || !result) return
     setCopyFeedback(undefined); copyEpoch.current++
@@ -239,10 +359,32 @@ function TableData({ profile, table, detail, detailError }: { profile: DbProfile
   return <div className="db-data-pane">
     <div className="db-manager-toolbar">
       {busy && <span className="db-spinner" role="status" aria-label="正在查询" />}
+      <button type="button" disabled={!metadata} aria-expanded={filterOpen} title={!metadata ? '等待表结构加载后才能按字段筛选' : undefined} onClick={toggleFilterPanel}>筛选{appliedFilters.length > 0 ? ` · ${appliedFilters.length}` : ''}</button>
       <span className="spacer" />
       <button disabled={busy} onClick={() => changeBrowse(() => setRefresh(value => value + 1))}>刷新数据</button>
       <label style={{ display: 'inline-flex', alignItems: 'center', gap: 4 }}>每页 <SelectCombo ariaLabel="每页行数" variant="compact" style={{ width: 80 }} value={String(limit)} disabled={busy} onChange={val => changeBrowse(() => { setLimit(Number(val)); setOffsets([0]) })} options={[{ value: '50', label: '50' }, { value: '100', label: '100' }, { value: '200', label: '200' }, { value: '500', label: '500' }]} /> 行</label>
     </div>
+    {filterOpen && <div className="db-filter-panel" role="group" aria-label="字段筛选条件">
+      {!draftFilters.length && <p className="hint">还没有筛选条件，点「添加条件」按字段筛选表数据。</p>}
+      {draftFilters.map((row, index) => <div className="db-filter-row" key={row.id}>
+        <label className="db-check" title="勾选后这条条件才参与查询"><input type="checkbox" checked={row.enabled} onChange={event => updateFilter(row.id, { enabled: event.target.checked })} /></label>
+        <span className="db-filter-join">
+          {index === 0 ? '其中' : <SelectCombo ariaLabel="与上一行的连接方式" variant="compact" style={{ width: 76 }} value={row.join} options={[{ value: 'and', label: '并且' }, { value: 'or', label: '或者' }]} onChange={value => updateFilter(row.id, { join: value as FilterRow['join'] })} />}
+        </span>
+        <SelectCombo ariaLabel="筛选字段" variant="compact" style={{ width: 160 }} value={row.column} options={filterColumns} disabled={!filterColumns.length} onChange={value => updateFilter(row.id, { column: value })} />
+        <SelectCombo ariaLabel="运算符" variant="compact" style={{ width: 104 }} value={row.op} options={FILTER_OPS} onChange={value => updateFilter(row.id, { op: value as DbFilterOp })} />
+        {filterNeedsValue(row.op)
+          ? <input type="text" className="db-filter-value" aria-label="筛选值" placeholder="值" value={row.value} onChange={event => updateFilter(row.id, { value: event.target.value })} onKeyDown={event => { if (event.key === 'Enter' && !event.nativeEvent.isComposing) applyFilters() }} />
+          : <span className="db-filter-empty hint">无需填写值</span>}
+        <button type="button" className="db-ws-icon-btn" aria-label="移除这条条件" title="移除这条条件" onClick={() => removeFilter(row.id)}>✕</button>
+      </div>)}
+      <div className="db-filter-actions">
+        <button type="button" disabled={!filterColumns.length} onClick={addFilter}>添加条件</button>
+        <span className="spacer" />
+        <button type="button" disabled={busy} onClick={resetFilters}>清除</button>
+        <button type="button" className="primary" disabled={busy} onClick={applyFilters}>应用筛选</button>
+      </div>
+    </div>}
     <div className="db-manager-toolbar db-row-actions" aria-label="选中行操作">
       <span className="hint" role="status">选中 {selectedIndexes.length} 行</span><span className="spacer" />
       <button disabled={busy || copying || !selectedIndexes.length} onClick={() => { void copyRows('json') }}>复制 JSON</button>
@@ -290,7 +432,7 @@ function SqlConsole({ profile, catalog, currentTable, sql, onSqlChange }: {
   </div>
 }
 
-function TableDefinition({ detail, tab }: { detail: DbTableDetail; tab: 'structure' | 'ddl' }): JSX.Element {
+export function TableDefinition({ detail, tab }: { detail: DbTableDetail; tab: 'structure' | 'ddl' }): JSX.Element {
   const [copied, setCopied] = useState(false), [copyError, setCopyError] = useState('')
   if (tab === 'ddl') return <div className="db-definition">
     <div className="db-manager-toolbar"><span className="hint">建表 / 对象定义</span><span className="spacer" /><button disabled={!detail.ddl} onClick={() => { void navigator.clipboard.writeText(detail.ddl).then(() => { setCopied(true); setCopyError('') }).catch(() => setCopyError('复制失败，请手动选择并复制。')) }}>{copied ? '已复制' : '复制 SQL'}</button></div>
@@ -304,9 +446,9 @@ function TableDefinition({ detail, tab }: { detail: DbTableDetail; tab: 'structu
 }
 
 export default function DatabaseManager({ profile, onBack }: { profile: DbProfile; onBack: () => void }): JSX.Element {
-  const [catalog, setCatalog] = useState<DbTableCatalog>(), [detail, setDetail] = useState<DbTableDetail>()
-  const [error, setError] = useState(''), [detailError, setDetailError] = useState('')
-  const [loading, setLoading] = useState(false), [detailLoading, setDetailLoading] = useState(false)
+  const [detail, setDetail] = useState<DbTableDetail>()
+  const [detailError, setDetailError] = useState('')
+  const [detailLoading, setDetailLoading] = useState(false)
   const [search, setSearch] = useState(''), [selected, setSelected] = useState<string>()
   const [showSystemObjects, setShowSystemObjects] = useState(false)
   const [expandedSchemas, setExpandedSchemas] = useState(() => new Map<string, boolean>())
@@ -314,29 +456,11 @@ export default function DatabaseManager({ profile, onBack }: { profile: DbProfil
   const [searchExpandedSchemas, setSearchExpandedSchemas] = useState(() => new Map<string, boolean>())
   const [sql, setSql] = useState('')
   const [tab, setTab] = useState<'data' | 'structure' | 'ddl' | 'sql'>('data')
-  const alive = useRef(false), refreshLock = useRef(false)
-  const load = useCallback(async (force = false) => {
-    if (refreshLock.current) return
-    refreshLock.current = true; setLoading(true); setError('')
-    try {
-      const value = await window.clichilds.database.listTables({ connectionId: profile.id, force })
-      if (alive.current) {
-        setCatalog(value)
-        setSelected(old => value.tables.some(table => tableKey(table) === old) ? old : undefined)
-      }
-    } catch (cause) { if (alive.current) setError(dbError(cause)) }
-    finally { refreshLock.current = false; if (alive.current) setLoading(false) }
-  }, [profile.id])
+  const { catalog, error, loading, load } = useTableCatalog(profile)
+  // 强制刷新后表可能已经不存在，选中项跟着目录走，避免继续展示已删对象
   useEffect(() => {
-    alive.current = true
-    void load()
-    return () => { alive.current = false }
-  }, [load])
-  useEffect(() => {
-    const delay = catalog ? Math.max(1000, catalog.fetchedAt + DB_METADATA_TTL - Date.now()) : DB_METADATA_TTL
-    const timer = window.setTimeout(() => { void load() }, error ? DB_METADATA_TTL : delay)
-    return () => window.clearTimeout(timer)
-  }, [catalog, error, load, loading])
+    if (catalog && selected && !catalog.tables.some(table => tableKey(table) === selected)) setSelected(undefined)
+  }, [catalog, selected])
   const selectedTable = catalog?.tables.find(table => tableKey(table) === selected)
   const includeDdl = tab === 'ddl'
   useEffect(() => {
@@ -348,36 +472,18 @@ export default function DatabaseManager({ profile, onBack }: { profile: DbProfil
     return () => { current = false }
   }, [profile.id, selectedTable, catalog?.fetchedAt, includeDdl])
   const query = search.trim().toLocaleLowerCase()
-  const { groups, visibleCount, hiddenSystemCount } = useMemo(() => {
-    // schema 和 name 始终使用独立字段，Map 可安全处理 __proto__ 等特殊名称。
-    const bySchema = new Map<string, { schema: string; system: boolean; tables: DbTable[] }>()
-    let visibleCount = 0, hiddenSystemCount = 0
-    for (const table of catalog?.tables ?? []) {
-      if (!showSystemObjects && isSystemTable(profile.kind, table)) {
-        hiddenSystemCount++
-        continue
-      }
-      if (query && ![table.schema, table.name, table.comment, `${table.schema}.${table.name}`].some(value => value.toLocaleLowerCase().includes(query))) continue
-      let group = bySchema.get(table.schema)
-      if (!group) {
-        group = { schema: table.schema, system: isSystemSchema(profile.kind, table.schema), tables: [] }
-        bySchema.set(table.schema, group)
-      }
-      group.tables.push(table)
-      visibleCount++
-    }
-    // 业务 schema 放在系统 schema 之前，各组内部保留元数据原有顺序。
-    const groups = [...bySchema.values()].sort((left, right) => Number(left.system) - Number(right.system))
-    return { groups, visibleCount, hiddenSystemCount }
-  }, [catalog, profile.kind, query, showSystemObjects])
+  const { groups, visibleCount, hiddenSystemCount } = useMemo(
+    () => groupTables(profile.kind, catalog?.tables ?? [], query, showSystemObjects),
+    [catalog, profile.kind, query, showSystemObjects]
+  )
   const toggleSchema = (schema: string, expanded: boolean) => {
     const update = query ? setSearchExpandedSchemas : setExpandedSchemas
     update(previous => new Map(previous).set(schema, !expanded))
   }
   return <section className="db-manager" aria-label={`${profile.name} 管理面板`}>
     <header className="db-manager-header">
-      <button onClick={onBack}>返回连接</button><div><h2>{profile.name}</h2><p className="hint">{profile.kind} · {profile.kind === 'sqlite' ? profile.filename : `${profile.host}:${profile.port} / ${profile.database}`}</p></div><span className="spacer" />
-      <div className="db-cache-status"><span className="hint">表信息每 5 分钟刷新{catalog ? ` · ${formatLocalDate(catalog.fetchedAt)}` : ''}</span><button disabled={loading} onClick={() => { void load(true) }}>{loading && <span className="db-spinner" />}{loading ? '刷新中…' : '强制刷新'}</button></div>
+      <button onClick={onBack}>返回连接</button><div><h2 className="db-manager-name"><DbKindIcon kind={profile.kind} size={18} />{profile.name}</h2><p className="hint">{profile.kind} · {profile.kind === 'sqlite' ? profile.filename : `${profile.host}:${profile.port} / ${profile.database}`}</p></div><span className="spacer" />
+      <div className="db-cache-status"><span className="hint">表信息在内存缓存，点刷新更新{catalog ? ` · ${formatLocalDate(catalog.fetchedAt)}` : ''}</span><button disabled={loading} onClick={() => { void load(true) }}>{loading && <span className="db-spinner" />}{loading ? '刷新中…' : '刷新表信息'}</button></div>
     </header>
     {error && <p className="error" role="alert">{error}{catalog && '；当前仍显示上次缓存的信息。'}</p>}
     <div className="db-manager-layout">

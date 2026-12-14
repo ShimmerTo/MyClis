@@ -17,16 +17,41 @@ import type {
   FlowControlAction,
   FlowRunState,
   GitActResult,
+  GitBranches,
+  GitBranchOpResult,
+  GitBranchSwitchResult,
   GitChangeAction,
+  GitCompareFileContent,
+  GitCompareList,
+  GitCommitDetail,
+  GitCommitResult,
+  GitConflictContent,
+  GitConflictFile,
   GitDiffResult,
+  GitLogPage,
+  GitLogQuery,
+  GitMergeState,
+  GitPatchContent,
+  GitPatchFile,
+  GitPatchResult,
+  GitPendingPush,
+  GitPushResult,
+  GitResetMode,
+  GitResetResult,
+  GitResolveResult,
+  GitResolveSide,
   HistoryRecord,
+  MobileStatus,
+  MobileTunnelState,
   Note,
-  NoteAssetResult,
   NoteInlineImageResult,
   NoteKind,
   NoteRemarkLink,
   NoteStatus,
   NoteWindowDraftPayload,
+  NotifyRobotKind,
+  NotifySendResult,
+  NotifyStatus,
   OutputBundle,
   PromptContent,
   PromptHistoryContent,
@@ -101,7 +126,8 @@ const api: ClichildsApi = {
   cliNodeInstall: (req) => ipcRenderer.invoke(CH.cliNodeInstall, req),
   notesReorder: (req) => ipcRenderer.invoke(CH.notesReorder, req),
   notesMove: (req: { id: string; workDir: string; beforeId?: string }) => ipcRenderer.invoke(CH.notesMove, req),
-  cliModelTest: (req: { cli: CliId; model: string }) => ipcRenderer.invoke(CH.cliModelTest, req),
+  cliModelTest: (req: { cli: CliId; model: string; reasoningEffort?: string; contextWindow?: number }) =>
+    ipcRenderer.invoke(CH.cliModelTest, req),
   cliDetectModels: (cli: CliId) => ipcRenderer.invoke(CH.cliDetectModels, cli),
   dirPick: (opts?: { create?: boolean }) => ipcRenderer.invoke(CH.dirPick, opts),
   dirOpen: (dir: string) => ipcRenderer.invoke(CH.dirOpen, dir),
@@ -111,6 +137,14 @@ const api: ClichildsApi = {
   dirTimes: (dirs: string[]) => ipcRenderer.invoke(CH.dirTimes, { dirs }),
   pasteFiles: (): Promise<string[]> => ipcRenderer.invoke(CH.pasteFiles),
   bridgeInfo: () => ipcRenderer.invoke(CH.bridgeInfo),
+  mobileInfo: () => ipcRenderer.invoke(CH.mobileInfo),
+  mobileResetToken: () => ipcRenderer.invoke(CH.mobileResetToken),
+  mobileTunnelInfo: () => ipcRenderer.invoke(CH.mobileTunnelInfo),
+  mobileTunnelInstall: () => ipcRenderer.invoke(CH.mobileTunnelInstall),
+  mobileTunnelStart: () => ipcRenderer.invoke(CH.mobileTunnelStart),
+  mobileTunnelStop: () => ipcRenderer.invoke(CH.mobileTunnelStop),
+  notifyStatus: (): Promise<NotifyStatus> => ipcRenderer.invoke(CH.notifyStatus),
+  notifyTest: (kind: NotifyRobotKind): Promise<NotifySendResult> => ipcRenderer.invoke(CH.notifyTest, kind),
   skillsSync: () => ipcRenderer.invoke(CH.skillsSync),
   sessionStart: (payload: {
     workDir: string
@@ -140,6 +174,13 @@ const api: ClichildsApi = {
   promptRename: (payload: { from: string; to: string }): Promise<PromptContent> =>
     ipcRenderer.invoke(CH.promptRename, payload),
   promptDelete: (name: string): Promise<PromptOpResult> => ipcRenderer.invoke(CH.promptDelete, name),
+  openPromptWindow: (name: string): Promise<void> => ipcRenderer.invoke(CH.promptWindowOpen, name),
+  takePromptWindowTarget: (): Promise<string | null> => ipcRenderer.invoke(CH.promptWindowTake),
+  onPromptWindowTarget: (cb) => subscribe<string>(CH.promptWindowTarget, cb),
+  onPromptWindowFlush: (cb) => subscribe(CH.promptWindowFlush, cb),
+  notifyPromptWindowFlushed: (): void => {
+    ipcRenderer.send(CH.promptWindowFlushed)
+  },
   promptTagList: (): Promise<PromptTag[]> => ipcRenderer.invoke(CH.promptTagList),
   promptTagCreate: (name: string): Promise<PromptTag> => ipcRenderer.invoke(CH.promptTagCreate, name),
   promptTagRename: (payload: { id: string; name: string }): Promise<PromptTag> =>
@@ -214,8 +255,6 @@ const api: ClichildsApi = {
   openNoteWindow: (payload) => ipcRenderer.invoke(CH.noteWindowOpen, payload),
   takeNoteDraft: (): Promise<NoteWindowDraftPayload> => ipcRenderer.invoke(CH.noteDraftTake),
   noteWindowPin: (payload: { pinned: boolean }): Promise<boolean> => ipcRenderer.invoke(CH.noteWindowPin, payload),
-  notesAsset: (payload: { noteId: string }): Promise<NoteAssetResult> =>
-    ipcRenderer.invoke(CH.notesAsset, payload),
   notesInlineImage: (payload: { src: string; workDir?: string }): Promise<NoteInlineImageResult> =>
     ipcRenderer.invoke(CH.notesInlineImage, payload),
   notesSaveImage: (): Promise<string | null> => ipcRenderer.invoke(CH.notesSaveImage),
@@ -258,18 +297,112 @@ const api: ClichildsApi = {
   updateInstall: (): Promise<void> => ipcRenderer.invoke(CH.updateInstall),
   updateDismiss: (version: string): Promise<void> => ipcRenderer.invoke(CH.updateDismiss, version),
   onUpdateChanged: (cb) => subscribe<UpdateState>(CH.updateChanged, cb),
+  onMobileStatusChanged: (cb) => subscribe<MobileStatus>(CH.mobileStatusChanged, cb),
+  onMobileTunnelChanged: (cb) => subscribe<MobileTunnelState>(CH.mobileTunnelChanged, cb),
+  onNotifyStatusChanged: (cb) => subscribe<NotifyStatus>(CH.notifyStatusChanged, cb),
   gitBranch: (workDir: string) => ipcRenderer.invoke(CH.gitBranch, workDir),
   workDirInitGet: (): Promise<WorkDirInitSnapshot> => ipcRenderer.invoke(CH.workDirInitGet),
   workDirInitRefresh: (dirs: string[]): Promise<WorkDirInitSnapshot> =>
     ipcRenderer.invoke(CH.workDirInitRefresh, dirs),
   onWorkDirInitChanged: (cb) => subscribe<WorkDirInitSnapshot>(CH.workDirInitChanged, cb),
   gitChangesList: (workDir: string): Promise<ChangeFile[]> => ipcRenderer.invoke(CH.gitChangesList, workDir),
+  gitChangesWatch: (workDir: string): Promise<void> => ipcRenderer.invoke(CH.gitChangesWatch, workDir),
+  gitChangesUnwatch: (workDir: string): Promise<void> => ipcRenderer.invoke(CH.gitChangesUnwatch, workDir),
+  gitChangesRefresh: (workDir: string): Promise<void> => ipcRenderer.invoke(CH.gitChangesRefresh, workDir),
   gitDiff: (req: { workDir: string; path: string; origPath?: string }): Promise<GitDiffResult> =>
     ipcRenderer.invoke(CH.gitDiff, req),
   gitReveal: (req: { workDir: string; path: string }): Promise<void> =>
     ipcRenderer.invoke(CH.gitReveal, req),
   gitAct: (req: { workDir: string; action: GitChangeAction; paths: string[] }): Promise<GitActResult> =>
     ipcRenderer.invoke(CH.gitChangeAct, req),
+  gitCommit: (req: { workDir: string; message: string }): Promise<GitCommitResult> =>
+    ipcRenderer.invoke(CH.gitCommit, req),
+  gitPush: (workDir: string): Promise<GitPushResult> => ipcRenderer.invoke(CH.gitPush, workDir),
+  gitPendingPush: (workDir: string): Promise<GitPendingPush> =>
+    ipcRenderer.invoke(CH.gitPendingPush, workDir),
+  gitResetCommits: (req: {
+    workDir: string
+    hashes: string[]
+    mode: GitResetMode
+  }): Promise<GitResetResult> => ipcRenderer.invoke(CH.gitResetCommits, req),
+  gitPatchList: (workDir: string): Promise<GitPatchFile[]> =>
+    ipcRenderer.invoke(CH.gitPatchList, workDir),
+  gitPatchCreate: (req: { workDir: string; hashes: string[] }): Promise<GitPatchResult> =>
+    ipcRenderer.invoke(CH.gitPatchCreate, req),
+  gitPatchApply: (req: { workDir: string; name: string }): Promise<GitPatchResult> =>
+    ipcRenderer.invoke(CH.gitPatchApply, req),
+  gitPatchDelete: (req: { workDir: string; names: string[] }): Promise<GitPatchResult> =>
+    ipcRenderer.invoke(CH.gitPatchDelete, req),
+  gitPatchRead: (req: { workDir: string; name: string }): Promise<GitPatchContent> =>
+    ipcRenderer.invoke(CH.gitPatchRead, req),
+  gitLog: (query: GitLogQuery): Promise<GitLogPage> => ipcRenderer.invoke(CH.gitLog, query),
+  gitBranchList: (workDir: string): Promise<GitBranches> =>
+    ipcRenderer.invoke(CH.gitBranchList, workDir),
+  gitBranchCreate: (req: { workDir: string; name: string; base: string }): Promise<GitBranchOpResult> =>
+    ipcRenderer.invoke(CH.gitBranchCreate, req),
+  gitBranchCreateSwitch: (req: {
+    workDir: string
+    name: string
+    base: string
+  }): Promise<GitBranchOpResult> => ipcRenderer.invoke(CH.gitBranchCreateSwitch, req),
+  gitBranchRename: (req: { workDir: string; from: string; to: string }): Promise<GitBranchOpResult> =>
+    ipcRenderer.invoke(CH.gitBranchRename, req),
+  gitFetch: (workDir: string): Promise<GitActResult> => ipcRenderer.invoke(CH.gitFetch, workDir),
+  gitBranchSwitch: (req: {
+    workDir: string
+    name: string
+    remote: boolean
+    stashFirst?: boolean
+  }): Promise<GitBranchSwitchResult> => ipcRenderer.invoke(CH.gitBranchSwitch, req),
+  gitBranchDelete: (req: { workDir: string; name: string }): Promise<GitBranchOpResult> =>
+    ipcRenderer.invoke(CH.gitBranchDelete, req),
+  gitBranchMerge: (req: { workDir: string; name: string }): Promise<GitActResult> =>
+    ipcRenderer.invoke(CH.gitBranchMerge, req),
+  gitBranchPush: (req: { workDir: string; name: string }): Promise<GitPushResult> =>
+    ipcRenderer.invoke(CH.gitBranchPush, req),
+  gitBranchPull: (workDir: string): Promise<GitActResult> =>
+    ipcRenderer.invoke(CH.gitBranchPull, workDir),
+  gitCompareBranchList: (req: { workDir: string; right: string }): Promise<GitCompareList> =>
+    ipcRenderer.invoke(CH.gitCompareBranchList, req),
+  gitCompareBranchFile: (req: {
+    workDir: string
+    right: string
+    path: string
+  }): Promise<GitCompareFileContent> => ipcRenderer.invoke(CH.gitCompareBranchFile, req),
+  gitCompareApply: (req: {
+    workDir: string
+    right: string
+    path: string
+    content: string
+    delete?: boolean
+  }): Promise<GitActResult> => ipcRenderer.invoke(CH.gitCompareApply, req),
+  gitCommitDetail: (req: { workDir: string; hash: string }): Promise<GitCommitDetail> =>
+    ipcRenderer.invoke(CH.gitCommitDetail, req),
+  gitCommitFileDiff: (req: {
+    workDir: string
+    hash: string
+    path: string
+    origPath?: string
+  }): Promise<GitDiffResult> => ipcRenderer.invoke(CH.gitCommitFileDiff, req),
+  gitConflictList: (workDir: string): Promise<GitConflictFile[]> =>
+    ipcRenderer.invoke(CH.gitConflictList, workDir),
+  gitConflictContent: (req: { workDir: string; path: string }): Promise<GitConflictContent> =>
+    ipcRenderer.invoke(CH.gitConflictContent, req),
+  gitConflictStatus: (workDir: string): Promise<GitMergeState> =>
+    ipcRenderer.invoke(CH.gitConflictStatus, workDir),
+  gitConflictResolve: (req: {
+    workDir: string
+    paths: string[]
+    side: GitResolveSide
+  }): Promise<GitResolveResult> => ipcRenderer.invoke(CH.gitConflictResolve, req),
+  gitConflictSave: (req: {
+    workDir: string
+    path: string
+    content: string
+    markResolved: boolean
+  }): Promise<GitResolveResult> => ipcRenderer.invoke(CH.gitConflictSave, req),
+  gitMergeAbort: (workDir: string): Promise<GitActResult> =>
+    ipcRenderer.invoke(CH.gitMergeAbort, workDir),
   onGitChanges: (cb) => subscribe<{ workDir: string; files: ChangeFile[] }>(CH.gitChanges, cb),
   termOpenShell: (workDir: string, kind?: TerminalKind) =>
     ipcRenderer.invoke(CH.termOpenShell, { workDir, kind }),
@@ -297,6 +430,15 @@ const api: ClichildsApi = {
   memoryEntryUpsert: (req) => ipcRenderer.invoke(CH.memoryEntryUpsert, req),
   memoryEntryDelete: (req) => ipcRenderer.invoke(CH.memoryEntryDelete, req),
   memoryEntryReplace: (req) => ipcRenderer.invoke(CH.memoryEntryReplace, req),
+  memoryOptimizeProposals: (workDir: string) => ipcRenderer.invoke(CH.memoryOptimizeProposals, { workDir }),
+  memoryOptimizeProposalView: (req: { workDir: string; id: string }) =>
+    ipcRenderer.invoke(CH.memoryOptimizeProposalView, req),
+  memoryOptimizeApply: (req: { workDir: string; id: string; updatedAt?: number }) =>
+    ipcRenderer.invoke(CH.memoryOptimizeApply, req),
+  memoryOptimizeDiscard: (req: { workDir: string; id: string }) =>
+    ipcRenderer.invoke(CH.memoryOptimizeDiscard, req),
+  onMemoryOptimizeProposalStaged: (cb) =>
+    subscribe<{ workDir: string; proposalId: string }>(CH.memoryOptimizeProposalStaged, cb),
   memoryResolveCandidate: (req) => ipcRenderer.invoke(CH.memoryResolveCandidate, req),
   memoryIndexStatus: (workDir) => ipcRenderer.invoke(CH.memoryIndexStatus, workDir),
   memoryRebuildIndex: (workDir) => ipcRenderer.invoke(CH.memoryRebuildIndex, workDir),

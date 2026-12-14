@@ -62,10 +62,11 @@ function installSpec(cli: CliId, target: string): string {
 }
 
 /**
- * 这个 CLI 应用管不管得了：npm 上有包的，或有官方安装脚本的。
+ * 这个 CLI 应用管不管得了安装/升级：npm 上有包的，或有官方安装脚本的。
  * 两条路都没有的就别在这张白名单里挂名 —— 点了按钮才报错，远不如一开始就不给按钮。
+ * 渲染层也靠它决定是否显示安装/升级入口（如 Qoder CLI CN 只提供官方安装器，没有 npm 包）。
  */
-function supportedCli(cli: CliId): boolean {
+export function canManageCli(cli: CliId): boolean {
   // 必须查自有属性：'__proto__' / 'constructor' 这类原型链键在普通对象上取得到值，
   // 不拦住的话会被当成合法 CLI 送进后续检测与安装流程
   return Object.hasOwn(packages, cli) || Object.hasOwn(installers, cli)
@@ -276,7 +277,7 @@ export async function manageCli(
   detect: () => Promise<CliStatus[]>,
   env: CliEnv
 ): Promise<CliStatus> {
-  if (!request || !supportedCli(request.cli) || !['install', 'upgrade'].includes(request.action)) throw new Error('不支持的 CLI 安装操作')
+  if (!request || !canManageCli(request.cli) || !['install', 'upgrade'].includes(request.action)) throw new Error('不支持的 CLI 安装操作')
   const { cli, action } = request
   if (env.runtime === 'wsl' && !env.home) {
     throw new Error(`无法进入 ${envLabelOf(env)}：${env.resolveError ?? '家目录未解析'}，未执行安装或升级`)
@@ -345,7 +346,7 @@ export async function installWslNode(
   detect: () => Promise<CliStatus[]>
 ): Promise<WslNodeInstallResult> {
   if (env.runtime !== 'wsl') throw new Error(`${envLabelOf(env)} 不需要在发行版内安装 Node.js`)
-  if (cli && !supportedCli(cli)) throw new Error('不支持的 CLI 安装操作')
+  if (cli && !canManageCli(cli)) throw new Error('不支持的 CLI 安装操作')
   const node = await installNodeInWsl(env)
   if (!cli) return node
   const status = await manageCli({ cli, action: 'install' }, detect, env)

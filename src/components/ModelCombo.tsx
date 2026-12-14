@@ -62,6 +62,20 @@ export interface ModelComboProps {
   disabled?: boolean
   /** 值改变回调 */
   onChange: (value: string) => void
+  /** 候选值到展示名的映射；不传则直接展示候选值本身 */
+  optionLabels?: Record<string, string>
+  /** 候选面板底部提示文案（默认「留空 = CLI 默认模型」） */
+  footerHint?: string
+  /** 候选面板无障碍名称（默认「模型候选列表」） */
+  listLabel?: string
+  /** 无候选或过滤无匹配时的空态文案（默认模型场景文案） */
+  emptyHint?: string
+  /** 输入框失焦回调；点候选面板与箭头按钮造成的失焦不会触发（那属于「点自己人」） */
+  onBlur?: () => void
+  /** 回车回调：无论候选面板是否展开都会触发；回车采纳高亮候选时改走 onSelect */
+  onEnter?: () => void
+  /** 从候选面板选中某项（含回车采纳高亮项）时触发，用于「选中即落盘」的场景 */
+  onSelect?: (value: string) => void
 }
 
 /**
@@ -70,7 +84,7 @@ export interface ModelComboProps {
  * 候选面板自绘并通过 Portal 贴齐输入框，支持键盘导航、不区分大小写模糊过滤、空间不足时向上翻转。
  */
 export function ModelCombo(props: ModelComboProps): JSX.Element {
-  const { value, options, placeholder, title, disabled, onChange } = props
+  const { value, options, placeholder, title, disabled, onChange, optionLabels, footerHint, listLabel, emptyHint, onBlur, onEnter, onSelect } = props
 
   const [open, setOpen] = useState(false)
   /** 独立的过滤词状态：null 表示全量展示候选，string 表示用户打字过滤 */
@@ -88,6 +102,8 @@ export function ModelCombo(props: ModelComboProps): JSX.Element {
   const inputRef = useRef<HTMLInputElement>(null)
   const panelRef = useRef<HTMLDivElement>(null)
   const listRef = useRef<HTMLUListElement>(null)
+  /** 按下候选面板或箭头按钮时置位：随后的输入框失焦是「点自己人」造成的，不收起面板、不回调 onBlur */
+  const pointerInCombo = useRef(false)
 
   /**
    * 候选列表过滤：
@@ -194,6 +210,15 @@ export function ModelCombo(props: ModelComboProps): JSX.Element {
     }
   }, [open])
 
+  /** 按下期间置位、松开即清：覆盖「在面板里按下、拖到外面松开」这种不会触发 click 的情况 */
+  useEffect(() => {
+    const clear = (): void => {
+      pointerInCombo.current = false
+    }
+    window.addEventListener('mouseup', clear, true)
+    return () => window.removeEventListener('mouseup', clear, true)
+  }, [])
+
   /** 用户键盘按键控制 */
   const handleKeyDown = (e: KeyboardEvent<HTMLInputElement>): void => {
     if (e.key === 'Escape') {
@@ -240,11 +265,16 @@ export function ModelCombo(props: ModelComboProps): JSX.Element {
         // 仅在当前过滤列表中确实存在选中的高亮项时采纳，否则保留手输值仅关闭面板
         if (activeValue && filteredOptions.includes(activeValue)) {
           onChange(activeValue)
+          onSelect?.(activeValue)
           setOpen(false)
         } else {
           setOpen(false)
+          onEnter?.()
         }
+      } else {
+        onEnter?.()
       }
+      return
     }
   }
 
@@ -264,8 +294,9 @@ export function ModelCombo(props: ModelComboProps): JSX.Element {
   /** 点击选取某项模型 */
   const handleSelect = (option: string): void => {
     onChange(option)
+    onSelect?.(option)
     setOpen(false)
-    inputRef.current?.focus()
+    inputRef.current?.focus({ preventScroll: true })
   }
 
   /** 点击常显箭头按钮切换展开与折叠 */
@@ -280,7 +311,7 @@ export function ModelCombo(props: ModelComboProps): JSX.Element {
       return next
     })
     // 收起或展开后焦点均还给输入框，保证键盘 ↑↓/Esc 持续可用
-    inputRef.current?.focus()
+    inputRef.current?.focus({ preventScroll: true })
   }
 
   const panel =
@@ -296,11 +327,16 @@ export function ModelCombo(props: ModelComboProps): JSX.Element {
               minWidth: panelPos.minWidth
             }}
             role="listbox"
-            aria-label="模型候选列表"
+            aria-label={listLabel ?? '模型候选列表'}
+            /* 只做标记、不 preventDefault：preventDefault 会连带禁掉面板内滚动条拖拽 */
+            onMouseDown={() => {
+              pointerInCombo.current = true
+            }}
           >
             <ul ref={listRef} className="model-combo-list">
               {filteredOptions.length > 0 ? (
                 filteredOptions.map((opt) => {
+                  const label = optionLabels?.[opt] ?? opt
                   const isSelected = opt.toLowerCase() === value.trim().toLowerCase()
                   const isActive = opt === activeValue
                   return (
@@ -312,8 +348,8 @@ export function ModelCombo(props: ModelComboProps): JSX.Element {
                       onMouseEnter={() => setActiveValue(opt)}
                       onClick={() => handleSelect(opt)}
                     >
-                      <span className="model-combo-item-text" title={opt}>
-                        {opt}
+                      <span className="model-combo-item-text" title={label}>
+                        {label}
                       </span>
                       {isSelected && (
                         <span className="model-combo-item-check">
@@ -325,11 +361,11 @@ export function ModelCombo(props: ModelComboProps): JSX.Element {
                 })
               ) : (
                 <div className="model-combo-empty">
-                  {options.length === 0 ? '可用模型为空，可直接手输' : '无匹配模型，可直接手输'}
+                  {emptyHint ?? (options.length === 0 ? '可用模型为空，可直接手输' : '无匹配模型，可直接手输')}
                 </div>
               )}
             </ul>
-            <div className="model-combo-footer">留空 = CLI 默认模型</div>
+            <div className="model-combo-footer">{footerHint ?? '留空 = CLI 默认模型'}</div>
           </div>,
           document.body
         )
@@ -350,6 +386,12 @@ export function ModelCombo(props: ModelComboProps): JSX.Element {
         disabled={disabled}
         onChange={handleInputChange}
         onKeyDown={handleKeyDown}
+        onBlur={() => {
+          // 点候选面板 / 箭头按钮造成的失焦不算「焦点离开」，不收起面板也不回调父组件
+          if (pointerInCombo.current) return
+          setOpen(false)
+          onBlur?.()
+        }}
         aria-expanded={open}
         aria-haspopup="listbox"
       />
@@ -360,6 +402,10 @@ export function ModelCombo(props: ModelComboProps): JSX.Element {
         disabled={disabled}
         aria-label={open ? '收起候选模型' : '展开候选模型'}
         title={open ? '收起' : '展开候选列表'}
+        /* 同面板：只做标记，展开/收起时焦点仍回到输入框 */
+        onMouseDown={() => {
+          pointerInCombo.current = true
+        }}
         onClick={handleCaretClick}
       >
         <CaretIcon />

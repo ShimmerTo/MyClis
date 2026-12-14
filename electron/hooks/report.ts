@@ -119,6 +119,20 @@ export function parseHookReport(payload: unknown): HookEventPayload | undefined 
 }
 
 /**
+ * 提问类工具（AskUserQuestion 等）问的是「选哪个答案」，不是「要不要执行命令」。
+ * 自动同意只该放行后者：命中提问工具时调用方必须不回 allow，
+ * 否则 qoder/claude 系的提问框会被「Allowed by PermissionRequest hook」直接关掉。
+ */
+export function isQuestionToolEvent(event: HookEventPayload, questionTools?: string[]): boolean {
+  const name = event.tool?.trim().toLowerCase()
+  // parseHookReport 在缺工具名时兜底成「工具」，不能拿它当真实工具名匹配
+  if (!name || name === '工具') return false
+  if (questionTools?.some((item) => item.trim().toLowerCase() === name)) return true
+  // 适配器没声明时的通用兜底：常见提问工具名一律不放行，宁可多问一次
+  return /^(ask_?question|ask_?user_?question|askuserquestion|question)$/.test(name)
+}
+
+/**
  * PreToolUse 的裁决回话。只有这个 CLI 开了自动同意、且它认裁决才回 allow；
  * 其它情况一律不回（undefined）— 那等于「不干预」，CLI 该怎么问还怎么问。
  *

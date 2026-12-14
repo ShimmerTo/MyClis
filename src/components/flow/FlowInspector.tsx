@@ -15,6 +15,7 @@ import { profileFullLabel } from '@shared/profile'
 import { ipcErrorText } from '../../notes'
 import { generateFlowId } from './useFlowGraph'
 import { SelectCombo } from '../SelectCombo'
+import { ContextWindowField } from '../ContextWindowField'
 
 interface FlowInspectorProps {
   selectedNode: FlowNode | null
@@ -337,7 +338,7 @@ export function FlowInspector({
                 <span
                   key={ref}
                   className={`flow-prompt-ref-chip${stale ? ' is-missing' : ''}`}
-                  title={stale ? '知识文件不存在，执行会失败；请移除或到「能力与集成 → 知识库」重新创建' : ref}
+                  title={stale ? '知识文件不存在，执行会失败；请移除或到「知识库」重新创建' : ref}
                 >
                   <span className="flow-prompt-ref-name">{ref.replace(/\.md$/i, '')}</span>
                   <button
@@ -358,12 +359,12 @@ export function FlowInspector({
           variant="compact"
           value=""
           disabled={prompts.length === 0}
-          title={prompts.length === 0 ? '还没有知识，可到「能力与集成 → 知识库」新建' : '选择要引用的知识'}
+          title={prompts.length === 0 ? '还没有知识，可到「知识库」新建' : '选择要引用的知识'}
           placeholder={
             promptError
               ? '读取知识列表失败'
               : prompts.length === 0
-                ? '暂无知识，可到「能力与集成 → 知识库」新建'
+                ? '暂无知识，可到「知识库」新建'
                 : '添加引用知识…'
           }
           onChange={(name) => {
@@ -375,7 +376,7 @@ export function FlowInspector({
               label: promptError
                 ? '读取知识列表失败'
                 : prompts.length === 0
-                  ? '暂无知识，可到「能力与集成 → 知识库」新建'
+                  ? '暂无知识，可到「知识库」新建'
                   : '添加引用知识…'
             },
             ...available.map((prompt) => ({
@@ -550,6 +551,34 @@ export function FlowInspector({
                         updateCli({ targets: nextTargets })
                       }}
                     />
+                    {(() => {
+                      const profile = cliConfigs.find((c) => c.id === target.profileId)
+                      const status = profile ? clis.find((c) => c.id === profile.cli) : undefined
+                      const contextSpec = status?.contextWindow
+                      if (!contextSpec) return null
+                      return (
+                        <div className="flow-tuning-field">
+                          <span className="flow-tuning-label">上下文长度</span>
+                          <ContextWindowField
+                            value={target.contextWindow}
+                            placeholder={
+                              profile?.contextWindow
+                                ? `跟随档案 ${profile.contextWindow}`
+                                : contextSpec.placeholder
+                            }
+                            title={`${contextSpec.hint}；留空 = 跟随档案设置；右侧箭头可选常用值`}
+                            footerHint="留空 = 跟随档案设置"
+                            onCommit={(nextContextWindow) => {
+                              const nextTargets = (node.cli?.targets ?? []).map((t, i) =>
+                                i === idx ? { ...t, contextWindow: nextContextWindow } : t
+                              )
+                              updateCli({ targets: nextTargets })
+                            }}
+                          />
+                          <span className="flow-tuning-unit">tokens</span>
+                        </div>
+                      )
+                    })()}
                   </div>
                 )
               })}

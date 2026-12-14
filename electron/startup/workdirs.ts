@@ -52,7 +52,14 @@ export class WorkDirInitService {
     this.snapshot = {
       running: true,
       startedAt: Date.now(),
-      entries: unique.map((dir) => ({ dir, status: 'pending', branch: null, branchFrom: null, changeCount: 0 }))
+      entries: unique.map((dir) => ({
+        dir,
+        status: 'pending',
+        branch: null,
+        branchFrom: null,
+        changeCount: 0,
+        conflictCount: 0
+      }))
     }
     this.broadcast()
 
@@ -83,10 +90,17 @@ export class WorkDirInitService {
     try {
       const info = await stat(dir)
       if (!info.isDirectory()) throw new Error('路径不是目录')
-      // branchOf 与 count 互不依赖，先并行；来源分支依赖 branch，只能随后再查
-      const [branch, changeCount] = await Promise.all([branchOf(dir), this.changes.count(dir)])
+      // branchOf 与 summary 互不依赖，先并行；来源分支依赖 branch，只能随后再查
+      const [branch, summary] = await Promise.all([branchOf(dir), this.changes.summary(dir)])
       const branchFrom = await branchOriginOf(dir, branch)
-      return { dir, status: 'done', branch, branchFrom, changeCount }
+      return {
+        dir,
+        status: 'done',
+        branch,
+        branchFrom,
+        changeCount: summary.total,
+        conflictCount: summary.conflicts
+      }
     } catch (error) {
       return {
         dir,
@@ -94,6 +108,7 @@ export class WorkDirInitService {
         branch: null,
         branchFrom: null,
         changeCount: 0,
+        conflictCount: 0,
         error: error instanceof Error ? error.message : String(error)
       }
     }

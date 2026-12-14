@@ -5,8 +5,7 @@ import { videoMime } from '../media'
 
 /**
  * 产物播放协议：`clichilds-output://artifact/<id>`。
- * 与便签的 clichilds-note: 同一套思路 —— 只按 artifactId 取路径，渲染层拿不到
- * 「按任意路径读文件」的能力；id 查不到东西就 404。
+ * 只按 artifactId 取路径，渲染层拿不到「按任意路径读文件」的能力；id 查不到东西就 404。
  */
 export const OUTPUT_SCHEME = 'clichilds-output'
 

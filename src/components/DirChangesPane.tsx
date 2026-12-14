@@ -1,20 +1,29 @@
-import { ChangesMaxDrawer, ChangesViewBody, useChanges } from './ChangesDrawer'
+import type { GitTab } from '@shared/types'
+import { HeadControls, useChanges } from './ChangesDrawer'
+import { GitShell } from './git/GitShell'
+import { useGitSession } from './git/useGitSession'
 
-/** 目录页的变更重查间隔：与目录卡片上的改动数同频 */
+/** 目录页的变更重查间隔：监听事件之外的低频兜底 */
 const POLL_MS = 30_000
 
 /**
- * 目录页点 Git 图标打开的变更页：与终端底部变更栏同一份数据、同一套操作（暂存 / 放弃 / 定位），
+ * 目录页点 Git 图标打开的页面：与终端右栏同一套 Git 窗口（提交 / 日志 / 冲突），
  * 只是铺满整个主区、表头换成「返回」。不需要终端在跑 —— git 查询本来就只依赖目录。
  */
 export function DirChangesPane(props: {
   workDir: string
   dark: boolean
   split: boolean
+  /** 入口直达的页卡（目录卡的冲突提示直开冲突页）；不传时沿用该目录上次停留页卡 */
+  initialTab?: GitTab
   onSplitChange: (split: boolean) => void
   onBack: () => void
 }): JSX.Element {
-  const session = useChanges(props.workDir, props.split, props.onSplitChange, POLL_MS)
+  // 目录页本身就是整页视图，再叠一层整屏只会串到工作台的状态，这里禁用整屏；
+  // 页面常显，直接把「可见」传给 Hook，挂载即订阅主进程的目录监听（不依赖终端存活）
+  const changes = useChanges(props.workDir, props.split, props.onSplitChange, POLL_MS, false, false, true)
+  const session = useGitSession(changes, props.initialTab)
+  const conflictCount = session.conflicts.length
 
   return (
     <section className="dir-changes">
@@ -22,9 +31,10 @@ export function DirChangesPane(props: {
         <button className="dir-back" onClick={props.onBack} title="返回工作目录清单">
           ← 返回
         </button>
-        <b>变更</b>
+        <b>Git</b>
         <span className="hint">
-          {session.count} 个文件
+          {session.count} 个文件变动
+          {conflictCount > 0 ? ` · ${conflictCount} 个冲突` : ''}
           {session.diff?.truncated ? ' · 正文过长已截断' : ''}
         </span>
         {session.actError ? (
@@ -33,17 +43,9 @@ export function DirChangesPane(props: {
           </span>
         ) : null}
         <span className="spacer" />
-        <button
-          className="chg-mode"
-          title={session.split ? '当前：并排，点击切换为统一视图' : '当前：统一，点击切换为并排视图'}
-          onClick={() => session.setSplit(!session.split)}
-        >
-          {session.split ? '并排' : '统一'}
-        </button>
+        <HeadControls session={session} withSplit={session.tab === 'commit'} />
       </header>
-      <ChangesViewBody session={session} dark={props.dark} />
-      {/* 文件行上的「整屏查看」落到这里：CSS 把它定位成盖住整个面板 */}
-      <ChangesMaxDrawer session={session} dark={props.dark} />
+      <GitShell session={session} dark={props.dark} />
     </section>
   )
 }

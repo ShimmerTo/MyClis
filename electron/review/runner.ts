@@ -29,7 +29,7 @@ import { permissionLabelOf, profileLabel } from '../../shared/profile'
 import { latestHistoryChildren } from '../../shared/children'
 import { buildMemoryReadInjection, memoryInjectionEnabled } from '../../shared/skillPrompts'
 import { getCliBin } from '../cli/detect'
-import { buildLaunch } from '../cli/launch'
+import { buildLaunch, tuningOf } from '../cli/launch'
 import { envForShell, envLabelOf, probeBridgeFromWsl, sameWorkDir, shellPath, type CliEnv } from '../cli/env'
 import type { CliAdapter } from '../cli/types'
 import { getAdapter } from '../cli/registry'
@@ -230,7 +230,7 @@ export class ReviewRunner {
         throw new Error('原生子会话已在其它终端启动，取消重复恢复')
       }
       const launch = buildLaunch(adapter, bin, profile.model ?? '', profile.permissionMode, child.nativeSessionId,
-        await this.memoryPrompt(env, adapter, main.workDir), undefined, this.hookScript(env))
+        await this.memoryPrompt(env, adapter, main.workDir), undefined, this.hookScript(env), tuningOf(profile))
       const info = await this.manager.create({
         role: 'child', cli: child.cli, profileId: profile.id, label: this.labelOf(profile),
         permissionMode: profile.permissionMode, model: profile.model,
@@ -314,7 +314,8 @@ export class ReviewRunner {
         documentPath,
         ownDocs: (selected.byId.get(profile.id)?.documents ?? []).map((p) => resolveDocument(workDir, p)),
         task: selected.byId.get(profile.id)?.task,
-        resumeSessionId: resumptions.get(profile.id)?.child.nativeSessionId
+        resumeSessionId: resumptions.get(profile.id)?.child.nativeSessionId,
+        contextWindow: selected.byId.get(profile.id)?.contextWindow
       }
       order.push(profile.id)
       targets.set(profile.id, {
@@ -583,7 +584,8 @@ export class ReviewRunner {
       spec.resumeSessionId,
       await this.memoryPrompt(env, adapter, spec.workDir),
       promptFile ? { file: promptFile.rel, lead: PROMPT_LEAD } : undefined,
-      this.hookScript(env)
+      this.hookScript(env),
+      tuningOf(profile, spec.contextWindow)
     )
     let info
     try {

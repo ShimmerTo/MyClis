@@ -148,6 +148,26 @@ function copyVerified(source: string, target: string): void {
 const isNoteFile = (name: string): boolean => name === 'notes.json' || /^note-.+\.json$/.test(name)
 const isNoteEntry = (name: string): boolean => isNoteFile(name) || name === 'notes-assets'
 
+/** 正则转义：旧/新资产目录可能含括号、空格等字符 */
+function escapeRegExp(value: string): string {
+  return value.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')
+}
+
+/**
+ * 把便签正文里指向旧 notes-assets 的绝对路径改成新目录下的同一资产。
+ * 便签类型收窄后，图片不再单列 file 便签，而是以绝对路径写在文本正文里，
+ * 迁移时只按 kind=file 重写会漏掉这些引用。正/反斜杠两种写法都替换，
+ * 用 lookahead 要求后面紧跟分隔符，避免把 notes-assets-other 这类同前缀目录误改。
+ */
+function rewriteAssetPaths(content: string, oldAssets: string, newAssets: string): string {
+  let next = content
+  for (const [from, to] of [[oldAssets, newAssets], [oldAssets.replace(/\\/g, '/'), newAssets.replace(/\\/g, '/')]] as const) {
+    if (!from) continue
+    next = next.replace(new RegExp(`${escapeRegExp(from)}(?=[\\\\/])`, 'gi'), () => to)
+  }
+  return next
+}
+
 function prepareCopy(source: string, stage: string, target: string): void {
   if (existsSync(source)) copyVerified(source, stage)
   const notes = legacyNotesDirectory(source)
@@ -158,14 +178,21 @@ function prepareCopy(source: string, stage: string, target: string): void {
     for (const name of readdirSync(notes).filter(isNoteEntry)) copyVerified(join(notes, name), join(stage, name))
   }
   const oldAssets = join(notes, 'notes-assets')
+  const newAssets = join(target, 'notes-assets')
   for (const name of readdirSync(stage).filter(isNoteFile)) {
     const path = join(stage, name)
     const entries: unknown = JSON.parse(readFileSync(path, 'utf8'))
     if (!Array.isArray(entries)) throw new DirectoryError('便签文件损坏，未迁移数据')
     for (const entry of entries) {
-      if (!entry || entry.kind !== 'file' || typeof entry.content !== 'string') continue
-      const rel = relative(oldAssets, entry.content)
-      if (rel && containsDirectory(oldAssets, entry.content)) entry.content = join(target, 'notes-assets', rel)
+      if (!entry || typeof entry.content !== 'string') continue
+      if (entry.kind === 'file') {
+        // 旧版文件便签：正文本身就是路径
+        const rel = relative(oldAssets, entry.content)
+        if (rel && containsDirectory(oldAssets, entry.content)) entry.content = join(newAssets, rel)
+        continue
+      }
+      // 旧 file/url 便签已迁移成文本，新模型下图片也写在正文里：统一重写正文中的资产路径
+      entry.content = rewriteAssetPaths(entry.content, oldAssets, newAssets)
     }
     writeFileSync(path, JSON.stringify(entries, null, 2))
   }

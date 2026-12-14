@@ -7,8 +7,11 @@
  */
 import { open, readdir, stat } from 'node:fs/promises'
 import { join } from 'path'
-import type { ChatEntry } from '../../shared/types'
+import type { ChatEntry, CliId } from '../../shared/types'
 import type { CliAdapter, SessionHead } from '../cli/types'
+
+/** 会话文件按 `<root>/<project>/<id>.jsonl` 组织的 CLI */
+const PROJECT_DIR_SESSIONS = new Set<CliId>(['codebuddy', 'qoder', 'qodercn'])
 
 export interface SessionFile {
   file: string
@@ -154,7 +157,7 @@ export function expectedSessionPath(adapter: CliAdapter, sessionId: string, home
   if (adapter.id === 'agy') {
     return join(root, sessionId, '.system_generated', 'logs', 'transcript_full.jsonl')
   }
-  if (adapter.id === 'codebuddy' || adapter.id === 'qoder') {
+  if (PROJECT_DIR_SESSIONS.has(adapter.id)) {
     return join(root, '<project>', `${sessionId}.jsonl`)
   }
   if (adapter.id === 'pi') {
@@ -197,7 +200,7 @@ async function probeSessionFileDirectly(
     return undefined
   }
 
-  if (adapter.id === 'codebuddy' || adapter.id === 'qoder') {
+  if (PROJECT_DIR_SESSIONS.has(adapter.id)) {
     try {
       const entries = await readdir(root, { withFileTypes: true })
       for (const entry of entries) {

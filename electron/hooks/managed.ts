@@ -324,9 +324,9 @@ function finish(timedOut) {
   const trimmed = payload.trim();
   const body = trimmed && !invalid ? trimmed : '{}';
 
-  let postUrl = hookUrl;
+  let postUrl = hookUrl.replace(/\/+$/, '') + '/hooks/report';
   if (event) {
-    postUrl += (postUrl.includes('?') ? '&' : '?') + 'event=' + encodeURIComponent(event);
+    postUrl += '?event=' + encodeURIComponent(event);
   }
 
   let parsedUrl;

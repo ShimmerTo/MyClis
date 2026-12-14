@@ -41,7 +41,9 @@ function create(id: string): Entry {
   const host = document.createElement('div')
   host.className = 'ssh-xterm-host'
   const term = new Terminal({
-    fontFamily: 'Cascadia Code, Consolas, monospace', fontSize: 13,
+    fontFamily: "'Cascadia Mono', 'Cascadia Code', Consolas, 'Microsoft YaHei UI', 'Microsoft YaHei', monospace", fontSize: 13,
+    // 与主终端一致：1.33 是 xterm 的 cell 倍率（不是 Winc 的 20/13 行高比），行高随整窗界面缩放联动
+    lineHeight: 1.33,
     cursorBlink: true, scrollback: 4000, disableStdin: true, theme: theme()
   })
   const fit = new FitAddon()

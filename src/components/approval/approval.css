@@ -23,10 +23,25 @@
 .approval-error { color: var(--err, var(--warn)); overflow-wrap: anywhere; }
 .approval-actions { display: flex; flex-wrap: wrap; justify-content: flex-end; gap: 7px; flex-shrink: 0; padding-top: 6px; }
 .approval-approve { border-color: var(--warn); }
-.approval-inline { width: min(720px, 100%); max-height: min(420px, 60vh); min-height: 0; display: flex; flex-direction: column; gap: 6px; border: 1px solid var(--border); border-top: 2px solid var(--warn); border-radius: 10px; box-shadow: 0 10px 36px #0005; padding: 12px; background: var(--bg-panel); overflow: auto; -webkit-app-region: no-drag; }
-.approval-inline .approval-content { overflow: auto; }
-.approval-inline .approval-actions { position: sticky; bottom: 0; background: var(--bg-panel); }
-.approval-inline .approval-context { max-height: 64px; }
-.approval-inline .approval-scroll { flex: 1; }
+/* 屏幕底部审批浮层：所有页面、所有会话共用；自身不拦点击，卡片与横幅各自可点。
+   层级压在审批弹窗（1600）之下，弹窗开着时不会盖住它；底部抬到底栏（--status-h）之上，不遮状态栏。 */
+.approval-float { position: fixed; left: 12px; right: 12px; bottom: calc(var(--status-h, 32px) + 12px); z-index: 1500; display: flex; justify-content: center; align-items: flex-end; gap: 12px; pointer-events: none; }
+.approval-float > * { pointer-events: auto; }
+.approval-float > .approval-inline { max-height: min(460px, calc(100dvh - 150px)); }
+/* 「先放着」后的底部小横幅：点一下重新展开浮层 */
+.approval-float-banner { height: 30px; padding: 0 14px; border: 1px solid color-mix(in srgb, var(--warn) 36%, var(--border)); border-radius: 15px; background: var(--bg-panel); color: var(--text); font-size: 12px; box-shadow: 0 6px 20px #0004; -webkit-app-region: no-drag; }
+.approval-float-banner:hover { border-color: var(--warn); background: color-mix(in srgb, var(--warn) 8%, var(--bg-panel)); }
+/* 内联审批卡片：高度随内容收缩、封顶 460px，头部与操作条不滚动，正文只保留一个滚动区。
+   原先只有 max-height + 多层 flex + 互相挤占的 overflow，内容一长卡片就塌下去。 */
+.approval-inline { width: min(720px, 100%); max-height: min(460px, calc(100dvh - 150px)); min-height: min(220px, 100%); display: flex; flex-direction: column; gap: 6px; border: 1px solid var(--border); border-top: 2px solid var(--warn); border-radius: 10px; box-shadow: 0 10px 36px #0005; padding: 12px; background: var(--bg-panel); overflow: hidden; -webkit-app-region: no-drag; }
+.approval-inline > .approval-queue-caption { flex: none; }
+.approval-inline .approval-content { flex: 1 1 auto; min-height: 0; overflow: hidden; }
+.approval-inline .approval-heading,
+.approval-inline .approval-source { flex: none; }
+.approval-inline .approval-context { flex: 0 1 auto; max-height: 64px; min-height: 0; overflow: auto; }
+/* 原因 + 命令 + 风险是卡片里唯一的滚动区：长命令直接可见，不用再点「看完整详情」 */
+.approval-inline .approval-scroll { flex: 1 1 auto; min-height: 0; max-height: none; overflow: auto; }
+/* 操作条固定在卡片底部：正文再长，批准 / 拒绝也始终可点（flex 末尾 + 不收缩） */
+.approval-inline .approval-actions { flex: none; position: relative; z-index: 1; background: var(--bg-panel); box-shadow: 0 -8px 12px -10px #0006; }
 .approval-inline .approval-content > p { margin: 0; }
 .approval-dialog button:focus-visible, .approval-inline button:focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
